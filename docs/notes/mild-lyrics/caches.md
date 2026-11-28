@@ -104,8 +104,7 @@ Docstrings shortened in `mild-lyrics/caches.py` on 2026-10-25. The full text of 
 > application's whole request budget. The Apple one is lifted out of the web
 > player's own JavaScript, is the same key every visitor to music.apple.com
 > is given, and belongs to nobody; it is here because it expires and
-> re-fetching it means downloading three megabytes. Musixmatch's is the
-> same kind of nobody's.
+> re-fetching it means downloading three megabytes.
 >
 > None of them is ever written into the program files, so a checkout of
 > this repository has never carried one. They are on the machine, which is

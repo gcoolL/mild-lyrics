@@ -41,10 +41,14 @@ GL_TRIANGLE_STRIP = 0x0005
 
 MODES = ["auto", "on", "off"]
 
-# Where "auto" turns it on: the platforms it has been run on -- KWin Wayland,
-# on an NVIDIA card, 2026-10-02. X11, Windows and macOS have not been, so
-# there it waits for "on", and falls back by itself if that fails.
+# The platforms it has been run on -- KWin Wayland, on an NVIDIA card, 2026-10-02:
+# there a long swap is legitimate and frame-ahead is on by default.
 TESTED: tuple = ("wayland",)
+
+# Where "auto" picks the GPU: the tested platforms, and Windows, where the CPU drawing a 125%
+# window was a core and a half on a laptop (2026-11-28). Windows keeps the freeze fallback
+# (STALL_S) and frame-ahead stays "on"-only there, since both still read TESTED.
+AUTO_ON: tuple = TESTED + ("windows",)
 
 # Multisampling. Qt's GL engine only antialiases the edges of shapes -- the
 # rounded art, the progress bar, every circle -- through it; without it they
@@ -84,7 +88,7 @@ def wanted(mode: str) -> bool:
         return False
     if mode == "on":
         return True
-    return bool(TESTED) and plat.startswith(TESTED)
+    return plat.startswith(AUTO_ON)
 
 
 ON_INIT: list = [None]      # called on every new GL context (startup marks)

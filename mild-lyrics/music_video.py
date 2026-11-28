@@ -24,7 +24,7 @@ FMT = "bestvideo[height<=720][vcodec^=avc1]/bestvideo[height<=720]/best[height<=
 WIDE = 640                 # frames are kept this wide: the wall is drawn smaller still, and soft
 KEEP_FOR = 7 * 86400       # which video a song has, kept this long
 KEEP_NONE = 86400          # ...and that it has none: a wrong "none" heals in a day
-PICK_V = 11                # picks made by an older pick() are asked again (v1 took fan lyric videos,
+PICK_V = 13                # picks made by an older pick() are asked again (v1 took fan lyric videos,
                            # v2 a still cover with audio under it: Take Me To The Beach; v3 kept a
                            # failed check as "no video" for a week: The Search; v5 took a channel
                            # only named like the artist: "NFRealMuic" for Mansion; v6 passed over
@@ -32,7 +32,9 @@ PICK_V = 11                # picks made by an older pick() are asked again (v1 t
                            # with a pulse over it: One Night Only; v8 a longer title holding the
                            # song's words: LOST IN THE ECHO for Lost; v9 an album's track uploaded
                            # under a title card: "Minecraft Volume Alpha - 11 - Mice on Venus";
-                           # v10 passed over a verified channel without the ♪ badge: femtanyl)
+                           # v10 passed over a verified channel without the ♪ badge: femtanyl;
+                           # v11 a still cover whose third preview was mid-fade: Solar Eclipses;
+                           # v12 a slideshow of a few stills, each preview a new one: NI4NI)
 STILL_SHARE = 0.6          # this share of a video's storyboard frames looking alike: a still picture, not a video
 STILL_OFF = 8.0            # ...where alike is a mean difference under this, 0-255, frames shrunk to 8x8
 DRIFT = 0.35               # the picture is shown while it is this near the audio
@@ -49,6 +51,11 @@ DISK_LAND = 0.1            # ...and, from a file, sought this long before the so
 LAND = 8.0                 # the longest a seek is waited for before it is tried again
 SONG_LEAD = 0.1            # a song-clock file's seek aims this far on at first; learnt from its frames
 STILL_PART = 0.45          # a visualiser: this share of the picture (bars trimmed) alike in all three previews
+STILL_DIM = 6.0            # a preview darker than this (mean, 0-255) is black, not a dimmed picture
+STILL_GAIN = 3.0           # nor is one this many times darker than the brightest
+STILL_FADE = 0.95          # a dimmed preview this alike to the brightest once rescaled: a fade (real videos ≤0.89)
+SLIDES = 0.2               # bits a pixel a second under this: a slideshow of stills (2026-11-24: NI4NI 0.11 at
+                           # 720p60; real 720p videos 0.6-1.0 over the five kept, the lowest pick fetched 0.45)
 SAME_LEN = 3.0             # no captions: a video this near the song's length runs on its clock
 NOT_IT = re.compile(r"\b(lyrics?|audio|visuali[sz]er|live|cover|remix|slowed|sped|reverb|karaoke|reaction|"
                     r"8d|nightcore|instrumental|a[\s-]?capp?ella|teaser|trailer|behind the scenes|making of|"
@@ -272,7 +279,8 @@ def still_part(frames: list, w: int = 32, h: int = 18) -> float:
                          Qt.TransformationMode.SmoothTransformation).convertToFormat(QImage.Format.Format_RGB888)
         raw, bpl = img.constBits().asstring(img.sizeInBytes()), img.bytesPerLine()
         px.append([[raw[y * bpl + x * 3:y * bpl + x * 3 + 3] for x in range(w)] for y in range(h)])
-    same = [[max(abs(a[c] - b[c]) for a, b in itertools.combinations([f[y][x] for f in px], 2) for c in range(3)) < 12
+    px = _even(px)
+    same =[[max(abs(a[c] - b[c]) for a, b in itertools.combinations([f[y][x] for f in px], 2) for c in range(3)) < 12
              for x in range(w)] for y in range(h)]
 
     def bar(pts) -> bool:                    # a plain line that never changes, whatever its colour
@@ -290,6 +298,24 @@ def still_part(frames: list, w: int = 32, h: int = 18) -> float:
         rig -= 1
     inner = [same[y][x] for y in range(top, bot) for x in range(lef, rig)]
     return sum(inner) / len(inner)
+
+
+def _even(px: list) -> list:
+    """A preview caught mid-fade brought back to the brightest one's brightness, where that makes it
+    the same picture (STILL_FADE of its lit cells); a dim scene that moves is left as it is."""
+    means = [sum(sum(p) for row in f for p in row) / (3 * len(f) * len(f[0])) for f in px]
+    top = max(means)
+    ref = px[means.index(top)]
+    out = []
+    for f, m in zip(px, means):
+        if m >= top or m < STILL_DIM or top / m > STILL_GAIN:
+            out.append(f)
+            continue
+        g = [[bytes(min(255, round(c * top / m)) for c in p) for p in row] for row in f]
+        lit = [(a, b) for ra, rb in zip(g, ref) for a, b in zip(ra, rb) if max(*a, *b) >= 16]
+        alike = sum(max(abs(a[c] - b[c]) for c in range(3)) < 12 for a, b in lit)
+        out.append(g if len(lit) >= 20 and alike / len(lit) >= STILL_FADE else f)
+    return out
 
 
 _STILL: dict = {}           # vid -> still_thumbs(vid), once an answer is had
@@ -376,9 +402,14 @@ def find(title: str, artist: str, length: float) -> str:
     import audio_analysis as AA
     best = ranked(rows, title, artist, length, why, long_ok=can_build() and not AA.usable())
     for vid in best[:3]:
-        if still_thumbs(vid) is not True:  # (2026-10-22: a page lookup each got the IP bot-checked)
-            return vid
-        why.append((vid, "still picture"))
+        if still_thumbs(vid) is True:      # (2026-10-22: a page lookup each got the IP bot-checked)
+            why.append((vid, "still picture"))
+            continue
+        stream(vid)                        # the lookup playing it makes anyway (kept), so no extra ask
+        if (RATE.get(vid) or SLIDES) < SLIDES:
+            why.append((vid, f"slideshow:{RATE[vid]:.2f}"))
+            continue
+        return vid
     log("no-video", title=title, artist=artist, length=round(length, 1), results=len(rows),
         why=[f"{v}:{r}" for v, r in why][:8])
     return ""
@@ -386,6 +417,7 @@ def find(title: str, artist: str, length: float) -> str:
 
 _STREAMS: dict = {}         # vid -> (link, seconds, when the link stops working): one lookup per video
 AUDIO: dict = {}            # vid -> its smallest sound-only link, from the same lookup (audio_map)
+RATE: dict = {}             # vid -> rate_of() its picture stream, from the same lookup
 _STREAM_LOCK = threading.Lock()
 
 
@@ -419,10 +451,19 @@ def stream(vid: str, fresh: bool = False) -> tuple[str, float]:
         if sound:
             AUDIO[vid] = min(sound, key=lambda f: float(f.get("abr") or f.get("tbr") or 1e9))["url"]
         url, length = info.get("url") or "", float(info.get("duration") or 0)
+        RATE[vid] = rate_of(info, length)
         exp = re.search(r"[?&]expire=(\d+)", url)
         if url:
             _STREAMS[vid] = (url, length, float(exp.group(1)) if exp else time.time() + 3600)
     return url, length
+
+
+def rate_of(info: dict, length: float) -> float | None:
+    """Bits a pixel a second of the picture stream yt-dlp chose; None where it does not say."""
+    px = float(info.get("width") or 0) * float(info.get("height") or 0)
+    size = float(info.get("filesize") or info.get("filesize_approx") or 0)
+    bits = size * 8 / length if size and length else float(info.get("vbr") or info.get("tbr") or 0) * 1000
+    return bits / px if px and bits else None
 
 
 class Finder:
@@ -1044,6 +1085,46 @@ class MusicVideo(QObject):
     @property
     def lead(self) -> float:
         return self.leads[self._disk]
+
+    def drive(self, key, song: dict, effect: str) -> None:
+        """Frames are handed in by feed(), not played: a renderer on its own clock (video_export)."""
+        self.key, self.effect = key, effect
+        self._set_song(song)
+        self._steady, self._rolling = True, True
+
+    def feed(self, img, pos: float) -> None:
+        """The song-clock file's frame at `pos`, from feed()'s caller: shown as _took and
+        _sync_song would show it, with the cuts' effects timed on the song's seconds."""
+        if self.key is None or self.song is None:
+            return
+        if not any(a - 0.01 <= pos < b for a, b in self.song.get("covered") or []):
+            self._cut_b = self._cut_at = None
+            self._fade_out()                             # a part of the song the video does not have
+            return
+        if self._cut_b is not None and not (self._cut_b - 2.0 < pos < self._cut_b + 1.0):
+            self._cut_b = self._cut_at = None
+        rise = FX[self.effect][0] if self.effect in FX else 0.0
+        if self._cut_b is None and self.image is not None:
+            c = next((c for c in self.song.get("cuts") or [] if pos < c <= pos + max(rise, 1e-3)), None)
+            if c is not None:
+                self._cut_b = self._cut_at = c
+                if self.effect in FX:
+                    self.fx_start, self.fx_switch = FCK.mono(), None
+        if self._cut_at is not None and pos >= self._cut_at - 0.01:
+            self._cut_at = None
+            if self.image is not None:                   # the picture before the cut, held under it
+                self.prev, self.prev_at = self.image, None
+        if img is None:
+            return
+        now = FCK.mono()
+        if self.image is None and self.prev is None:
+            self.in_at = now
+            self._switched(now)
+        if self.prev is not None and self.prev_at is None:
+            self.prev_at = now
+            self._switched(now)
+        self.image = img
+        self.gen += 1
 
     def _let_go(self, n: int) -> None:
         from PyQt6.QtMultimedia import QMediaPlayer

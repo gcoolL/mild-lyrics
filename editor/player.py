@@ -102,6 +102,7 @@ class LocalPlayer(Player):
         self._vol = 0.9
         self._apply_volume()
         self.path = self._heard = ""
+        self._named = None
         self._resume_at, self._resume_going = None, False
         self._rate = 1.0
         self._restart(0.0)
@@ -116,6 +117,7 @@ class LocalPlayer(Player):
         if not p.exists():
             return False
         self.path = self._heard = str(p)
+        self._named = None
         self.mp.setSource(QUrl.fromLocalFile(self.path))
         self._restart(0.0)
         self.changed.emit()
@@ -135,11 +137,12 @@ class LocalPlayer(Player):
         if str(p) == self.heard():
             return True
         was, going = self._file_pos(), self.playing()
+        lag = 0.0 if going else self._lag
         self._heard = str(p)
         self._resume_at, self._resume_going = was, going
         self.mp.setSource(QUrl.fromLocalFile(self._heard))
         self.mp.setPlaybackRate(self._rate)
-        self._restart(was)
+        self._restart(was, lag=lag)
         self._place()
         return True
 
@@ -156,7 +159,7 @@ class LocalPlayer(Player):
             QTimer.singleShot(20, self._place)
             return
         self._resume_at = None
-        self._restart(at, wait=going)
+        self._restart(at, wait=going, lag=0.0 if going else self._lag)
         self.mp.setPosition(int(at * 1000))
         if going:
             self.mp.play()
@@ -170,11 +173,12 @@ class LocalPlayer(Player):
     LOCK = 0.25
     WAIT = 0.3
 
-    def _restart(self, pos: float, wait: bool = False) -> None:
+    def _restart(self, pos: float, wait: bool = False, lag: float = 0.0) -> None:
         """Set the clock; only a move of ours calls this. `wait` holds at `pos`
         until the file is heard to move (or WAIT passes): for resumes and
-        seeks while playing."""
+        seeks while playing. `lag`: see toggle."""
         self._pos = self._floor = max(0.0, float(pos))
+        self._lag = max(0.0, float(lag))
         self._at = self._set_at = _now()
         self._waiting = self._at + self.WAIT if wait else None
         self._read_at = None
@@ -229,8 +233,9 @@ class LocalPlayer(Player):
         delay (out_delay), while playing; never back before a seek or resume."""
         p = self._file_pos()
         if not self.playing():
-            return p
-        d = OD.delay() * self._rate + OD.stretch(self._rate, self._compensated())
+            return max(0.0, p - self._lag)
+        d = (OD.for_source(self.heard(), OD.delay()) * self._rate
+             + OD.stretch(self._rate, self._compensated()))
         return max(p - d, self._floor) if d and self._floor <= p else p - d
 
     def _compensated(self) -> bool:
@@ -274,11 +279,17 @@ class LocalPlayer(Player):
         if self.playing():
             # Frozen where the clock says, before Qt reports its own reading
             # of the pause -- which is within a few milliseconds of it now.
+            # Shown where the sound was, not the file: the output delay held.
+            self._lag = self._file_pos() - self.position()
             self._pos, self._at = self._file_pos(), _now()
             self._waiting = None
             self.mp.pause()
         else:
+            # The heard clock runs on from where it stopped while the
+            # file's next sound comes through the output.
+            lag = self._lag
             self._restart(self._pos, wait=True)
+            self._floor = max(0.0, self._pos - lag)
             self.mp.play()
         self.changed.emit()
 
@@ -312,11 +323,34 @@ class LocalPlayer(Player):
     def can_hear(self) -> bool:
         return True
 
+    def name_as(self, title: str, artist: str = "") -> None:
+        """The song this file is, when its name does not say (a fetched copy)."""
+        self._named = (title.strip(), artist.strip())
+        self.changed.emit()
+
     def title(self) -> str:
-        return pathlib.Path(self.path).stem if self.path else ""
+        """The song's name: as named, else the file's -- never a kept copy's,
+        which is a storage key (a track id or slug-hash)."""
+        if self._named:
+            return self._named[0]
+        if not self.path or _kept_copy(self.path):
+            return ""
+        return pathlib.Path(self.path).stem
+
+    def artist(self) -> str:
+        return self._named[1] if self._named else ""
 
     def audio_path(self) -> str:
         return self.path
+
+
+def _kept_copy(path: str) -> bool:
+    """Whether this file sits in the fetched-copies store."""
+    try:
+        import local_align as LA
+        return pathlib.Path(path).resolve().parent == LA.AUDIO_DIR.resolve()
+    except Exception:                                    # noqa: BLE001
+        return False
 
 
 # --------------------------------------------------------------------------

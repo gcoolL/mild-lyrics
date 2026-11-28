@@ -140,7 +140,8 @@ def search(token: str, title: str, artist: str, timeout: float = 6.0) -> list[di
                 data = json.loads(raw)
                 for item in data.get("response", {}).get("hits", []):
                     res = item.get("result") or {}
-                    if res.get("id") and res["id"] not in seen_ids:
+                    if (res.get("id") and res["id"] not in seen_ids
+                            and not is_translation(res)):
                         seen_ids.add(res["id"])
                         hits.append(res)
             except Exception:
@@ -156,7 +157,8 @@ def search(token: str, title: str, artist: str, timeout: float = 6.0) -> list[di
                 if sec.get("type") in ("top_hit", "song"):
                     for hit in sec.get("hits", []):
                         res = hit.get("result") or {}
-                        if res.get("id") and res["id"] not in seen_ids and is_song(res):
+                        if (res.get("id") and res["id"] not in seen_ids
+                                and is_song(res) and not is_translation(res)):
                             seen_ids.add(res["id"])
                             hits.append(res)
         except Exception:
@@ -166,7 +168,7 @@ def search(token: str, title: str, artist: str, timeout: float = 6.0) -> list[di
             break
 
     hits.sort(key=lambda h: not is_romanisation(h))
-    return hits
+    return drop_translations(hits, token, timeout=min(timeout, 4.0))
 
 
 def is_song(hit: dict) -> bool:
@@ -174,6 +176,77 @@ def is_song(hit: dict) -> bool:
     space)."""
     t = hit.get("_type") or hit.get("type")
     return t is None or t == "song"
+
+
+# "translation" in the languages Genius keeps translation accounts in.
+_TR_WORDS = (r"translat|traduc|traduz|tradu[cç]ão|übersetz|çeviri|tłumacz|"
+             r"překlad|preklad|prevod|переклад|перевод|vertaling|oversætt|"
+             r"översätt|oversett|käännö|μετάφρασ|תרגום|ترجم|terjemah|dịch|"
+             r"แปล|翻訳|번역|翻译|翻譯|fordítás|traducere")
+TRANSLATION_BY = re.compile(r"^\s*genius\b.*(" + _TR_WORDS + ")", re.I)
+TRANSLATION_TAG = re.compile(r"[\(\[][^\)\]]*(" + _TR_WORDS + ")", re.I)
+
+
+def is_translation(hit: dict) -> bool:
+    """A translated page (Genius English Translations, "(English
+    Translation)"), which search ranks above the song itself; romanisations
+    are not translations."""
+    if not hit or is_romanisation(hit):
+        return False
+    artist = ((hit.get("primary_artist") or {}).get("name")
+              or hit.get("artist_names") or hit.get("artist") or "")
+    if TRANSLATION_BY.search(artist):
+        return True
+    return any(TRANSLATION_TAG.search(hit.get(f) or "")
+               for f in ("title", "full_title", "title_with_featured"))
+
+
+_TRANSLATED: dict[int, bool] = {}     # song id -> Genius files it as a translation
+
+
+def _translated_by_relation(song_id: int, token: str, timeout: float) -> bool | None:
+    """Whether Genius relates this song as `translation_of` another, in a
+    language other than romanisation; None when it could not be asked."""
+    if song_id in _TRANSLATED:
+        return _TRANSLATED[song_id]
+    song = song_of(token, song_id, timeout) if token else {}
+    if not song and not site_shut():
+        try:
+            js = json.loads(_get(f"https://genius.com/api/songs/{song_id}",
+                                 timeout=timeout))
+            song = (js.get("response") or {}).get("song") or {}
+        except Exception:                                # noqa: BLE001
+            song = {}
+    if not isinstance(song, dict) or not song:
+        return None
+    rel = any(r.get("relationship_type") == "translation_of" and r.get("songs")
+              for r in song.get("song_relationships") or []
+              if isinstance(r, dict))
+    lang = str(song.get("language") or "").lower()
+    got = rel and lang not in ("romanization", "romanized")
+    if len(_TRANSLATED) > 4000:
+        _TRANSLATED.clear()
+    _TRANSLATED[song_id] = got
+    return got
+
+
+def drop_translations(hits: list, token: str = "", keep: int = 0,
+                      timeout: float = 4.0, sid=lambda h: h.get("id")) -> list:
+    """`hits` without translated pages: the title/byline test first, then the
+    song's own `translation_of` relation, asked in parallel, best first, until
+    `keep` are kept (0: all). A song that could not be asked stays."""
+    from concurrent.futures import ThreadPoolExecutor
+    hits = [h for h in hits if not is_translation(h)]
+    out, at = [], 0
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        while at < len(hits) and (not keep or len(out) < keep):
+            want = (keep - len(out)) if keep else len(hits)
+            batch = hits[at:at + max(want, 6)]
+            at += len(batch)
+            said = list(pool.map(lambda h: _translated_by_relation(
+                sid(h), token, timeout) if sid(h) else None, batch))
+            out += [h for h, tr in zip(batch, said) if tr is not True]
+    return out[:keep] if keep else out
 
 
 def is_romanisation(hit: dict) -> bool:
@@ -293,7 +366,7 @@ def search_lyrics(query: str, token: str = "", limit: int = 6,
 
     def take(res: dict, hit: dict | None = None) -> None:
         sid = res.get("id")
-        if not sid or not is_song(res):
+        if not sid or not is_song(res) or is_translation(res):
             return
         line = _snippet(hit or {})
         score, why = rank_hit(res, q, line)
@@ -342,7 +415,8 @@ def search_lyrics(query: str, token: str = "", limit: int = 6,
 
     best = sorted((r for r in found.values() if r[0] >= MIN_HIT),
                   key=lambda row: -row[0])
-    return [row for _, row in best][:limit]
+    return drop_translations([row for _, row in best], token, keep=limit,
+                             timeout=min(timeout, 4.0))
 
 
 def _user_name(one) -> str:

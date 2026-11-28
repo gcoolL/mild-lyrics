@@ -51,6 +51,16 @@ Licensed under the MIT License (text below).
 In `mild-lyrics/lyric_sources.py`, the DES that decrypts QQ Music's QRC
 files.
 
+### Kawarp
+
+<https://github.com/better-lyrics/kawarp>
+Copyright (c) 2026 Better Lyrics.
+Licensed under the MIT License (text below).
+
+In `mild-lyrics/kawarp.py`, the Kawarp background: its tint, Kawase blur,
+simplex domain warp and output shaders from `packages/core/src/index.ts`,
+ported from WebGL to numpy.
+
 ### crypto-algorithms
 
 <https://github.com/B-Con/crypto-algorithms>
@@ -59,6 +69,29 @@ By Brad Conte, released into the public domain.
 The textbook DES that QQMusicDES is built on. No license applies; credited
 at the author's request.
 
+
+### SongRec
+
+<https://github.com/marin-m/SongRec>
+By marin-m and contributors. Licensed under the GNU General Public License,
+version 3.
+
+In `mild-lyrics/recognise.py`, the Shazam signature (`peaks`, `pack`):
+written in numpy after SongRec's implementation of the format. The request
+that carries it is shaped as the one shazamio
+(<https://github.com/shazamio/ShazamIO>, MIT) makes.
+
+
+### UVR MDX-Net vocal model
+
+<https://github.com/TRvlvr/model_repo>
+
+Sing (`mild-lyrics/sing.py`) separates vocals with `UVR_MDXNET_9482.onnx`
+from the Ultimate Vocal Remover project's public model release. The model is
+not part of this repository or its releases: it is downloaded from that
+release the first time Sing is used, and checked against a fixed SHA-256. It
+runs through onnxruntime (MIT), an optional dependency. The spectrogram
+framing around it follows Ultimate Vocal Remover's MDX code (MIT).
 
 ### Lucide
 
@@ -70,16 +103,9 @@ Contributors 2022. Licensed under the ISC License (text below).
 In `mild-lyrics/home_icons.py`, the icon outlines the home page draws.
 
 
-## Request shapes
-
-The Musixmatch request in `mild-lyrics/lyric_sources.py` follows the one
-Spicetify's lyrics-plus makes (`CustomApps/lyrics-plus/ProviderMusixmatch.js`,
-<https://github.com/spicetify/cli>, LGPL-2.1).
-
-
 ## MIT License
 
-Applies to spr and QQMusicDES, each under its own copyright line above.
+Applies to spr, QQMusicDES and Kawarp, each under its own copyright line above.
 
     Permission is hereby granted, free of charge, to any person obtaining a copy
     of this software and associated documentation files (the "Software"), to deal

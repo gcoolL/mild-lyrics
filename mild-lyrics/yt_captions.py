@@ -239,7 +239,13 @@ def retime(body, caps: dict) -> dict | None:
     base = _base_words(items)
     if not base or not (caps.get("words") or caps.get("lines")):
         return None
-    runs = stretches(base, caps)
+    return shifted(doc, stretches(base, caps))
+
+
+def shifted(body, runs: list) -> dict | None:
+    """The document with each line moved by its stretch's shift ([(first, last, shift)], from
+    captions or a sound map); None where every shift is too small to matter."""
+    doc = SL.payload(body)
     if not runs or all(abs(d) < SHIFT_MIN for _f, _l, d in runs):
         return None
     out = copy.deepcopy(doc)

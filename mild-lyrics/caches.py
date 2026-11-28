@@ -5,6 +5,7 @@ Run: python3 caches.py [--clear KEY] [--everything] [--forget]"""
 from __future__ import annotations
 
 import argparse
+import functools
 import os
 import pathlib
 import shutil
@@ -39,6 +40,10 @@ def entries() -> list[dict]:
              note="Saved Spicy Lyrics answers. Also used by search."),
         dict(key="art", label="Album art", path=root / "art",
              note=""),
+        dict(key="waves", label="Seek bar waveforms", path=root / "home" / "waves",
+             note=""),
+        dict(key="sing", label="Sing", path=root / "home" / "sing",
+             note="The vocals found in songs sung over, and the 30 MB model that finds them."),
         dict(key="motion", label="Animated covers", path=root / "motion",
              note="Usually the largest cache."),
         dict(key="fonts", label="Downloaded fonts", path=root / "fonts",
@@ -83,24 +88,38 @@ def _config_files() -> tuple[pathlib.Path, ...]:
 _TOKENS: dict = {}
 
 
+@functools.lru_cache(maxsize=4)
+def _TOKEN_AT(key: str):
+    """A top-level string or null under key, as JSON text."""
+    import re
+    return re.compile(r'"%s"\s*:\s*("(?:[^"\\]|\\.)*"|null)' % re.escape(key))
+
+
 def _token_in(path: pathlib.Path) -> str:
     """The Genius token a settings file holds, re-read only when the file
-    changed. Raises where the file is missing or does not parse."""
+    changed. Raises where the file is missing, or is in doubt and does not parse."""
     import json
     st = path.stat()
     stamp = (st.st_mtime_ns, st.st_size)
     hit = _TOKENS.get(path)
     if hit is not None and hit[0] == stamp:
         return hit[1]
-    got = str((json.loads(path.read_text(encoding="utf-8")) or {})
-              .get(GENIUS_KEY) or "")
+    text = path.read_text(encoding="utf-8")
+    seen = text.count(f'"{GENIUS_KEY}"')    # settings run to MBs: parse only when unsure
+    found = _TOKEN_AT(GENIUS_KEY).findall(text) if seen == 1 else ()
+    if seen == 0:
+        got = ""
+    elif len(found) == 1:
+        got = str(json.loads(found[0]) or "")
+    else:
+        got = str((json.loads(text) or {}).get(GENIUS_KEY) or "")
     _TOKENS[path] = (stamp, got)
     return got
 
 
 def credentials() -> list[dict]:
     """What this copy holds that identifies somebody: the Genius token, a
-    secret Spicy key, the Apple and Musixmatch keys. None is ever in the
+    secret Spicy key, the Apple key. None is ever in the
     program files."""
     cfg, token = _config_files()[0], ""
     for path in _config_files():
@@ -113,7 +132,6 @@ def credentials() -> list[dict]:
             break
     spicy = LS.SPICY_KEY_FILE
     apple = cache_dir() / "apple-token.json"
-    mxm = cache_dir() / "musixmatch-token.json"
     fm = LS.config_root() / "lastfm.json"
     return [
         dict(key="genius", label="Genius API token", path=cfg,
@@ -129,9 +147,6 @@ def credentials() -> list[dict]:
              present=apple.exists(),
              note=""),
         dict(key="lastfm", label="Last.fm session", path=fm, present=fm.exists(),
-             note=""),
-        dict(key="musixmatch", label="Musixmatch app token", path=mxm,
-             present=mxm.exists(),
              note=""),
     ]
 
@@ -158,7 +173,7 @@ def forget() -> tuple[int, list[str]]:
                         (LS.config_root() / "lastfm.json", "Last.fm session"),
                         (cache_dir() / "apple-token.json", "Apple Music key"),
                         (cache_dir() / "musixmatch-token.json",
-                         "Musixmatch app token")):
+                         "Musixmatch app token (an older version's)")):
         if not path.exists():
             continue
         try:

@@ -102,6 +102,55 @@ def stem_path(path: str) -> pathlib.Path:
     return cache_dir() / f"{_key(path)}-vocal.flac"
 
 
+REFINE_BACK = 0.025     # an attack frame's rise lies this far before its time
+REFINE_FWD = 0.020      # ... and this far after (a 25 ms window, 20 ms frame)
+
+
+def refine(src: str, t: float, hiss: bool = False,
+           side: float | None = None) -> float:
+    """`t` (a 20 ms mark, or a 5 ms hiss start) to the millisecond: the
+    steepest rise of the sound's 4 ms log energy near it (5-12 kHz for hiss),
+    kept nearer `t` than `side` (the tap). `t` if unreadable."""
+    import numpy as np
+    import soundfile
+    back, fwd = (0.015, 0.010) if hiss else (REFINE_BACK, REFINE_FWD)
+    try:
+        with soundfile.SoundFile(str(src)) as f:
+            rate = f.samplerate
+            a = max(0, int((t - back - 0.03) * rate))
+            f.seek(a)
+            x = f.read(int((back + fwd + 0.06) * rate), dtype="float32",
+                       always_2d=True).mean(axis=1)
+    except Exception:
+        return t
+    if hiss and len(x):
+        spec = np.fft.rfft(x)
+        hz = np.fft.rfftfreq(len(x), 1.0 / rate)
+        spec[(hz < VocalMap.HISS_HZ[0]) | (hz > VocalMap.HISS_HZ[1])] = 0
+        x = np.fft.irfft(spec, len(x))
+    win, hop = max(1, int(rate * 0.004)), max(1, int(rate * 0.001))
+    if len(x) < win + 12 * hop:
+        return t
+    c = np.concatenate([[0.0], np.cumsum(x.astype("float64") ** 2)])
+    at = np.arange(0, len(x) - win, hop)
+    e = np.log((c[at + win] - c[at]) / win + 1e-10)
+    when = (at + win / 2.0 + a) / rate
+    rise = np.convolve(np.diff(e), np.ones(3) / 3.0, "same")
+    lo, hi = t - back, t + fwd
+    cut = None                         # a tap inside the mark's frame is free
+    if side is not None and side < t - 0.015:
+        lo = cut = max(lo, (side + t) / 2.0)
+    elif side is not None and side > t + 0.015:
+        hi = cut = min(hi, (side + t) / 2.0)
+    near = np.flatnonzero((when[1:] >= lo) & (when[1:] <= hi))
+    if not len(near):
+        return t
+    got = float(when[1:][near[np.argmax(rise[near])]])
+    if cut is not None and abs(got - cut) <= 0.0015:
+        return t                       # still rising at the cut: keep the mark
+    return round(got, 3)
+
+
 def blend_path(path: str, level: float) -> pathlib.Path:
     """Where the vocal-at-`level` mix of this song is kept."""
     return cache_dir() / f"{_key(path)}-mix{int(round(level * 100)):03d}.flac"
@@ -359,6 +408,8 @@ class VocalMap:
         self._flux = None
         self._flux_cut = None
         self._notes = None
+        self._hiss = None
+        self._hiss_band = None
         self.pic = None             # see _picture; None draws the mel instead
         self.pic_top = PIC_TOP
 
@@ -557,6 +608,133 @@ class VocalMap:
                "entrances": rises, "notes": notes}
         self._marks[floor] = got
         return got
+
+    NOTE_STRENGTH = 0.25
+
+    def strengths(self, floor: float = FLOOR) -> dict:
+        """0..1 per start mark: an entrance 1, a flux attack its peak, a note
+        `NOTE_STRENGTH`. Keys are `marks(floor)["starts"]`."""
+        key = ("strength", floor)
+        if key in self._marks:
+            return self._marks[key]
+        got = self.marks(floor)
+        rises, notes = set(got["entrances"]), set(got["notes"])
+        n = len(self.onset) if self.onset is not None else 0
+        out = {}
+        for t in got["starts"]:
+            if t in rises:
+                out[t] = 1.0
+            elif t in notes:
+                out[t] = self.NOTE_STRENGTH
+            else:
+                i = int(round(t / self.frame))
+                out[t] = float(self.onset[i]) if 0 <= i < n else 0.5
+        self._marks[key] = out
+        return out
+
+    # Logistic odds that a start mark is a syllable start (fit 2026-11-26 on
+    # 55 aligned demucs+Apple songs, AUC 0.73 vs 0.68 for `strengths`).
+    CONF_W = {"prom": 3.92, "after": 4.97, "peak": -2.30, "note": -0.92}
+    CONF_B = -5.95
+    CONF_TOP = 0.4              # p at which a mark counts as fully sure
+
+    def confidence(self, floor: float = FLOOR) -> dict:
+        """0..1 per start mark: how sure it is a syllable start, from its
+        onset peak, prominence over ±0.24 s, and the vocal present after it."""
+        import numpy as np
+        key = ("conf", floor)
+        if key in self._marks:
+            return self._marks[key]
+        got = self.marks(floor)
+        notes = set(got["notes"])
+        on = np.asarray(self.onset if self.onset is not None else [], "float32")
+        pr = np.asarray(self.present if self.present is not None else [], "float32")
+        w, out = self.CONF_W, {}
+        for t in got["starts"]:
+            i = int(round(t / self.frame))
+            peak = float(on[i]) if 0 <= i < len(on) else 0.0
+            loc = on[max(0, i - 12):max(0, i + 13)]
+            prom = peak - float(np.median(loc)) if len(loc) else 0.0
+            aft = pr[max(0, i + 1):max(0, i + 4)]
+            after = float(aft.mean()) if len(aft) else 0.0
+            z = (self.CONF_B + w["prom"] * prom + w["after"] * after
+                 + w["peak"] * peak + w["note"] * (t in notes))
+            out[t] = min(1.0, 1.0 / (1.0 + np.exp(-z)) / self.CONF_TOP)
+        self._marks[key] = out
+        return out
+
+    # Sibilants and other fricatives: 5-12 kHz, which the 7.6 kHz mel misses.
+    HISS_HZ = (5000.0, 12000.0)
+    HISS_RISE = 1.5             # nats of log power over the running floor
+    HISS_FLOOR = 0.6            # seconds either side for the running median
+    HISS_LEAST = 0.03           # a shorter run is a click, not a consonant
+    HISS_BACK = 0.25            # how far before an attack its hiss may start
+    HISS_GAP = 0.01             # a dip this short inside a run is still the run
+
+    def hiss(self):
+        """Per picture column, whether the stem is hissing: 5-12 kHz power
+        over its running median. None without a picture."""
+        import numpy as np
+        if self._hiss is not None:
+            return self._hiss
+        band = self.hiss_band()
+        if band is None:
+            return None
+        step = 4                                   # median on a 20 ms grid
+        coarse = band[::step]
+        k = max(1, int(round(self.HISS_FLOOR / (PIC_HOP * step))))
+        pad = np.pad(coarse, (k, k), mode="edge")
+        med = np.median(np.lib.stride_tricks.sliding_window_view(
+            pad, 2 * k + 1), axis=-1)
+        floor = np.repeat(med, step)[:len(band)]
+        loud = float(np.percentile(band, 40))
+        self._hiss = (band - floor >= self.HISS_RISE) & (band >= loud)
+        return self._hiss
+
+    def hiss_band(self):
+        """Mean 5-12 kHz log power per picture column, or None."""
+        if getattr(self, "_hiss_band", None) is not None:
+            return self._hiss_band
+        if self.pic is None or not len(self.pic):
+            return None
+        edge = pic_edges(self.pic_top, self.pic.shape[1])
+        lo, hi = self.HISS_HZ
+        rows = [r for r in range(len(edge) - 1)
+                if edge[r] >= lo and edge[r + 1] <= hi]
+        if not rows:
+            return None
+        self._hiss_band = self.pic[:, rows[0]:rows[-1] + 1].astype(
+            "float32").mean(axis=1)
+        return self._hiss_band
+
+    def hiss_start(self, t: float, lo: float | None = None) -> float | None:
+        """Where the hiss leading into the attack at `t` began, or None: no
+        run ending near `t`, too short, or one that runs back past `lo`."""
+        on = self.hiss()
+        if on is None:
+            return None
+        rate = 1.0 / PIC_HOP
+        n = len(on)
+        a = max(0, int((t - 0.04) * rate))
+        b = min(n, int((t + 0.02) * rate) + 1)
+        hits = [i for i in range(a, b) if on[i]]
+        if not hits:
+            return None
+        end = hits[-1]
+        stop = int(max(0.0, t - self.HISS_BACK) * rate)
+        if lo is not None:
+            stop = max(stop, int(lo * rate))
+        gap = max(1, int(round(self.HISS_GAP * rate)))
+        start, j = end, end - 1
+        while j >= stop and start - j <= gap + 1:
+            if on[j]:
+                start = j
+            j -= 1
+        if start - j <= gap + 1:
+            return None                 # reached the bound still hissing
+        if (end - start + 1) / rate < self.HISS_LEAST:
+            return None
+        return start / rate
 
     # ----------------------------------------------------------- does it fit
     AGREE = 25.0

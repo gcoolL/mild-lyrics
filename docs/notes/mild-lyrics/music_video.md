@@ -419,3 +419,17 @@ femtanyl's ALL THE TIME (`ZlKSjeYIxr8`, channel "Femtanyl") had no video: the ch
 but not the Official Artist Channel badge, and the title has no "official". `_own` now also takes
 a verified channel whose squashed name equals an artist's exactly. Prefix matches still need the ♪
 or a VEVO name, so a verified "NFrealmusic" without the badge stays refused. PICK_V 11.
+
+## 2026-11-08 — A still cover caught mid-fade
+
+Solar Eclipses (Hollywood Principle) showed `VKRYgZVXDMc`, the cover held for the whole song with a fade to black at the end. The whole fetch was 1.09 MB for 209s. `still_part` scored it 0.07. The first two previews match, but the third was taken during the fade and is the same picture at 0.77 brightness, so no cell stayed within 12.
+
+`_even` now rescales a preview that is darker than the brightest one, but only where the rescaled preview then matches the brightest in `STILL_FADE` (0.95) of its lit cells, so that it is a fade and not a dim scene that moves. A preview below `STILL_DIM` (mean 6) or more than `STILL_GAIN` (3×) darker is left alone. Gain on its own does not tell a fade from motion: Playboi Carti's meh (`nMDOSLEVdBw`, a dark wall with one moving figure) has a preview 1.31× darker, against Solar Eclipses' 1.29×. Rescaling every preview lifted meh from 0.44 to 0.50, past `STILL_PART`.
+
+Measured on 500 saved picks (v9+, mq1-3 thumbnails only, no page lookups): the fade match is 1.00 for Solar Eclipses, and the best real video is 0.89. With the gate, Solar Eclipses goes from 0.07 to 0.99, one pick moves from 0.25 to 0.24, and nothing else changes. PICK_V 11→12. test_music_video 143 (a cover dimmed in one preview; dim footage), test_mv_window 31, test_mv_misses all passed.
+
+## 2026-11-24: slideshows
+
+NI4NI (Vylet Pony) showed `Yiy-plVqG64`, the artist's own "【Music】NI4NI » For the Official ULTRAKILL Cybergrind OST" upload: a few still pictures, a new one in each preview, so `still_part` passed it. Its picture stream is tiny for its size: 3.29 MB for 259s at 720p60 (itag 298), 0.11 bits a pixel a second. The five kept 720p30 fetches (itag 136) run 0.6–1.0, and the lowest of the 12 fetches in follow.log (52 KB/s, format unknown) is ≥0.45 if it was 720p.
+
+`find` now looks up each candidate that passes the previews with `stream()` (the lookup playing it makes anyway, kept per video, so a kept pick costs no extra ask) and passes over one under `SLIDES` (0.2) for the next. `rate_of` takes filesize over length, else vbr/tbr; no size or shape means no answer, and the video is kept. Only 12 fetched picks were available to calibrate against, so the margin above the threshold is thin on data. A slow pan over stills would encode higher and still pass. PICK_V 12→13. test_music_video 144, test_mv_window 31, test_mv_heard 19.

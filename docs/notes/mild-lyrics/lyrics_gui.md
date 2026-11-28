@@ -2,6 +2,82 @@
 
 Comments lifted out of `mild-lyrics/lyrics_gui.py`. Docstrings stayed in the code, and so did tool directives (`noqa`, `pragma`, the shebang).
 
+## 2026-11-21 — typing in the settings search
+
+Each key cost ~13 ms offscreen at 1080p (first key ~50 ms). A search builds
+every page's rows (`dr_rows`, 22 pages), and one key asked for them three
+times: `_dr_first_hit`, then `dr_layout` and the nav's "does this page show
+anything" in the paint. Rows are now kept per input (`_dr_memo`, keyed on
+`_dr_rev` and the source/sync order, dropped when a timed redraw finds the values changed with no
+input), the nav reads a search's rows (`dr_page_has`), and each row's folded
+search text is kept (`_dr_hay`). Median 12.9 → ~9 ms; what is left is drawing.
+The first key's other 35 ms was "Forget credentials" parsing gui.json and its
+.bak (3.9 MB each) for the Genius token, again after every settings save:
+`caches._token_in` now finds the key by pattern and parses the whole file
+only when the key shows up more than once. First key ~28 ms.
+Still a hitch on the first letter of a session: the first search paid
+one-time costs that no plain open does (every page's heading, rows and
+values). `warm_drawer` now also draws a search for "e" and reads its values,
+and the credentials count is taken on a thread (`_creds_held`, at most every
+5 s) since gui.json is saved often and each save made the next paint read it
+again. First key ~11 ms against a ~8 ms median.
+Bench: memory/bench/searchlag.py.
+
+## 2026-11-15 — the drawer's pages
+
+Case: the drawer listed the classic menu's 18 sections as they were. "Home" held 45 rows (playback, Sing, the sleep timer, casting, backups, shelves), Background held the layout and the on-screen buttons, Motion held the frame rate and the battery rows, Text held the review rows.
+
+The drawer now has its own pages, `DRAWER_PAGES`: (group, page, items), built once into `DRAWER_NAV` and `DRAWER_PAGE_OF` (menu index to page). The nav lists 22 pages under five group names: Look, Lyrics, Playback, Connect, App. `MENU_SECTIONS` and the classic menu are unchanged, and so is what shared settings carry (`SHARE_SECTIONS` goes by section). The open page is the selected row's page (`dr_page`), so everything that sets `menu_idx` still lands right. `dr_section_to` takes a page name, or a section name as before. `DRAWER_ORDER` is kept only for sections a page takes whole with `("rest", section)`: Sources, Discord, plugins. A row no page names lands with its section's rest, and a section no page takes (a plugin's) gets its own page under a Plugins group, so nothing can go missing. A page whose rows are all hidden is left out of the nav and stepped over by Tab.
+
+The nav keeps its rows at the old full size and scrolls by wheel (`dr_nscroll`, in the kept picture's key); the open page is kept in view.
+
+Rows that did not fit:
+- The widest slider label of a page wrapped: the track's 8u hit pad was not counted when sizing the track.
+- Segments with a note beside them ("auto · Mild Lyrics") squeezed the label onto two lines; the note's width now counts, and the row becomes a select.
+- Six background tiles in one row cut their notes off; past four, tiles go in two rows (`dr_tile_grid`).
+- Cache rows say the cache's name under a Caches heading; the button says Clear. "clear" still finds them through the key.
+
+Checked offscreen on the real window at 1920x1080 and 1100x680: every menu row on exactly one page, Tab and Shift+Tab through all pages, every nav entry clicked, search, the kept picture equal to a fresh one.
+
+## 2026-11-08 — text-art files: drop without a freeze
+
+Case: a generated Bad Apple TTML, 15 MB: 3286 lines (one per video frame,
+67 ms each), each line 24 rows of 64 braille and block cells (⠀ █ ▀ ▄)
+split by spaces, about 3.4M characters in all. Dropping it froze the window
+for about 4 s, and its first paint took another 9.5 s (measured offscreen
+with their settings, amll, 1920x1020).
+
+Where the time went, and what changed:
+- Reading (4.0 s -> 0.65 s): three per-character Python loops over every
+  line looking for letters that were not there. `LS._latin` is a regex for
+  [A-Za-z]; `SL.foreign` finds candidates with a regex for word characters
+  past Latin-1 (checked: no letter is missed); `LANG.is_rtl` returns at
+  once when no code point of bidi class R/AL is present (ranges enumerated
+  from unicodedata).
+- Wrapping (first paint 9.5 s -> 2.0 s): `split_to_fit` measured every
+  growing prefix of an over-wide word (O(n^2), 564k horizontalAdvance
+  calls). `_greedy_chunks` guesses each cut from per-letter advances
+  (accumulate + bisect) and measures either side of it; same cuts as the old
+  loop on 2700 random CJK/Latin/Arabic/kerning strings in three faces, so the
+  bad-apple frames came out pixel-identical to HEAD. Box, block and braille
+  runs (U+2500-259F, U+2800-28FF) are measured as the sum of their cells: they
+  do not kern or shape, 0 px off in eight faces at four sizes.
+- The rest of the first paint: `lay_first` lays out a document longer than
+  RD.LONG_DOC lines a 6 ms slice per turn before it goes up, with the old
+  lyrics still moving (frames ~7 ms throughout), then `put_up_laid` keeps
+  those rows for every line laid from the same timed pieces (the job's lines
+  have no credits row; a top one shifts indices by one). First paint after
+  it: ~150 ms. The document goes up 3-4 s after the drop. A track change or
+  R during the slicing lets the job go, and the file is still saved for the
+  track. Songs (never near 400 lines; the longest fetched is 135) take the
+  old path unchanged.
+- `save_dropped` writes UTF-8 JSON: escaped, the braille made a 61 MB file.
+
+Still slow: each 67 ms line is a ~4000 px tall block, so amll builds new
+blurred pictures and per-word emphasis for it 15 times a second; frames
+after the switch run p50 ~30 ms with 100-150 ms ones. That is drawing the
+content, not bookkeeping.
+
 ## 2026-10-29 — Font applies to: lyrics or everywhere
 
 `font_where` (Text, under Font; default everywhere, the old behaviour).
@@ -1721,6 +1797,16 @@ Docstrings shortened in `mild-lyrics/lyrics_gui.py` on 2026-10-25. The full text
 > records, and Jack White's "No Name" -- and since a page without an animation
 > is skipped rather than fatal, matching on the title alone walked straight
 > past NF and hung Jack White's video on his record.
+
+**Compilations (2026-11-27).** Grand Theft Auto VI: The Album is filed under
+"Various Artists", so no player's artist (Dua Lipa, Gunna, or "Grand Theft Auto
+VI" itself) ever matched it and every track was memoised as a miss, though its
+page has a motion cover. `_compiled` now lets a Various Artists hit through
+when its name matches exactly or past the edition suffix (rank 0/1) and the
+artist either plays on it (the lookup's track list, credits split on , & feat.
+x) or is part of the album's name. Other album artists still have to match, so
+NF/Jack White stays apart. MOTION_MISS_SINCE moved to 1795812000 so the old
+misses are asked again.
 
 ### `MotionArt`
 
@@ -15048,6 +15134,16 @@ Measured over the source and Spicy caches at 120ms (about 17.5k multi-piece word
 
 A seam whose syllables have any break between them (next start more than `GAP_EPS`, 0.5ms, after this end) is now a wall in `_join_flat`, whatever the tolerance. Before, a short break could still merge when the corners sat within `tol` of an even sweep. `GAP_EPS` only absorbs float noise; TTML times are whole milliseconds, so a 1ms break already holds. The wall is per seam: in "a·ny ‖ thing" the flat "a·ny" still merges.
 
+## 2026-11-15 — Merge flat splits: the tolerance follows the pace
+
+The setting's milliseconds are meant at a `PACE` (250ms) syllable. In `_flat_group` a group whose even share per syllable is longer gets proportionally more, up to `PACE_MOST` (2×) at 500ms and beyond; a faster group gets the setting exactly as before, so nothing that merged stops merging.
+
+A fixed number of milliseconds was lenient on fast syllables and strict on slow ones. At the slider's top (120ms), slow songs kept splits that are sung evenly for their pace: Keep You (Duumu, sundial) kept 9 of 28, among them "rea·sons" at 394/648ms and "rot·ten" at 453/794ms; Chasing Clouds (Bad Computer, Danyka Nadeau) kept "cha·sing" at 469/217ms three times. With the pace scaling Keep You keeps 1 ("li·gion", 454/1147ms) and Chasing Clouds 2 ("a·lone" 295/891ms, "ef·forts" 251/1229ms).
+
+The cap is what keeps a held syllable split however long it is held: without it the allowance grows with the word, which is the fraction-of-the-word rule that merged away boundaries 300–465ms out. With the cap, 240ms is the most any seam is allowed at the top setting.
+
+Over the 81 files in `lyrics/made` (3,524 seams), seams merged at 40 / 80 / 120ms: 1,826 / 2,210 / 2,441 before, 1,913 / 2,367 / 2,649 now. `DRIFT` scales with it, since the run test goes through the same function.
+
 ## 2026-10-31 — Lone ad-libs as lines
 
 Setting `lone_adlibs` (Text ▸ Ad-libs and credits; default off since 2026-11-03). `SL.lone_adlibs` runs in `build_lines` on a copy, so `raw`, exports and the editor never see it. It turns two kinds of ad-lib into lead lines:
@@ -15133,3 +15229,48 @@ Report: YouTube in a Windows browser, and partway through a song the lyrics went
 `_prev[who]` keeps the last reading (tid, pos, stamp, the session's own length). For the same tid: a paused reading with an unchanged stamp, or any reading off an empty timeline, carries our place instead (unless that runs past the length). A session length under half the song's (≥60s) and under 180s is an ad: Paused at the held place, still showing the song's length. A different cut of similar length is not treated as an ad. `_seek_here` sets the carried place, so a seek on an empty timeline is kept. Each hold writes one `smtc-held` row to follow.log (why: stale/blank/ad, kept, said, own, was_own). Tests: test_platforms.py, "the same song never falls back to an old write" and the two sections after it. 7 of their 13 checks fail with the guards off. Not run on Windows.
 
 Same day: the browser was LibreWolf. It uses Firefox's SMTC code, so the empty timeline is the likely case. LibreWolf ships uBlock Origin, so ads are unlikely. One more path to 0:00 on an empty timeline: the length is the catalogue's. If the video runs past it, `raw + lead` stops being a clock, and the anchored fallback is `raw`, which is 0. The carry now stands as the clock whenever the previous reading was clocked. On an empty timeline it is not bounded by the catalogue length (that is another cut). LibreWolf's AUMID (an install-path hash) is not in AUMID_NAMES, so the Player row shows the hex. On Windows that name is only a label. 9 of the 15 new checks fail with the guards off.
+
+## 2026-11-09 — Font names beyond Google Fonts
+
+`fetch_font` tries Google's repo, Google's CSS, then Fontsource (its ~120
+non-Google fonts only: Iosevka, Monaspace, Commit Mono, DejaVu…; its Google
+copies are per-script subsets, which would lose CJK) and Fontshare (~100 ITF
+fonts: Satoshi, General Sans, Clash Display…, the variable file via `@1`).
+Fontshare registers as "X Variable" and some files drop spaces ("CommitMono"),
+so `resolve_font` also matches on `_font_key` (letters and digits, trailing
+"variable" dropped); without it the cached file was missed at startup.
+
+
+## 2026-11-14 — Windows fullscreen border: lines at the edges, lost fullscreen state
+
+A 1.2.3 capture (GPU canvas, 2560x1440 at 200Hz) shows a 1px grey line (about 118,118,118) on all four screen edges in fullscreen. That is the `WS_BORDER` from the 11-03 exclusive-fullscreen fix, drawn inside the monitor's rectangle. The same capture shows the pointer never hiding in fullscreen.
+
+Both come from where the border sat. Qt's Windows plugin re-derives the state on every `WM_SIZE` (`QWindowsWindow::isFullScreen_sys`, read in the 6.8 source): the window is fullscreen only while its client rectangle equals the screen's. Qt allows for a border only when its own `HasBorderInFullScreen` flag is set, which PyQt cannot set after the window exists. The border made the client 2px smaller each way, so Qt dropped to `WindowNoState`: `isFullScreen()` was False, the idle pointer was not hidden, Esc closed the app instead of leaving fullscreen, and the fullscreen key entered again.
+
+`_fullscreen_border` now sets the style and then moves the window once (`_border_off_screen`, one `SetWindowPos` with `SWP_FRAMECHANGED`): the outer rectangle is the monitor's grown by 1px on each side, so the border is off the screen and the client is the monitor exactly. A window region clips it to the monitor, so nothing shows on a neighbouring screen. `leave_fullscreen` removes the region (`_unclip`) before `showNormal`; Qt restores the saved style and geometry. The tray's return and the mini player's exit go through `enter_fullscreen`, where they called `showFullScreen` and got no border.
+
+`fullscreen-state-lost` is written to follow.log if Qt does not report fullscreen 300ms after entering.
+
+Not tried on Windows. Open: whether a driver still promotes the window when its client equals the monitor and only the style and the outer rectangle differ. If the black screen at alt-tab returns, that is the answer, and the next step is one extra client row below the screen with the state kept by hand.
+
+## 2026-11-22: ad-libs as written
+
+`Early ad-libs above their line` (`adlibs_reorder`, default on) is the BG_LEAD lift in `SL._timeline`: an ad-lib sung 0.3s+ before its lead is drawn above it. Off, `build_lines` runs `SL.as_written`, which puts each group back in its file's order: a TTML `x-bg` span written before the lead's spans (`WrittenAhead` from `parse_ttml`, `written_ahead` on the line) above it, the rest under it, in `bg_nth` order. Sources that give no place (Spicy JSON, LRC folds) keep every ad-lib under its lead. `Ad-libs as written while reviewing` (`review_adlibs_written`) applies the same only while `review_mode_on()`; `adlibs_order_step` rebuilds the lines when review starts or stops, from `review_mode_renderer`, `editor_closed` and the Review marks row. Runs before `lone_adlibs`, so lifted lone runs still follow their own rule.
+
+## 2026-11-28: the wall and vignette built in device pixels
+
+At a 125% display the full-size wall (`scene_layer`, div 1 on the CPU) and the vignette (`fade_layer`)
+were built at logical size, so every frame rescaled 1920x1080 through Qt's filter. Qt hands that work to
+its GUI thread pool, which showed on a Windows laptop as six "Thread (pooled)" threads at about 20% each.
+Both are now built at the window's pixel ratio and drawn through `device_blit`. Even a 1:1 draw under
+a 1.25 device scale takes Qt's resampling path (0.7-0.9 ms CPU in a microbench), but a world transform
+of 1/k makes the combined matrix identity, so the draw is a plain copy (0.18 ms, the same pixels).
+
+Offscreen bench with the laptop's settings (amll, mesh blobs, blur 1, debug full, CPU drawing, RGB32
+target at dpr 1.25), interleaved runs: process CPU 107% -> 80% of a core, `_paint_scene` 1.7 -> 1.0 ms,
+`_paint_fade` 0.9 -> 0.35 ms. Fixed-clock frames old vs new: outside the debug overlay's live numbers,
+max 2/255, 14% of pixels off by 1 (the mesh drawn at device resolution rather than upscaled).
+
+What is left on that bench is mostly the out-of-focus lines: dpr-1 blurred pictures under the amll line
+scale, about 2 M device pixels a frame filtered. That's the look on the CPU, and the GPU canvas
+draws it for next to nothing, which is why Windows' GPU auto now picks the GPU (gpu_canvas.md).

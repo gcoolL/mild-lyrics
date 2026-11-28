@@ -234,6 +234,74 @@ class Tracker:
             self.on_row(cur)
 
 
+def spans(rows: list[dict], now: float | None = None, months: int = 4) -> list[tuple[str, float, float]]:
+    """Recap periods the log reaches, as (label, start, end): this month and the ones before it, then each year."""
+    if not rows:
+        return []
+    now = time.time() if now is None else now
+    first = min(r.get("t", now) for r in rows)
+    lt = time.localtime(now)
+    out, y, m = [], lt.tm_year, lt.tm_mon
+    for _ in range(months):
+        a = time.mktime((y, m, 1, 0, 0, 0, 0, 0, -1))
+        b = time.mktime((y + (m == 12), m % 12 + 1, 1, 0, 0, 0, 0, 0, -1))
+        if b <= first:
+            break
+        out.append((time.strftime("%B %Y", time.localtime(a)), a, b))
+        y, m = (y - 1, 12) if m == 1 else (y, m - 1)
+    for year in range(lt.tm_year, time.localtime(first).tm_year - 1, -1):
+        out.append((str(year), time.mktime((year, 1, 1, 0, 0, 0, 0, 0, -1)),
+                    time.mktime((year + 1, 1, 1, 0, 0, 0, 0, 0, -1))))
+    return out
+
+
+def recap(rows: list[dict], start: float, end: float) -> dict:
+    """One period of the log (`rows` is all of it, oldest first) as a recap's figures."""
+    day = lambda t: time.strftime("%Y-%m-%d", time.localtime(t))        # noqa: E731
+    key = lambda r: (r.get("title", "").lower(), r.get("artist", "").lower())   # noqa: E731
+    lead = lambda r: (artists_of(r.get("artist", "")) or [""])[0]       # noqa: E731
+    mine = [r for r in rows if start <= r.get("t", 0) < end]
+    played = [r for r in mine if PlayLog.counted(r)]
+    songs, artists, last = Counter(), Counter(), {}
+    secs_by_artist: Counter = Counter()
+    days: Counter = Counter()
+    hours = [0.0] * 24
+    for r in mine:
+        days[day(r["t"])] += r.get("s", 0)
+        hours[time.localtime(r["t"]).tm_hour] += r.get("s", 0)
+    for r in played:
+        songs[key(r)] += 1
+        last[key(r)] = r
+        if lead(r):
+            artists[lead(r)] += 1
+            secs_by_artist[lead(r)] += r.get("s", 0)
+    before = {lead(r).lower() for r in rows if r.get("t", 0) < start and PlayLog.counted(r)}
+    found = [a for a in artists if a.lower() not in before]
+    skips: Counter = Counter()
+    for r in mine:
+        if r.get("skip"):
+            skips[key(r)] += 1
+            last.setdefault(key(r), r)
+    streak = best = 0
+    prev = None
+    for d in sorted({day(r["t"]) for r in played}):
+        t = time.mktime(time.strptime(d, "%Y-%m-%d"))
+        streak = streak + 1 if prev is not None and 0 < t - prev < 86400 * 1.5 else 1
+        best, prev = max(best, streak), t
+    top_day = max(days.items(), key=lambda kv: kv[1]) if days else None
+    worst = skips.most_common(1)
+    return {"secs": sum(r.get("s", 0) for r in mine), "plays": len(played), "songs": len(songs),
+            "artists": len(artists), "lines": sum(r.get("lines", 0) for r in mine),
+            "top_songs": [(last[k], n) for k, n in songs.most_common(5)],
+            "top_artists": [(a, n, secs_by_artist[a]) for a, n in artists.most_common(5)],
+            "first": played[0] if played else None,
+            "new_artists": sorted(found, key=lambda a: -artists[a])[:3], "new_count": len(found),
+            "top_day": top_day, "streak": best, "days": len(days),
+            "peak_hour": max(range(24), key=lambda i: hours[i]) if any(hours) else None,
+            "skipped": (last[worst[0][0]], worst[0][1]) if worst and worst[0][1] >= 3 else None,
+            "since": min((r["t"] for r in mine), default=None)}
+
+
 def by_day(rows: list[dict]) -> dict[str, list[dict]]:
     """Rows grouped as Today / Yesterday / a date, newest first."""
     out: dict[str, list[dict]] = defaultdict(list)
@@ -245,3 +313,69 @@ def by_day(rows: list[dict]) -> dict[str, list[dict]]:
             time.strftime("%A %d %B", time.localtime(r.get("t", 0))).upper()
         out[label].append(r)
     return out
+
+
+AGO = [(60, "five years ago"), (48, "four years ago"), (36, "three years ago"), (24, "two years ago"),
+       (12, "a year ago"), (6, "six months ago"), (3, "three months ago"), (1, "a month ago")]
+THEN_SLACK = 3          # days either side of the date that still count as "this day"
+THEN_MIN = 3            # songs a date needs before it is worth a shelf
+FADED_WINDOW = 30       # days a song was played a lot within
+FADED_PLAYS = 4         # ...this many times at least
+FADED_QUIET = 60        # days without it since
+
+
+def _song(r: dict) -> tuple[str, str]:
+    return (r.get("title", "").lower(), r.get("artist", "").lower())
+
+
+def _months_back(now: float, months: int) -> float:
+    """The same day of the month `months` earlier, the month's last day if it has no such day."""
+    lt = time.localtime(now)
+    m = lt.tm_year * 12 + lt.tm_mon - 1 - months
+    y, mo = divmod(m, 12)
+    last = time.localtime(time.mktime((y + (mo == 11), (mo + 1) % 12 + 1, 1, 12, 0, 0, 0, 0, -1)) - 86400).tm_mday
+    return time.mktime((y, mo + 1, min(lt.tm_mday, last), 12, 0, 0, 0, 0, -1))
+
+
+def on_this_day(rows: list[dict], now: float | None = None, n: int = 12) -> tuple[str, list[dict]]:
+    """(how long ago, songs played around this date then, most played first), the furthest back
+    the log has THEN_MIN songs for; ("", []) with none."""
+    now = time.time() if now is None else now
+    for months, label in AGO:
+        mid = _months_back(now, months)
+        a, b = mid - (THEN_SLACK + 0.5) * 86400, mid + (THEN_SLACK + 0.5) * 86400
+        count, last = Counter(), {}
+        for r in rows:
+            if a <= r.get("t", 0) < b and PlayLog.counted(r):
+                count[_song(r)] += 1
+                last[_song(r)] = r
+        if len(count) >= THEN_MIN:
+            return label, [last[k] for k, _c in count.most_common(n)]
+    return "", []
+
+
+def faded(rows: list[dict], now: float | None = None, n: int = 12) -> list[dict]:
+    """Songs played FADED_PLAYS times within FADED_WINDOW days and not at all for FADED_QUIET,
+    the most played first; one whose last row was a skip was left on purpose."""
+    now = time.time() if now is None else now
+    times: dict[tuple, list[float]] = defaultdict(list)
+    last: dict[tuple, dict] = {}
+    for r in rows:
+        k = _song(r)
+        if PlayLog.counted(r):
+            times[k].append(r.get("t", 0))
+        last[k] = r
+    out = []
+    for k, ts in times.items():
+        if last[k].get("skip") or now - last[k].get("t", 0) < FADED_QUIET * 86400:
+            continue
+        ts.sort()
+        peak = j = 0
+        for i, t in enumerate(ts):
+            while t - ts[j] > FADED_WINDOW * 86400:
+                j += 1
+            peak = max(peak, i - j + 1)
+        if peak >= FADED_PLAYS:
+            out.append((peak, ts[-1], last[k]))
+    out.sort(key=lambda x: (-x[0], -x[1]))
+    return [r for _p, _t, r in out[:n]]

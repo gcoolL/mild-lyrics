@@ -31,6 +31,18 @@ def delay() -> float:
     return _got["sec"] if _got["ok"] else 0.0
 
 
+LOSSLESS = frozenset({".wav", ".flac", ".aif", ".aiff", ".w64", ".wv", ".ape"})
+LOSSLESS_GAP = 0.030    # Qt's position leads lossy sound by this much more
+
+
+def for_source(path, d: float) -> float:
+    """The delay to take off for this file: Qt reads lossless files ~30 ms
+    later than lossy ones (2026-11-26, docs/notes/mild-lyrics/out_delay.md)."""
+    import os
+    ext = os.path.splitext(str(path or "").split("?", 1)[0])[1].lower()
+    return max(0.0, d - LOSSLESS_GAP) if ext in LOSSLESS else d
+
+
 STRETCH_WINDOW = 0.12   # Qt's Signalsmith Stretch presetDefault block, seconds
 
 

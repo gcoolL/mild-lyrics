@@ -28,6 +28,10 @@ class_name = "Listen"
 name = "SPLITS"
 class_name = "Splits"
 
+[[durable_objects.bindings]]
+name = "CONNECTS"
+class_name = "Connect"
+
 # The free plan only has SQLite-backed Durable Objects.
 [[migrations]]
 tag = "v1"
@@ -48,3 +52,8 @@ new_sqlite_classes = ["Listen"]
 [[migrations]]
 tag = "v4"
 new_sqlite_classes = ["Splits"]
+
+# Mild Connect: a person's paired phones and computers.
+[[migrations]]
+tag = "v5"
+new_sqlite_classes = ["Connect"]

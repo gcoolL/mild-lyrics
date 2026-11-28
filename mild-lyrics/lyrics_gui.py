@@ -73,6 +73,13 @@ Everything above persists to ~/.config/spicy-lyrics/gui.json between runs.
 
 from __future__ import annotations
 
+import sys as _sys
+if "--pipe" in _sys.argv[1:] and __name__ == "__main__":      # a status bar's reader: no window, no imports
+    import os as _os
+    _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+    import line_feed as _LF
+    _sys.exit(_LF.main(_sys.argv))
+
 import argparse
 import bisect
 import copy
@@ -92,6 +99,7 @@ import statistics
 import shutil
 import subprocess
 import functools
+import itertools
 import sys
 import threading
 import time
@@ -111,6 +119,9 @@ import lyric_formats as LF  # noqa: E402
 import macplayer as MP  # noqa: E402
 import noconsole  # noqa: E402
 import updater as UP  # noqa: E402
+import ytdlp_fresh  # noqa: E402
+ytdlp_fresh.use()                    # before anything imports yt_dlp
+import new_features as NF  # noqa: E402
 import renderers as RD  # noqa: E402
 import review as RV  # noqa: E402
 import language as LANG  # noqa: E402
@@ -127,6 +138,17 @@ import plugin_overlay as PO  # noqa: E402
 import listen_along as LN  # noqa: E402
 import lastfm as FM  # noqa: E402
 import tray as TR  # noqa: E402
+import sleep_timer as ST  # noqa: E402
+import line_loop as LL  # noqa: E402
+import line_feed as LFD  # noqa: E402
+import overlay_page as OP  # noqa: E402
+import radio as RDO  # noqa: E402
+import lyric_game as LGM  # noqa: E402
+import pitch_score as PSC  # noqa: E402
+import seek_wave as SW  # noqa: E402
+import desktop_strip as DS  # noqa: E402
+import remote as RM  # noqa: E402
+import connect as CN  # noqa: E402
 import market_tab as MT  # noqa: E402
 import power as PW  # noqa: E402
 import gpu_canvas as GC  # noqa: E402
@@ -140,9 +162,12 @@ import local_player as LP  # noqa: E402
 import out_delay as OD  # noqa: E402
 import yt_captions as YC  # noqa: E402
 import music_video as MV  # noqa: E402
+import kawarp as KW  # noqa: E402
 import home_icons as HI  # noqa: E402
 import mpris_player as MPR  # noqa: E402
+import win_smtc as WSM  # noqa: E402
 import live_audio as LV  # noqa: E402
+import recognise as RC  # noqa: E402
 import audio_analysis as AA  # noqa: E402
 import periodic as PT  # noqa: E402
 from difflib import SequenceMatcher  # noqa: E402
@@ -168,9 +193,9 @@ from PyQt6.QtCore import (  # noqa: E402
     QAbstractNativeEventFilter, QEvent, QLineF, QPointF, QRectF, Qt, QThread, QTimer, QUrl, pyqtSignal, QObject,
 )
 from PyQt6.QtGui import (  # noqa: E402
-    QBrush, QColor, QDesktopServices, QPolygonF, QFont, QFontDatabase, QFontMetricsF, QImage,
+    QBrush, QColor, QCursor, QDesktopServices, QPolygonF, QFont, QFontDatabase, QFontMetricsF, QImage,
     QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QRadialGradient, QRegion,
-    QTextDocument,
+    QTextDocument, QTransform,
 )
 from PyQt6.QtWidgets import (QApplication, QCheckBox, QDialog, QFileDialog,  # noqa: E402
                              QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMenu,
@@ -259,7 +284,7 @@ UNPAUSE_DELAY = 0.25
 
 APP_NAME = "Mild Lyrics"
 APP_SLUG = "mild-lyrics"
-APP_VERSION = "1.2.3"
+APP_VERSION = "1.2.4"
 
 SAY_DRIFT = 0.25
 SAY_EVERY = 0.5
@@ -336,7 +361,6 @@ SRC_LABEL = {"spicy": "Spicy Lyrics Community", "apple": "Apple Music",
              "qq": "QQ Music",
              "netease": "NetEase", "kugou": "Kugou", "kuwo": "Kuwo",
              "lrcmodel": "lrc.red (model)",
-             "mxm": "Musixmatch",
              "lrclib": "LRCLIB",
              "genius": "Genius"}
 
@@ -367,7 +391,7 @@ SRC_ATTR = {"spicy": "src_spicy", "apple": "src_apple", "amll": "src_amll",
             "qq": "src_qq", "netease": "src_netease",
             "kugou": "src_kugou", "kuwo": "src_kuwo",
             "lrcmodel": "src_lrcmodel",
-            "mxm": "src_mxm", "lrclib": "src_lrclib",
+            "lrclib": "src_lrclib",
             "genius": "src_genius"}
 SRC_DEFAULT = list(LS.SOURCES)
 SYNC_DEFAULT = LS.sync_entries(SRC_DEFAULT)
@@ -386,6 +410,7 @@ DEFAULTS = {
     "backdrop": "auto",
     "mesh_style": "blobs", "mesh_tint": 1.0, "mesh_spread": 1.0,
     "mesh_colours": 4,
+    "kawarp_warp": 1.0, "kawarp_blur": 8, "kawarp_saturation": 1.5, "kawarp_scale": 1.0,
     "align": "left", "pop": 1.0, "line_drop": 1.0,
     "viz": 0.0, "viz_mode": "bloom", "viz_dim": 0.0,
     "edge": 1.0, "focus": 0, "line_spacing": 1.0, "sung_colour": "white",
@@ -394,6 +419,7 @@ DEFAULTS = {
     "beat": 1.0,
     "merge_ms": 0.0,
     "scroll_lead": 0.35, "focus_height": 0.40, "hide_gaps": False,
+    "resume_button": False, "status_pills": True,
     "auto_time": True, "unpause_delay": UNPAUSE_DELAY,
     "any_player": False, "song_max": 15.0, "open_spotify": False, "port_hint": True,
     "tray": TR.DEFAULT, "tray_told": False,
@@ -407,7 +433,7 @@ DEFAULTS = {
     "src_unison": True,
     "src_qq": True, "src_netease": True,
     "src_kugou": True, "src_kuwo": True, "src_lrcmodel": True,
-    "src_mxm": True, "src_lrclib": True,
+    "src_lrclib": True,
     "src_genius": True,
     "spotify_lookup": False,
     **{key: True for key in BLEND_KEY.values()},
@@ -415,14 +441,17 @@ DEFAULTS = {
     "fold_adlibs": True,
     "adlibs_with_line": True,
     "lone_adlibs": False, "lone_adlibs_set": False,
+    "adlibs_reorder": True,
     "credits_top": False,
     "credit_faces_on": True,
     "review_marks": False, "review_renderer": "keep",
     "review_on_editor": False, "review_on_ttml": False,
     "review_auto_as": "beside",
+    "review_adlibs_written": False,
     "people_skip": "",
     "people_pick": "",
     "uncensor": True,
+    "recognise": False,
     "ne_graft": True,
     "fetch_ahead": 3,
     "spin": 0.0,
@@ -460,6 +489,7 @@ DISCORD_MS = 500
 DISCORD_NOTE_ROWS = 4             # under the preview: room for its hints
 DEVICE_POLL_IDLE = 10.0
 DEVICE_APP = "spotify"
+OWN_PLAYER_APP = "mild lyrics"      # local_player's app name: its offsets_device keys
 ZERO_WORD = {"fps_cap": "screen", "discord_paused_for": "never"}
 # The plugins' clock: the finest interval api.every() can ask for.
 PLUGIN_MS = 100
@@ -467,7 +497,8 @@ PLUGIN_MS = 100
 GLOW_FULL = 0.40
 GLOW_FLOOR = 0.20
 BLACK_KNEE = 0.15         # cover luma from which true black leaves the wash whole
-BG_MODES = ["art", "mesh", "solid", "clear", "clear-framed"]
+BG_MODES = ["art", "kawarp", "mesh", "solid", "clear", "clear-framed"]
+KAWARP_KEYS = ("kawarp_warp", "kawarp_blur", "kawarp_saturation", "kawarp_scale")
 # The see-through walls. clear-framed is clear keeping its title bar.
 CLEAR_MODES = ("clear", "clear-framed")
 FRAME_GRIP = 6
@@ -524,6 +555,7 @@ MENU_SECTIONS = [
         ("Detect ad-libs",    "fold_adlibs",  "bool",   None),
         ("Ad-libs only with their line", "adlibs_with_line", "bool", None),
         ("Lone ad-libs as lines", "lone_adlibs", "bool", None),
+        ("Early ad-libs above their line", "adlibs_reorder", "bool", None),
         ("Credits on top",    "credits_top",  "bool",   None),
         ("Sync makers' profile pictures", "credit_faces_on", "bool", None),
         ("Review marks",      "review_marks", "bool",   None),
@@ -531,6 +563,7 @@ MENU_SECTIONS = [
         ("Review when the TTML Editor opens", "review_on_editor", "bool", None),
         ("Review when a TTML is loaded", "review_on_ttml", "bool", None),
         ("Review opens as",   "review_auto_as", "choice", REVIEW_AUTO),
+        ("Ad-libs as written while reviewing", "review_adlibs_written", "bool", None),
         ("Font",              "font_name",    "text",   None),
         ("Font applies to",   "font_where",   "choice", FONT_WHERE),
     ]),
@@ -550,6 +583,7 @@ MENU_SECTIONS = [
         ("Scroll ahead",      "scroll_lead",  "num",    (0.0, 1.5, 0.05, "{:.2f}s")),
         ("Current line position", "focus_rise",   "num",    (0.25, 0.85, 0.01, "{:.2f}")),
         ("Hide idle gaps",    "hide_gaps",    "bool",   None),
+        ("Resume button",     "resume_button", "bool",  None),
         ("Frame rate cap",    "fps_cap",      "num",    (0, 240, 5, "{:.0f} fps")),
         ("GPU drawing",       "gpu",          "choice", GC.MODES),
         ("Draw ahead",        "frame_ahead",  "choice", GC.MODES),
@@ -571,6 +605,10 @@ MENU_SECTIONS = [
         ("Mesh strength",     "mesh_tint",    "num",    (0.0, 2.5, 0.1,  "{:.1f}")),
         ("Mesh spread",       "mesh_spread",  "num",    (0.3, 2.5, 0.1,  "{:.1f}")),
         ("Mesh colours",      "mesh_colours",  "num",    (1, 4, 1,        "{:.0f}")),
+        ("Kawarp warp",       "kawarp_warp",   "num",    (*KW.RANGES["warp"], 0.05, "{:.2f}")),
+        ("Kawarp blur",       "kawarp_blur",   "num",    (*KW.RANGES["passes"], 1, "{:.0f} passes")),
+        ("Kawarp saturation", "kawarp_saturation", "num", (*KW.RANGES["saturation"], 0.1, "{:.1f}")),
+        ("Kawarp zoom",       "kawarp_scale",  "num",    (*KW.RANGES["scale"], 0.1, "{:.1f}x")),
         ("Visualiser",        "viz",          "num",    (0.0, 3.0, 0.25, "{:.2f}")),
         ("Visualiser mode",   "viz_mode",     "choice", VIZ_MODES),
         ("Visualiser dim",    "viz_dim",      "num",    (0.0, 1.0, 0.05, "{:.2f}")),
@@ -589,6 +627,7 @@ MENU_SECTIONS = [
         ("Album art side",    "art_side",     "choice", ART_SIDES),
         ("Volume slider",     "show_volume",  "bool",   None),
         ("Settings button",   "show_gear",    "bool",   None),
+        ("Status notifications", "status_pills", "bool", None),
         ("Middle click scroll", "middle_scroll", "bool", None),
         ("Animated cover",    "motion_art",   "bool",   None),
         ("Visualiser ring on cover", "art_halo",     "bool",   None),
@@ -619,6 +658,7 @@ MENU_SECTIONS = [
         ("Spotify lookup",    "spotify_lookup", "bool", None),
         ("Fetch ahead",       "fetch_ahead",  "num",    (0, 7, 1, "{:.0f} tracks")),
         ("Uncensor words",    "uncensor",     "bool",   None),
+        ("Recognise by sound", "recognise",   "bool",   None),
         ("Block syncs by",    "people_skip",  "text",   None),
         ("Prefer syncs by",   "people_pick",  "text",   None),
     ]),
@@ -627,7 +667,6 @@ MENU_SECTIONS = [
     ] + [
         ("Lines from Apple",      "blend_base_apple",  "bool", None),
         ("Lines from LRCLIB",     "blend_base_lrclib", "bool", None),
-        ("Lines from Musixmatch", "blend_base_mxm",    "bool", None),
         ("Lines from Genius",     "blend_base_genius", "bool", None),
     ]),
     ("Player", [
@@ -663,14 +702,33 @@ MENU_SECTIONS = [
         ("Autoplay",          "home_autoplay", "bool",   None),
         ("Offline",           "home_offline",  "choice", HP.OFFLINE),
         ("Keep heard songs",  "home_keep",     "choice", HP.KEEP),
+        ("Even out volume",   "home_level",    "bool",   None),
+        ("Sleep timer",       "sleep_timer",   "choice", ST.CHOICES),
+        ("Playback speed",    "play_speed",    "num",    (LP.RATE_MIN, LP.RATE_MAX, 0.05, "{:.2f}x")),
+        ("Crossfade",         "home_fade",     "choice", HP.FADES),
+        ("Gapless",           "home_gapless",  "bool",   None),
+        ("Sing",              "home_sing",     "bool",   None),
+        ("Sing: vocal level", "home_sing_vocal", "num",  (0, 100, 5, "{:.0f}%")),
+        ("Pitch scoring tolerance", "home_pitch_ease", "choice", list(PSC.EASE)),
+        ("Waveform seek bar", "home_seek_wave", "bool",  None),
+        ("Desktop lyrics",    "home_strip",    "bool",   None),
+        ("Desktop lyrics size", "home_strip_size", "choice", list(DS.SIZES)),
+        ("Desktop lyrics at", "home_strip_at", "choice", DS.PLACES),
+        ("Desktop lyrics: click through", "home_strip_lock", "bool", None),
         ("Album colours behind the page", "home_wash", "bool", None),
         ("Open the home page", "home_key",     "action", None),
         ("Top picks",         "home_shelf_picks", "bool", None),
         ("Made from your listening", "home_shelf_made", "bool", None),
         ("Coming soon",       "home_shelf_soon", "bool", None),
+        ("On this day",       "home_shelf_then", "bool", None),
+        ("Rediscover",        "home_shelf_faded", "bool", None),
         ("Recently played",   "home_shelf_recent", "bool", None),
         ("Top songs",         "home_shelf_charts", "bool", None),
         ("Top songs chart",   "home_chart",    "choice", HP.CHARTS),
+        ("Song credits",      "home_credits",  "bool",   None),
+        *((f"Sidebar: {label}", f"home_side_{key}", "bool", None) for key, label, _i in HP.TOP_NAV + HP.LIB_NAV
+          if key != "home"),
+        ("Sidebar: list of your playlists", "home_side_playlists_list", "bool", None),
         ("Word-by-word in your library", "home_shelf_wbw", "bool", None),
         ("Prefer word-by-word lyrics", "home_prefer_wbw", "bool", None),
         ("Leave out songs I skip", "home_drop_skips", "bool", None),
@@ -679,6 +737,19 @@ MENU_SECTIONS = [
         ("Start suggestions over", "home_clear_hidden", "action", None),
         ("Music folders",     "home_pick_folder", "action", None),
         ("Remove music folders", "home_drop_folder", "action", None),
+        ("Play on",           "home_cast",     "action", None),
+        ("Phone remote",      "home_remote",   "action", None),
+        ("Mild Connect",      "home_connect",  "action", None),
+        ("Stream overlay",    "home_overlay",  "bool",   None),
+        ("Overlay link",      "home_overlay_link", "action", None),
+        ("Overlay look",      "home_overlay_look", "choice", OP.LOOKS),
+        ("Overlay lines",     "home_overlay_lines", "choice", OP.LINES),
+        ("Overlay place",     "home_overlay_at", "choice", OP.PLACES),
+        ("Overlay text size", "home_overlay_size", "num", (0.4, 3.0, 0.1, "{:.1f}x")),
+        ("Overlay song card", "home_overlay_card", "bool", None),
+        ("Import a playlist", "home_import",   "action", None),
+        ("Back up",           "home_backup",   "action", None),
+        ("Restore a backup",  "home_restore",  "action", None),
         ("Identify songs",    "home_identify", "bool",   None),
         ("Mini player on top", "home_mini_top", "bool",  None),
         ("Ad-libs in the mini player", "home_mini_adlibs", "bool", None),
@@ -693,6 +764,7 @@ MENU_SECTIONS = [
         ("Update by itself",  "auto_update",  "bool",   None),
         ("Changes after update", "show_changelog", "bool", None),
         ("Update now",        "update_now",   "action", None),
+        ("Missing features",  "features_check", "action", None),
     ]),
     ("Troll", [
         ("Word spin",         "spin",         "num",    (0.0, 4.0, 0.25, "{:.2f}")),
@@ -723,6 +795,8 @@ _PRESET_KEYS = {
     "hide_gaps": "hide_gaps",
     "bg_mode": "bg", "mesh_style": "mesh_style", "mesh_tint": "mesh_tint",
     "mesh_spread": "mesh_spread", "mesh_colours": "mesh_colours",
+    "kawarp_warp": "kawarp_warp", "kawarp_blur": "kawarp_blur",
+    "kawarp_saturation": "kawarp_saturation", "kawarp_scale": "kawarp_scale",
     "viz": "viz", "viz_mode": "viz_mode", "viz_dim": "viz_dim", "bg_dim": "bg_dim",
     "bg_motion": "bg_motion", "bg_fade": "bg_fade",
     "motion_art": "motion_art", "interlude": "interlude",
@@ -757,6 +831,15 @@ PRESETS = {
         "bg_mode": "mesh", "mesh_style": "blobs", "viz": 0.0,
         "interlude": 3.0, "hide_gaps": True,
     },
+    "Braccato": {
+        **_MILD_PRESET,
+        "align": "left",
+        "font_scale": 1.0, "line_spacing": 1.0, "focus": 0,
+        "sung_mode": SUNG_MODES[0], "duet_colour": "white", "font_name": "",
+        "pop": 1.0, "rise": 1.0, "edge": 1.0, "glow_scale": 1.0,
+        "glow_tint": "white", "focus_height": 0.37,
+        "bg_mode": "kawarp",
+    },
 }
 
 MENU_SECTIONS.append(("Share", [
@@ -775,47 +858,10 @@ SHARE_SKIP = {"genius_token", "offset", "unpause_delay", "interface",
               *BATTERY_KEYS}
 SHARE_TITLE = "Mild Lyrics settings"
 
-# The drawer's own order for the sections that have one, with headings; a
-# row the menu has and this list does not is added at the end, so a setting
-# added to MENU_SECTIONS later cannot go missing from the drawer.
+# The drawer's order, with headings, for the sections a page takes whole
+# (("rest", section) in DRAWER_PAGES); a row the menu has and this list does
+# not is added at the end.
 DRAWER_ORDER = {
-    "Text": [("h", "Lines"), "preset", "renderer", "align", "font_scale",
-             "line_spacing", "focus", "font_name", "font_where",
-             ("h", "Colour"), "sung_mode", "duet_colour",
-             ("h", "Ad-libs and credits"), "fold_adlibs", "adlibs_with_line",
-             "lone_adlibs", "credits_top",
-             "credit_faces_on",
-             ("h", "Review"), "review_marks", "review_renderer",
-             "review_on_editor", "review_on_ttml", "review_auto_as"],
-    "Motion": [("h", "Words"), "pop", "pop_min", "pop_linger", "rise", "edge",
-               ("h", "Light"), "glow_scale", "word_glow", "pop_glow",
-               "glow_tint", "blur_scale",
-               "beat_scale",
-               ("h", "Scrolling"), "line_drop", "scroll_lead", "focus_rise",
-               "hide_gaps",
-               ("h", "Frame rate"), "fps_cap", "gpu", "frame_ahead", "vblank",
-               ("h", "Battery"), "power_save", "battery_below", "battery_fps",
-               "battery_unfocused",
-               ("h", "While saving"), "battery_blur", "battery_motion",
-               "battery_viz", "battery_motion_art", "battery_ahead"],
-    "Background": [("h", "Wall"), "bg_mode", "music_video", "mv_players", "mv_speed", "mv_cuts", "backdrop", "mesh_style",
-                   "mesh_tint", "mesh_spread", "mesh_colours", "bg_dim",
-                   "true_black", "bg_motion", "bg_fade",
-                   ("h", "Visualiser"), "viz_mode", "viz", "viz_dim", "viz_on_video",
-                   ("h", "Layout"), "np_layout", "view_mode", "show_panel",
-                   "art_side",
-                   ("h", "Cover"), "motion_art", "art_halo",
-                   ("h", "On screen"), "show_volume", "show_gear"],
-    "Home": [("h", "Playing"), "home_main", "home_play_in", "home_autoplay", "home_offline", "home_keep",
-             ("h", "Layout"), "home_np", "home_wash", "home_key",
-             ("h", "Shelves"), "home_shelf_picks", "home_shelf_made", "home_shelf_soon",
-             "home_shelf_recent", "home_shelf_charts", "home_chart", "home_shelf_wbw",
-             ("h", "Suggestions"), "home_prefer_wbw", "home_drop_skips",
-             "home_unplayed", "home_look", "home_clear_hidden",
-             ("h", "Your files"), "home_pick_folder", "home_drop_folder", "home_identify",
-             ("h", "Mini player"), "home_mini_top", "home_mini_adlibs",
-             ("h", "Listening history"), "home_forget", "home_setup",
-             ("h", "Covers"), "browse_art", "start_backfill"],
     "Discord": ["discord", "discord_preview",
                 ("h", "Lines"), "discord_top", "discord_mid", "discord_low",
                 "discord_gap",
@@ -841,6 +887,7 @@ DRAWER_WHEN = {
     "mesh_tint": lambda w: w.bg_mode == "mesh",
     "mesh_spread": lambda w: w.bg_mode == "mesh",
     "mesh_colours": lambda w: w.bg_mode == "mesh",
+    **{k: (lambda w: w.bg_mode == "kawarp") for k in KAWARP_KEYS},
     "bg_motion": lambda w: w.bg_mode != "solid",
     "viz": lambda w: bool(w.viz),
     "viz_dim": lambda w: bool(w.viz),
@@ -865,8 +912,8 @@ DRAWER_WHEN = {
 }
 # What a DRAWER_WHEN row waits for. A search still finds these rows, marked
 # hidden with this note; rows with no note here stay out of it.
-_NOT_CLEAR = "shows with an Art, Mesh or Solid background"
-_MV_ON = "shows with Music video on and an Art, Mesh or Solid background"
+_NOT_CLEAR = "shows with an Art, Kawarp, Mesh or Solid background"
+_MV_ON = "shows with Music video on and an Art, Kawarp, Mesh or Solid background"
 _SAVING = "shows when Power saving is not Off"
 DRAWER_WHY = {
     "home_chart": "shows with the Top songs shelf on",
@@ -875,6 +922,7 @@ DRAWER_WHY = {
     **{k: _MV_ON for k in ("viz_on_video", "mv_players", "mv_speed", "mv_cuts")},
     **{k: "shows with a Mesh background"
        for k in ("mesh_style", "mesh_tint", "mesh_spread", "mesh_colours")},
+    **{k: "shows with a Kawarp background" for k in KAWARP_KEYS},
     "bg_motion": "shows with any background but Solid",
     "viz": "shows with the visualiser on", "viz_dim": "shows with the visualiser on",
     "art_side": "shows with the Panel or Card Now playing",
@@ -891,7 +939,7 @@ DRAWER_ORDER["Sources"] = (
     ["source_list", ("h", "Sources, in order")] + [f"src_slot{i}" for i in range(len(SRC_DEFAULT))]
     + [("h", "Syncs, in order")]
     + [f"sync_slot{i}" for i in range(len(SYNC_DEFAULT))]
-    + [("h", "Lookups"), "spotify_lookup", "fetch_ahead", "uncensor",
+    + [("h", "Lookups"), "spotify_lookup", "fetch_ahead", "uncensor", "recognise",
        ("h", "People"), "people_skip", "people_pick"])
 DRAWER_LABEL = {"viz_mode": "Style", "viz": "Strength", "viz_dim": "Dim"}
 # Words a row is also found by in the drawer's search, beyond its label, key,
@@ -910,13 +958,45 @@ SEARCH_ALSO = {"gpu": "cpu graphics opengl hardware acceleration",
                "lastfm_account": "lastfm last fm scrobble scrobbling sign in account",
                "lastfm_scrobble": "lastfm last fm scrobbling now playing",
                "lastfm_spotify": "lastfm last fm scrobble double twice",
+               "home_level": "normalise normalize volume loudness loud quiet level replaygain",
+               "home_strip": "desktop lyrics strip bar overlay floating over other windows drag move",
+               "home_strip_lock": "desktop lyrics click through lock pass clicks",
+               "home_cast": "cast chromecast dlna sonos speaker tv airplay play on device",
+               "recognise": "recognise recognize by sound shazam identify name what song is this radio stream browser tab",
+               "home_overlay": "stream overlay obs browser source streaming twitch lyrics web page local",
+               "home_overlay_link": "stream overlay obs browser source link url copy",
+               "home_pitch_ease": "pitch scoring sing karaoke tolerance easy strict notes mic microphone",
+               "home_overlay_look": "stream overlay obs look window font colour style match",
+               "home_overlay_lines": "stream overlay obs lines next previous column",
+               "home_overlay_at": "stream overlay obs place position top bottom middle",
+               "home_overlay_size": "stream overlay obs text size font scale",
+               "home_overlay_card": "stream overlay obs song title artist card now playing",
+               "home_remote": "phone remote control qr code mobile play pause skip from the sofa",
+               "home_connect": "connect devices pair phone computer qr code key play on another device switch move playback spotify connect",
+               "home_import": "import playlist m3u csv exportify tunemymusic spotify transfer move",
+               "home_backup": "backup back up export save library history settings",
+               "home_restore": "restore backup import library history settings",
+               "home_seek_wave": "waveform seek bar progress scrub soundcloud",
+               "home_fade": "crossfade cross fade blend songs automix transition",
+               "home_gapless": "gapless gap albums live transition",
+               "home_sing": "sing karaoke vocals voice instrumental remove singer",
+               "home_sing_vocal": "sing karaoke vocals voice level volume quieter",
+               "play_speed": "playback speed rate tempo slower faster slow fast",
+               "home_credits": "song credits writers songwriters producers written by produced by musicbrainz",
+               **{f"home_side_{k}": "sidebar side bar buttons menu hide show home page" for k in HP.SIDE_KEYS},
+               "home_shelf_then": "on this day anniversary a year ago month ago history time travel shelf",
+               "home_shelf_faded": "rediscover forgotten songs played a lot not lately old favourites shelf",
+               "sleep_timer": "sleep timer stop pause after minutes end of song bed night",
                "tray": "system tray minimize minimise close background hide icon",
                "lone_adlibs": "ad-libs backing vocals background interlude intro main lines",
+               "adlibs_reorder": "ad-libs backing vocals order reorder move above below ttml as written file",
+               "review_adlibs_written": "ad-libs backing vocals order reorder ttml as written file review",
                "periodic": "elements chemistry atomic numbers capitals case"}
 DRAWER_TILES = {"bg_mode", "np_layout"}
 DRAWER_TILE_NAME = {"clear-framed": "framed"}
 DRAWER_TILE_NOTE = {
     "art": "the cover, blurred", "mesh": "colours from the cover",
+    "kawarp": "the cover, warped like a fluid",
     "solid": "plain dark", "clear": "the desktop through the window",
     "clear-framed": "clear, keeping the title bar",
     "panel": "cover in its own panel", "card": "song on one card",
@@ -979,6 +1059,145 @@ _at = 0
 for _name, _rows in MENU_SECTIONS:
     MENU_SPANS.append((_at, len(_rows)))
     _at += len(_rows)
+
+# The drawer's pages, under the nav's group names: (group, page, items). An
+# item is a row's key, ("h", heading), or ("rest", section) for the rows of
+# that menu section no page names, in DRAWER_ORDER's order. A new setting
+# goes in the page it belongs to; one left out lands with its section's rest.
+DRAWER_PAGES = [
+    ("Look", "Presets", ["preset", "preset_save", "preset_remove",
+                         ("h", "Share"), "share_copy", "share_paste", ("rest", "Share")]),
+    ("Look", "Text", [("h", "Lines"), "renderer", "align", "font_scale", "line_spacing", "focus",
+                      ("h", "Font"), "font_name", "font_where",
+                      ("h", "Colour"), "sung_mode", "duet_colour",
+                      ("h", "Ad-libs and credits"), "fold_adlibs", "adlibs_with_line",
+                      "lone_adlibs", "adlibs_reorder", "credits_top", "credit_faces_on", ("rest", "Text")]),
+    ("Look", "Motion", [("h", "Words"), "pop", "pop_min", "pop_linger", "rise", "edge",
+                        ("h", "Light"), "glow_scale", "word_glow", "pop_glow", "glow_tint",
+                        "blur_scale", "beat_scale",
+                        ("h", "Scrolling"), "line_drop", "scroll_lead", "focus_rise",
+                        "hide_gaps", ("rest", "Motion")]),
+    ("Look", "Background", [("h", "Wall"), "bg_mode", "backdrop", "mesh_style", "mesh_tint",
+                            "mesh_spread", "mesh_colours", *KAWARP_KEYS, "bg_dim",
+                            "true_black", "bg_motion", "bg_fade",
+                            ("h", "Music video"), "music_video", "mv_players", "mv_speed",
+                            "mv_cuts", "viz_on_video",
+                            ("h", "Visualiser"), "viz_mode", "viz", "viz_dim", "art_halo",
+                            ("rest", "Background")]),
+    ("Look", "Layout", [("h", "Now playing"), "np_layout", "view_mode", "show_panel",
+                        "art_side", "motion_art",
+                        ("h", "Controls"), "show_volume", "show_gear", "status_pills", "resume_button",
+                        "middle_scroll"]),
+    ("Look", "Troll", [("rest", "Troll")]),
+    ("Lyrics", "Sources", [("rest", "Sources")]),
+    ("Lyrics", "Blends", [("rest", "Blends")]),
+    ("Lyrics", "Timing", [("h", "Clock"), "offset", "auto_time", "out_delay", "resync",
+                          "unpause_delay", "unpause_mode",
+                          ("h", "Lines"), "interlude", "merge_ms", ("rest", "Timing")]),
+    ("Lyrics", "Romanisation", [("rest", "Romanisation")]),
+    ("Lyrics", "Review", ["review_marks", "review_renderer", "review_adlibs_written",
+                          ("h", "Opening by itself"), "review_on_editor", "review_on_ttml",
+                          "review_auto_as"]),
+    ("Playback", "Player", ["home_main", "home_play_in", "open_spotify", "any_player",
+                            "song_max", "tray",
+                            ("h", "Queue"), "home_autoplay", "home_fade", "home_gapless",
+                            "home_level", "play_speed", "sleep_timer",
+                            ("h", "Sing"), "home_sing", "home_sing_vocal", "home_pitch_ease",
+                            ("h", "Offline"), "home_offline", "home_keep",
+                            ("h", "Other devices"), "home_connect", "home_cast", "home_remote",
+                            ("h", "Streaming"), "home_overlay", "home_overlay_link", "home_overlay_look",
+                            "home_overlay_lines", "home_overlay_at", "home_overlay_size", "home_overlay_card",
+                            ("rest", "Player")]),
+    ("Playback", "Home page", ["home_np", "home_wash", "home_seek_wave", "home_key",
+                               ("h", "Shelves"), "home_shelf_picks", "home_shelf_made",
+                               "home_shelf_soon", "home_shelf_then", "home_shelf_faded",
+                               "home_shelf_recent", "home_shelf_charts",
+                               "home_chart", "home_shelf_wbw",
+                               ("h", "Sidebar"), *(f"home_side_{k}" for k in HP.SIDE_KEYS),
+                               ("h", "Song page"), "home_credits",
+                               ("h", "Suggestions"), "home_prefer_wbw", "home_drop_skips",
+                               "home_unplayed", "home_look", "home_clear_hidden",
+                               ("h", "Covers"), "browse_art", "start_backfill",
+                               ("h", "Setup"), "home_setup", ("rest", "Home")]),
+    ("Playback", "Library", [("h", "Your files"), "home_pick_folder", "home_drop_folder",
+                             "home_identify",
+                             ("h", "Import and backup"), "home_import", "home_backup",
+                             "home_restore",
+                             ("h", "Listening history"), "home_forget"]),
+    ("Playback", "Overlays", [("h", "Mini player"), "home_mini_top", "home_mini_adlibs",
+                              ("h", "Desktop lyrics"), "home_strip", "home_strip_size",
+                              "home_strip_at", "home_strip_lock"]),
+    ("Connect", "Discord", [("rest", "Discord")]),
+    ("Connect", "Listen along", ["listen_share", "listen_join", "listen_stop", "home_guests",
+                                 "listen_badge",
+                                 ("h", "Voice chat"), "listen_voice", "listen_mic",
+                                 "voice_volume", "voice_sense", "voice_denoise",
+                                 ("rest", "Listen along")]),
+    ("Connect", "Last.fm", [("rest", "Last.fm")]),
+    ("App", "Performance", [("h", "Frame rate"), "fps_cap", "gpu", "frame_ahead", "vblank",
+                            ("h", "Memory"), "memory",
+                            ("h", "Battery"), "power_save", "battery_below", "battery_fps",
+                            "battery_unfocused",
+                            ("h", "While saving"), "battery_blur", "battery_motion",
+                            "battery_viz", "battery_motion_art", "battery_ahead",
+                            ("h", "Debug"), ("rest", "Debug")]),
+    ("App", "Storage", ["pick_fetched_dir", ("h", "Caches"), ("rest", "Storage"),
+                        ("h", "Credentials"), "forget_creds"]),
+    ("App", "Updates", [("rest", "Updates")]),
+    ("App", "Plugins", [("rest", "Plugins")]),
+]
+
+
+def _drawer_nav() -> list:
+    """[(group, page, [("h", heading) | MENU index])] from DRAWER_PAGES; a
+    section no page takes (a plugin's) gets its own page under Plugins."""
+    idx: dict = {}
+    for i, row in enumerate(MENU):
+        idx.setdefault(row[1], i)
+    taken = {idx[it] for _g, _n, items in DRAWER_PAGES for it in items
+             if isinstance(it, str) and it in idx}
+    if "interface" in idx:                  # the drawer's footer has it
+        taken.add(idx["interface"])
+
+    def rest(section: str) -> list:
+        s = next((k for k, (n, _r) in enumerate(MENU_SECTIONS) if n == section), None)
+        if s is None:
+            return []
+        first, count = MENU_SPANS[s]
+        out: list = []
+        for item in DRAWER_ORDER.get(section) or ():
+            if isinstance(item, tuple):
+                out.append(item)
+            elif first <= idx.get(item, -1) < first + count and idx[item] not in taken:
+                out.append(idx[item])
+                taken.add(idx[item])
+        for i in range(first, first + count):
+            if i not in taken:
+                out.append(i)
+                taken.add(i)
+        return out
+
+    pages = []
+    for group, name, items in DRAWER_PAGES:
+        got: list = []
+        for it in items:
+            if isinstance(it, tuple) and it[0] == "rest":
+                got += rest(it[1])
+            elif isinstance(it, tuple):
+                got.append(it)
+            elif it in idx:
+                got.append(idx[it])
+        pages.append((group, name, got))
+    for name, _rows in MENU_SECTIONS:
+        left = rest(name)
+        if any(isinstance(i, int) for i in left):
+            pages.append(("Plugins", name, left))
+    return pages
+
+
+DRAWER_NAV = _drawer_nav()
+DRAWER_PAGE_OF = {i: k for k, (_g, _n, items) in enumerate(DRAWER_NAV)
+                  for i in items if isinstance(i, int)}
 
 HELP_SECTIONS = KM.help_rows({})
 HELP_KEYS = [row for _name, rows in HELP_SECTIONS for row in rows]
@@ -1139,6 +1358,7 @@ GLOW_BUDGET = 16 << 20
 PIX_PER_FRAME = 2
 NEW_PER_FRAME = 2
 SHAPE_MEMO = 4096
+LAY_SLICE_S = 0.006     # lay_first's work per turn
 
 
 def _pm_bytes(pm: QPixmap) -> int:
@@ -1343,9 +1563,9 @@ def _layered(hwnd) -> bool:
 
 
 def _fullscreen_border(w) -> bool:
-    """Give a fullscreen GL window a 1px WS_BORDER, as Qt's
-    setHasBorderInFullScreen does, so the driver does not take it for
-    exclusive fullscreen (black screen on every alt-tab). Reads it back."""
+    """Give a fullscreen GL window a 1px WS_BORDER, so the driver does not
+    take it for exclusive fullscreen, with the border just off the screen
+    (docs/notes lyrics_gui.md, 2026-11-14). Reads the style back."""
     try:
         import ctypes
         user32 = ctypes.windll.user32                    # noqa: F821
@@ -1358,10 +1578,60 @@ def _fullscreen_border(w) -> bool:
         style = get(hwnd, -16)                           # GWL_STYLE
         if not style & 0x00800000:                       # WS_BORDER
             put(hwnd, -16, style | 0x00800000)
+        ok = bool(get(hwnd, -16) & 0x00800000)
+        if not ok or not _border_off_screen(hwnd):
             _frame_changed(int(w.winId()))
-        return bool(get(hwnd, -16) & 0x00800000)
+        return ok
     except Exception:                                    # noqa: BLE001
         return False
+
+
+def _border_off_screen(hwnd) -> bool:
+    """Outset a bordered fullscreen window by its border, in the one move
+    that applies the new frame, and clip it to its monitor. The inside then
+    is the screen exactly, which is what Qt reads as fullscreen."""
+    import ctypes
+    from ctypes import wintypes
+    user32, gdi32 = ctypes.windll.user32, ctypes.windll.gdi32    # noqa: F821
+
+    class Info(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT),
+                    ("rcWork", wintypes.RECT), ("dwFlags", wintypes.DWORD)]
+
+    user32.MonitorFromWindow.restype = ctypes.c_void_p
+    user32.MonitorFromWindow.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    gdi32.CreateRectRgn.restype = ctypes.c_void_p
+    gdi32.DeleteObject.argtypes = [ctypes.c_void_p]
+    user32.SetWindowRgn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.BOOL]
+    user32.SetWindowPos.argtypes = [ctypes.c_void_p, ctypes.c_void_p] + [ctypes.c_int] * 4 + [
+        wintypes.UINT]
+    info = Info()
+    info.cbSize = ctypes.sizeof(info)
+    mon = user32.MonitorFromWindow(hwnd, 2)              # NEAREST
+    if not mon or not user32.GetMonitorInfoW(mon, ctypes.byref(info)):
+        return False
+    r = info.rcMonitor
+    mw, mh = r.right - r.left, r.bottom - r.top
+    if not user32.SetWindowPos(hwnd, None, r.left - 1, r.top - 1, mw + 2, mh + 2,
+                               0x0004 | 0x0010 | 0x0020):    # NOZORDER NOACTIVATE FRAMECHANGED
+        return False
+    rgn = gdi32.CreateRectRgn(1, 1, 1 + mw, 1 + mh)      # the window owns it from here
+    if rgn and not user32.SetWindowRgn(hwnd, rgn, True):
+        gdi32.DeleteObject(rgn)
+    return True
+
+
+def _unclip(w) -> None:
+    """Take _border_off_screen's clip off again, before the window is restored."""
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32                    # noqa: F821
+        user32.SetWindowRgn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+        user32.SetWindowRgn.restype = ctypes.c_int
+        user32.SetWindowRgn(ctypes.c_void_p(int(w.winId())), None, True)
+    except Exception:                                    # noqa: BLE001
+        pass
 
 
 def _no_dwm_border(w, rounded: bool = False) -> None:
@@ -1383,6 +1653,22 @@ def _no_dwm_border(w, rounded: bool = False) -> None:
                                       ctypes.byref(val), ctypes.sizeof(val))
     except Exception:                                    # noqa: BLE001
         pass
+
+
+def device_blit(p: QPainter, pm: QPixmap, src: QRectF | None = None) -> bool:
+    """Copy `pm` (made at the device's pixel ratio), or its `src` pixels, onto the same device
+    pixels: under a 1.25 device scale Qt would resample even a 1:1 draw (4x the CPU). False,
+    drawing nothing, when the painter is moved or the ratios differ."""
+    dev, k = p.device(), pm.devicePixelRatio()
+    if (k == 1.0 or dev is None or abs(dev.devicePixelRatioF() - k) > 1e-6
+            or not p.transform().isIdentity()):
+        return False
+    r = QRectF(pm.rect()) if src is None else src
+    p.save()
+    p.setTransform(QTransform.fromScale(1.0 / k, 1.0 / k))
+    p.drawPixmap(r, pm, r)
+    p.restore()
+    return True
 
 
 def soft_scale(pm: QPixmap, factor: float, keep_half: bool = False) -> QPixmap:
@@ -1415,8 +1701,32 @@ def advance(fm: QFontMetricsF, txt: str) -> float:
     if got is None:
         if len(memo) > 8192:
             memo.clear()
-        got = memo[txt] = fm.horizontalAdvance(txt)
+        got = memo[txt] = (cell_sum(fm, txt) if _BRAILLE.fullmatch(txt)
+                           else fm.horizontalAdvance(txt))
     return got
+
+
+# Box, block and braille cells do not kern or shape: a run is as wide as its
+# cells added up (0 px off in eight faces). Text-art files are millions.
+_BRAILLE = re.compile("[\u2500-\u259f\u2800-\u28ff]+")
+
+
+def cell_widths(fm: QFontMetricsF, txt: str) -> dict:
+    """Each letter's own advance, kept on the metrics, filled for txt."""
+    try:
+        each = fm._ch
+    except AttributeError:
+        each = fm._ch = {}
+    for ch in set(txt) - each.keys():
+        each[ch] = fm.horizontalAdvance(ch)
+    return each
+
+
+def cell_sum(fm: QFontMetricsF, txt: str) -> float:
+    try:
+        return sum(map(fm._ch.__getitem__, txt))
+    except (AttributeError, KeyError):
+        return sum(map(cell_widths(fm, txt).__getitem__, txt))
 
 
 _METRICS: dict = {}
@@ -1435,6 +1745,44 @@ def face_metrics(font: QFont) -> QFontMetricsF:
     return fm
 
 
+BREAK_AFTER = "-\u2010\u2013\u2014/"     # where a word too wide for the column may be cut
+
+
+def _greedy_chunks(txt: str, fm: QFontMetricsF, width: float) -> list[str]:
+    """txt cut into the longest runs that fit, first to last. Each cut is
+    guessed from per-letter advances and then measured to either side, so a
+    long run costs a few measurements a cut, not one per letter."""
+    try:
+        cum = list(itertools.accumulate(map(fm._ch.__getitem__, txt), initial=0.0))
+    except (AttributeError, KeyError):
+        each = cell_widths(fm, txt)
+        cum = list(itertools.accumulate(map(each.__getitem__, txt), initial=0.0))
+    chunks, a, n = [], 0, len(txt)
+    if _BRAILLE.fullmatch(txt):
+        def wide(i, j):
+            return cum[j] - cum[i]
+    else:
+        measure = fm.horizontalAdvance    # unmemoised: prefixes do not recur
+
+        def wide(i, j):
+            return measure(txt[i:j])
+    while a < n:
+        b = max(a + 1, bisect.bisect_right(cum, cum[a] + width) - 1)
+        while b > a + 1 and wide(a, b) > width:
+            b -= 1
+        while b < n and wide(a, b + 1) <= width:
+            b += 1
+        if b < n:
+            # Ended after its last hyphen or dash where it has one: "Na-na-na-na-" / "na",
+            # not "Na-na-na-na-n" / "a".
+            cut = next((k for k in range(b, a + 1, -1) if txt[k - 1] in BREAK_AFTER), None)
+            if cut is not None:
+                b = cut
+        chunks.append(txt[a:b])
+        a = b
+    return chunks
+
+
 def split_to_fit(piece: tuple, fm: QFontMetricsF, width: float) -> list[tuple]:
     """Break one timed fragment into chunks that each fit the column.
 
@@ -1445,15 +1793,7 @@ def split_to_fit(piece: tuple, fm: QFontMetricsF, width: float) -> list[tuple]:
     s, e, txt, part = piece
     if len(txt) < 2 or advance(fm, txt) <= width:
         return [piece]
-    chunks, cur = [], ""
-    for ch in txt:
-        if cur and advance(fm, cur + ch) > width:
-            chunks.append(cur)
-            cur = ch
-        else:
-            cur += ch
-    if cur:
-        chunks.append(cur)
+    chunks = _greedy_chunks(txt, fm, width)
     if len(chunks) < 2:
         return [piece]
     timed = isinstance(s, (int, float)) and isinstance(e, (int, float)) and e > s
@@ -2014,8 +2354,8 @@ def load_settings() -> dict:
     if "duet_colour" in got:
         got = dict(got, duet_colour=_duet_mode(got["duet_colour"]))
     if got.get("src_order"):
-        got = dict(got, src_order=",".join(LS.lrclib_first(LS.carried(
-            [n.strip() for n in str(got["src_order"]).split(",")]))))
+        got = dict(got, src_order=",".join(LS.carried(
+            [n.strip() for n in str(got["src_order"]).split(",")])))
     return {k: got[k] for k in DEFAULTS if k in got}
 
 
@@ -3633,9 +3973,12 @@ class SmtcTransport(SessionTransport):
         out: dict = {}
         for s in self._manager().get_sessions():
             try:
-                key = self._key(s.source_app_user_model_id)
+                aumid = s.source_app_user_model_id
+                key = self._key(aumid)
             except Exception:                               # noqa: BLE001
                 continue
+            if aumid in WSM.OWN_KEYS or key in WSM.OWN_KEYS:
+                continue                                    # Mild Lyrics' own player (win_smtc)
             if key and key not in out:
                 out[key] = s
         self._seen, self._seen_at = out, now
@@ -4213,6 +4556,10 @@ class BackupTransport:
 
     def _io(self, call: str, *a):
         now = mono()
+        if self.pin_side is not None:
+            # Pinned to one side (a player picked by hand, a plugin's, Mild Connect's): a
+            # pause or seek goes there, not to Spotify retried underneath.
+            return getattr(self.backup if self.pin_side == "backup" else self.primary, call)(*a)
         if not self.on_backup or (not self.handover and now >= self._next_try):
             try:
                 out = getattr(self.primary, call)(*a)
@@ -4417,6 +4764,9 @@ class Clock:
         self._resume_lead = 0.0
         self._bias_tid: str | None = None
         self._audio_held = False    # the player says its audio is not moving (Mild Lyrics' own)
+        self.rate = 1.0             # song seconds a second: Mild Lyrics' own player off 1x, else 1
+        self.named: dict | None = None      # a song recognised by sound, for the reading in its "for"
+        self.raw_key: tuple | None = None   # (who, id, title, artist, url) as the player itself said it
 
     def _drop(self) -> None:
         self.io.drop()
@@ -4445,12 +4795,35 @@ class Clock:
         with self.lock:
             self._apply(got, want_vol, pin_pause)
 
+    def _name(self, got: dict) -> dict:
+        """The reading under the name `named` gives it, while the player still says what it said
+        when the song was recognised; a stream's place is moved onto the song's."""
+        meta = got.get("meta") or {}
+        key = (str(got.get("who") or ""), got.get("tid"), meta.get("title", ""), meta.get("artist", ""),
+               meta.get("url", ""))
+        self.raw_key = key
+        n = self.named
+        if not n or n.get("for") != key:
+            return got
+        out = dict(got)
+        out["tid"] = song_key(n["title"], n["artist"])
+        out["meta"] = {**meta, "title": n["title"], "artist": n["artist"], "artists": [], "album": "",
+                       "isrc": n.get("isrc", ""), "heard": True}
+        if "shift" in n:
+            out["pos"] = max(0.0, float(got.get("pos") or 0.0) + n["shift"])
+            length = float(meta.get("length") or 0.0)
+            out["meta"]["length"] = 0.0 if n.get("stream") else max(0.0, length + n["shift"])
+            out["meta"].pop("yt", None)           # the clock is the song's now: no caption retiming on top
+        return out
+
     def _apply(self, got: dict, want_vol: bool, pin_pause: bool) -> None:
         try:
+            got = self._name(got)
             was_playing = self.status == "Playing"
             held = self._raw
             tid, status = got["tid"], got["status"]
             pos, at = got["pos"], got["at"]
+            rate, was_rate = float(got.get("rate") or 1.0), self.rate
             engine = str(got.get("source") or "") == "engine"
             if want_vol:
                 self.volume = got.get("volume")
@@ -4464,7 +4837,7 @@ class Clock:
             jumped = (not resumed and status == "Playing" and was_playing
                       and tid == self._pos_tid and self._at
                       and at - self._resumed_at > RESUME_SETTLE
-                      and abs(pos - (self._raw + (at - self._at))) > SLEW_MAX)
+                      and abs(pos - (self._raw + (at - self._at) * was_rate)) > SLEW_MAX)
             if not resumed and (status != "Playing" or tid != self._bias_tid
                                 or jumped or seeked):
                 self._bias = 0.0
@@ -4505,7 +4878,7 @@ class Clock:
                         and at - self._resumed_at > RESUME_SETTLE):
                     # Rebase from the position actually being displayed, including
                     # any unfinished slew. Readings can arrive faster than SLEW_TIME.
-                    shown = self.position(at)
+                    shown = self.position(at)          # at the rate it was shown with
                     d = held_back - shown
                     self._slew = -d if abs(d) <= SLEW_MAX else 0.0
                     self._slew_at = at
@@ -4514,6 +4887,7 @@ class Clock:
                     # inherit a correction belonging to the previous clock anchor.
                     self._slew = 0.0
                 self._pos, self._at, self._pos_tid = held_back, at, tid
+                self.rate = rate
                 self._bias_tid = tid
                 self._raw = pos
             if status == "Playing" or tid != self._pinned:
@@ -4551,7 +4925,7 @@ class Clock:
                 return self._pos
             if now is None:
                 now = mono()
-            pos = self._pos + (now - self._at)
+            pos = self._pos + (now - self._at) * self.rate
             if self._slew:
                 k = 1.0 - (now - self._slew_at) / SLEW_TIME
                 if k <= 0.0:
@@ -5337,9 +5711,60 @@ def _font_file(family: str, weight: int | None):
     return None, None
 
 
+FONTSOURCE = "https://api.fontsource.org/v1/fonts"
+FONTSHARE_CSS = "https://api.fontshare.com/v2/css"
+
+
+def _fontsource_url(family: str, weight: int | None):
+    """A TrueType URL from Fontsource's own (non-Google) fonts, or None.
+
+    Its Google copies are split per script, so those stay with Google's files.
+    """
+    slug = re.sub(r"[^a-z0-9]+", "-", family.lower()).strip("-")
+    try:
+        req = urllib.request.Request(f"{FONTSOURCE}/{slug}", headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            d = json.loads(r.read())
+        if d.get("type") == "google":
+            return None
+        var = d.get("variants") or {}
+        w = min(var, key=lambda k: abs(int(k) - (weight or 400)))
+        faces = var[w].get("normal") or next(iter(var[w].values()))
+        sub = faces.get(d.get("defSubset")) or next(iter(faces.values()))
+        return (sub.get("url") or {}).get("ttf")
+    except Exception:
+        return None
+
+
+def _fontshare_url(family: str, weight: int | None):
+    """A TrueType URL from Fontshare (Satoshi, General Sans…): the variable
+    file when there is one, else the asked weight."""
+    slug = re.sub(r"[^a-z0-9]+", "-", family.lower()).strip("-")
+    for w in (1, weight or 400):
+        try:
+            q = urllib.parse.urlencode({"f[]": f"{slug}@{w}"})
+            req = urllib.request.Request(f"{FONTSHARE_CSS}?{q}", headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                css = r.read().decode("utf-8", "replace")
+        except Exception:
+            continue
+        m = re.search(r"url\('?((?:https:)?//[^)']+\.ttf)'?\)", css)
+        if m:
+            u = m.group(1)
+            return u if u.startswith("https:") else "https:" + u
+    return None
+
+
+def _font_key(family: str) -> str:
+    """A family name for loose matching: "Satoshi Variable" and "CommitMono"
+    as typed, "Satoshi" and "Commit Mono"."""
+    k = re.sub(r"[^a-z0-9]", "", family.lower())
+    return k[:-8] if k.endswith("variable") and len(k) > 8 else k
+
+
 def fetch_font(name: str, weight: int | None = None) -> pathlib.Path | None:
-    """Download a font family once (repo TrueType first, the CSS endpoint as
-    fallback), or None."""
+    """Download a font family once, or None: Google's repo TrueType, Google's
+    CSS endpoint, then Fontsource and Fontshare for fonts Google lacks."""
     safe = re.sub(r"[^A-Za-z0-9 _-]", "", name or "").strip()
     if not safe:
         return None
@@ -5348,9 +5773,15 @@ def fetch_font(name: str, weight: int | None = None) -> pathlib.Path | None:
         return out
     data = None
     url, _fn = _font_file(safe, weight)
-    for candidate, ua in ((url, UA), (None, FONT_UA)):
+    tries = ((url or "", UA), (None, FONT_UA), (lambda: _fontsource_url(safe, weight), UA),
+             (lambda: _fontshare_url(safe, weight), UA))
+    for candidate, ua in tries:
         try:
-            if candidate is None:
+            if callable(candidate):
+                candidate = candidate()
+                if not candidate:
+                    continue
+            elif candidate is None:
                 q = urllib.parse.urlencode({"family": safe})
                 req = urllib.request.Request(f"{FONT_CSS}?{q}",
                                              headers={"User-Agent": FONT_UA})
@@ -5414,6 +5845,23 @@ def art_bytes(url: str, tries: int = ART_TRIES):
         if n + 1 < tries:
             time.sleep(0.4 * (n + 1))
     return None
+CREDIT_KEYS = ("source", "TTMLUploadMetadata", "SongWriters")
+
+
+def export_credit(doc: dict) -> dict:
+    """What a lyric's credit rows are read from that its TTML does not carry: the
+    `_` fields (source, door, blend makeup, maker) and Spicy's own credit slots."""
+    out = {}
+    for k, v in (doc or {}).items():
+        if isinstance(k, str) and (k.startswith("_") or k in CREDIT_KEYS):
+            try:
+                json.dumps(v)
+            except (TypeError, ValueError):
+                continue
+            out[k] = v
+    return out
+
+
 def credited(doc: dict) -> tuple[list, list]:
     """Who made this sync and who uploaded it, as people_of gives them.
 
@@ -5809,6 +6257,7 @@ MOTION_BUDGET = 192 << 20
 MOTION_SLICE_MS = 4.0
 MOTION_MEMO = MOTION_DIR / "known.json"
 MOTION_MISS_TTL = 30 * 86400
+MOTION_MISS_SINCE = 1795812000   # misses before compilations matched (2026-11-27) retry
 AMP_VIDEO = re.compile(r"<amp-ambient-video[^>]+src=\"([^\"]+\.m3u8)\"")
 HLS_VARIANT = re.compile(r"^#EXT-X-STREAM-INF:.*?RESOLUTION=(\d+)x(\d+)", re.M)
 APPLE_UA = LS.APPLE_UA
@@ -5900,6 +6349,26 @@ def _web_albums(term: str) -> list:
     return [h for h in hits if h.get("wrapperType") == "collection"]
 
 
+def _compiled(artist: str, album: str, cid) -> bool:
+    """A compilation filed under its own name (Various Artists) is this
+    artist's when one of them plays on it or is the album's own name."""
+    parts = [p for p in re.split(r"\s*(?:,|&|\bfeat\.?|\bx\b)\s*", artist or "",
+                                 flags=re.I) if len(_akey(p)) >= 2]
+    if any(len(_akey(p)) >= 4 and _akey(p) in _akey(album) for p in parts):
+        return True
+    if not cid:
+        return False
+    try:
+        raw = _apple_get(f"https://itunes.apple.com/lookup?id={cid}"
+                         "&entity=song&limit=200")
+        hits = (json.loads(raw) or {}).get("results") or []
+    except Exception:
+        return False
+    on = [h.get("artistName") or "" for h in hits
+          if h.get("wrapperType") == "track"]
+    return any(_loose(p, by) for p in parts for by in on)
+
+
 def motion_url(artist: str, album: str, title: str = "") -> str:
     """The animated cover's stream for this record, or "": album search (title
     and artist checked), then the album page."""
@@ -5913,34 +6382,37 @@ def motion_url(artist: str, album: str, title: str = "") -> str:
         term = " ".join(term.split())
         if term and term not in terms:
             terms.append(term)
-    keep, seen = [], set()
+    # Each finder's albums are tried before the next finder runs: the Search
+    # API can list only a clean reissue with no video (Gemini Rights).
+    seen = set()
     for finder in (_itunes_albums, _web_albums):
+        keep = []
         for term in terms:
             for hit in finder(term):
                 url = (hit.get("collectionViewUrl") or "").split("?")[0]
                 theirs = hit.get("collectionName") or ""
                 by = hit.get("artistName") or ""
-                if not url or url in seen:
+                if not url or url in seen or not _loose(name, theirs):
                     continue
-                if not (_loose(name, theirs) and _loose(artist, by)):
-                    continue
-                seen.add(url)
                 rank = 2
                 if _akey(theirs) == _akey(name):
                     rank = 0
                 elif _akey(_plain(theirs)) == _akey(_plain(name)):
                     rank = 1
+                if not (_loose(artist, by) or (
+                        rank < 2 and _akey(by) == "variousartists"
+                        and _compiled(artist, theirs, hit.get("collectionId")))):
+                    continue
+                seen.add(url)
                 keep.append((rank, url))
-        if keep:
-            break
-    keep.sort(key=lambda r: r[0])
-    for _, url in keep:
-        try:
-            found = AMP_VIDEO.search(_apple_get(url))
-        except Exception:
-            continue
-        if found:
-            return found.group(1)
+        keep.sort(key=lambda r: r[0])
+        for _, url in keep:
+            try:
+                found = AMP_VIDEO.search(_apple_get(url))
+            except Exception:
+                continue
+            if found:
+                return found.group(1)
     return ""
 
 
@@ -6131,7 +6603,8 @@ class MotionArt(QObject):
         have = sorted(out.glob("f_*.jpg")) if out.is_dir() else []
         if not have:
             memo = self._memo().get(key) or {}
-            recent = time.time() - float(memo.get("at") or 0) < MOTION_MISS_TTL
+            at = float(memo.get("at") or 0)
+            recent = time.time() - at < MOTION_MISS_TTL and at > MOTION_MISS_SINCE
             if memo and not memo.get("url") and recent:
                 return []
             url = memo.get("url") or ""
@@ -7213,12 +7686,14 @@ class Fetcher(QObject):
         if tid in self._sid_cache:
             return self._sid_cache[tid]
         known = LS.spotify_id_known(tid)
-        if known:
+        # A kept id is searched once more unless its held doc is a community sync: ids kept
+        # before the search (1.2.2) can be another pressing's (Hate CD: the single, Apple only).
+        if known and (LS.spotify_id_searched(tid) or LS.community_sync(LS.spicy_held(known))):
             self._sid_cache[tid] = known
             return known
         meta = self._song_meta()
         if not meta.get("title"):
-            return None
+            return known
         try:
             card = LS.apple_card(meta)
         except Exception:                                   # noqa: BLE001
@@ -7240,11 +7715,12 @@ class Fetcher(QObject):
                 found = LS.spicy_track_id(ask[0], ask[1], "", float(m.get("length") or 0),
                                           clean=m.get("explicit") is False) or None
             except LS.SpicyError:
-                return None                 # not asked: not kept as "none" either
+                return known                # not asked: not kept as "none" either
             if found:
                 break
-        if found:
-            LS.spotify_id_keep(tid, found)
+        if found or known:
+            found = found or known          # unfound now: the kept one stays, checked
+            LS.spotify_id_keep(tid, found, searched=True)
         if len(self._sid_cache) > 512:
             self._sid_cache.clear()
         self._sid_cache[tid] = found
@@ -7257,7 +7733,10 @@ class Fetcher(QObject):
         try:
             if not swap:
                 return LS.spicy_lyrics(tid), True
-            body = LS.spicy_best(tid, self._song_meta())
+            misses: list = []
+            body = LS.spicy_best(tid, self._song_meta(), misses)
+            if misses and getattr(self._here, "quiet", False):
+                self._here.flawed = True        # a pressing went unasked: not kept as the pick (Hate CD)
             return (None if LS.wordless(body) else body), True
         except LS.SpicyError as exc:
             if getattr(self._here, "quiet", False):
@@ -7621,16 +8100,20 @@ def render_pieces(ln: dict) -> list[tuple]:
 DASHES = "-\u2010\u2011\u2012\u2013\u2014"
 
 DRIFT = 2.0     # a merged run may stray DRIFT x tol from one sweep (docs/notes)
+PACE = 0.25     # the syllable length the setting's ms are meant at (docs/notes)
+PACE_MOST = 2.0 # slower syllables get up to this much more of it
 
 
 def _flat_group(run: list[tuple], i: int, j: int, tol: float) -> float | None:
     """How far run[i..j]'s corners stray from one sweep giving each syllable
-    an equal share of the time; the worst error in seconds, or None past `tol`."""
+    an equal share of the time; the worst error in seconds, or None past `tol`
+    (widened for syllables slower than PACE)."""
     s, e = run[i][0], run[j][1]
     span = e - s
     if span <= 0:
         return None
     share = span / (j - i + 1)
+    tol *= min(PACE_MOST, max(1.0, share / PACE))
     worst = 0.0
     for k in range(i, j + 1):
         a, b = run[k][0], run[k][1]
@@ -8801,6 +9284,7 @@ class LyricsView(QWidget):
         sense = getattr(args, "voice_sense", None)
         self.voice_sense = sense if sense in ("low", "normal", "high") else "normal"
         self.show_gear = bool(getattr(args, "settings_button", True))
+        self.status_pills = bool(getattr(args, "status_pills", True))
         # Middle click as Windows has it: press, then the lyrics scroll at a
         # speed set by how far the cursor is from where it was pressed.
         self.middle_scroll = bool(getattr(args, "middle_scroll", False))
@@ -8821,6 +9305,9 @@ class LyricsView(QWidget):
         self.mesh_tint = args.mesh_tint
         self.mesh_spread = args.mesh_spread
         self.mesh_colours = int(args.mesh_colours)
+        (self.kawarp_blur, self.kawarp_warp, self.kawarp_saturation,
+         self.kawarp_scale) = KW.look(args.kawarp_blur, args.kawarp_warp,
+                                      args.kawarp_saturation, args.kawarp_scale)
         self.viz = args.viz
         self.viz_mode = args.viz_mode
         self.bg_dim = args.bg_dim
@@ -8863,9 +9350,12 @@ class LyricsView(QWidget):
         self.scroll_lead = args.scroll_lead
         self.focus_height = args.focus_height
         self.hide_gaps = bool(args.hide_gaps)
+        self.resume_button = bool(getattr(args, "resume_button", False))
+        self.resume_rect = None
         self.resync = args.resync
         self.auto_time = args.auto_time
         self.any_player = bool(getattr(args, "any_player", False))
+        self.recognise = bool(getattr(args, "recognise", False))
         self.open_spotify = bool(getattr(args, "open_spotify", False))
         self.tray = args.tray if getattr(args, "tray", None) in TR.MODES else DEFAULTS["tray"]
         self.tray_told = (not args.no_persist
@@ -8877,6 +9367,8 @@ class LyricsView(QWidget):
         self.show_changelog = bool(getattr(args, "show_changelog", True))
         self.last_version = ("" if args.no_persist else
                              str(_read_config().get("last_version") or ""))
+        self.features = NF.Offer(self, [] if args.no_persist
+                                 else _read_config().get("deps_offered"))
         self.resync_reset = (args.no_persist
                              or bool(_read_config().get("resync_reset")))
         if not self.resync_reset:
@@ -8913,6 +9405,9 @@ class LyricsView(QWidget):
         self.credits_top = bool(args.credits_top)
         self.adlibs_with_line = bool(getattr(args, "adlibs_with_line", True))
         self.lone_adlibs = bool(getattr(args, "lone_adlibs", False))
+        self.adlibs_reorder = getattr(args, "adlibs_reorder", None) is not False
+        self.review_adlibs_written = bool(getattr(args, "review_adlibs_written", False))
+        self._lines_written = False
         self.credit_faces_on = bool(args.credit_faces_on)
         self.credit_faces: list = []
         self.faces: dict = {}
@@ -8975,6 +9470,14 @@ class LyricsView(QWidget):
         self.live_audio = LV.Live()
         self.live_audio.heard.connect(self.on_heard)
         self.live_audio.analysed.connect(self.on_analysed)
+        self.ear = RC.Ear()
+        self.ear.rate = LV.SR
+        self.ear.named.connect(self.on_named)
+        self._recog_key: tuple | None = None    # the player's own card the next three are about
+        self._recog_tried = False               # asked about once
+        self._recog_bad = False                 # its name is no use: none, no artist, or no lyrics found
+        self._recog_hand = 0.0                  # asked for by hand: listening until this mono time
+        self._recog_listen = False
         self._own_beats: OrderedDict = OrderedDict()   # source -> analysis (or {} while asked)
         self._own_vocals: tuple = ("", None)           # (audio, AA.vocal_rows) of the last song heard
         self._own_asked: tuple = ()                    # (est key, fit) measured or being measured
@@ -9016,6 +9519,7 @@ class LyricsView(QWidget):
         self._live_want = None
         self._live_busy = False
         self._live_gen = 0
+        self._lay_job = None              # lay_first's, while one runs
         QTimer.singleShot(3000, self.startup_updates)
         self.clock.unpause_delay = float(args.unpause_delay)
         self.clock.unpause_fixed = (args.unpause_mode == UNPAUSE_MODES[1])
@@ -9033,6 +9537,7 @@ class LyricsView(QWidget):
         self.drag_frac: float | None = None
         self.vol_rect: QRectF | None = None
         self.vol_drag: float | None = None
+        self.sing_drag: int | None = None     # the Sing pill's bar while held, 0..100
         self.vol_want: float | None = None
         self._vol_sent_at = 0.0
         self.hot: list = []
@@ -9124,6 +9629,9 @@ class LyricsView(QWidget):
         self.menu_idx = 0
         self.dr_tab = "settings"
         self.dr_scroll = self.dr_kscroll = self.dr_scroll_max = 0.0
+        self.dr_nscroll = self.dr_nscroll_max = 0.0     # the nav's own scroll
+        self.dr_nfollow = True
+        self.dr_nav_rect = QRectF()
         self.dr_follow = False
         self.dr_sel: str | None = None
         self._dr_rev = 0
@@ -9156,6 +9664,8 @@ class LyricsView(QWidget):
         self.dlg_field = Field(limit=200)
         self.dlg_hits: list = []
         self.dlg_scroll = 0.0
+        self.nudge: dict | None = None       # a corner question that leaves the window usable
+        self.nudge_hits: list = []
         self.menu_rects: list[tuple] = []
         self.tab_rects: list[tuple] = []
         self.toast_text = ""
@@ -9220,6 +9730,7 @@ class LyricsView(QWidget):
         self._viz_lvl = 0.0
         self._viz_kick = 0.0
         self._viz_at = 0.0
+        self._viz_phase = 0.0
         self._viz_key = None
         self._viz_pm: QPixmap | None = None
         self._viz_was = 0.0
@@ -9244,6 +9755,7 @@ class LyricsView(QWidget):
         self.covers = DP.Covers(MOTION_DIR / "discord.json", motion_url,
                                 _apple_get, noconsole.run, APPLE_UA)
         self.listen = LN.ListenAlong(self)
+        self.listen.on_first = self._listen_first
         if not args.no_persist:
             self.listen.left_path = app_dir("config") / "listen-left.json"
             QTimer.singleShot(0, lambda: self.listen.resume(app_dir("config") / "listen-resume.json"))
@@ -9251,6 +9763,34 @@ class LyricsView(QWidget):
             self.listen_door = LN.Door(self)
             self.listen_door.knocked.connect(self.listen_join)
             threading.Thread(target=LN.register_quietly, daemon=True).start()
+        self.waves = SW.Waves(self.cache_dir() / "waves")
+        self.waves.ready.connect(self.update)
+        self._wave_at = (0.0, None, "")       # when it was last looked for, the song, its file
+        self.strip = None                     # desktop_strip.Strip, made when first switched on
+        self.remote = RM.Remote(self)         # the phone remote; off until asked for
+        self.remote.changed.connect(self._remote_changed)
+        # Mild Connect: paired phones and computers share one player (connect.py)
+        CN._log[0] = lambda event, **kw: follow_log("connect", event, **kw)
+        self.connect = CN.Connect(self, None if args.no_persist else app_dir("config") / "connect.json")
+        self.connect.changed.connect(self._connect_changed)
+        PL.VIRTUAL[CN.Connect.WHO] = (self.connect.reading, self.connect.command)
+        self._remote_show = False             # show the code once the room answers
+        QTimer.singleShot(0, self.apply_strip)
+        self.sleeper = ST.SleepTimer(self)
+        self.looper = LL.Loop(self)           # line loop / A-B repeat; never saved
+        self.game = None                      # lyric_game.Run while a game is played
+        self.pitch = None                     # pitch_score.Run while Shift+K scores your singing
+        self._pitch_timer = QTimer(self, interval=100, timeout=self.pitch_step)
+        self.game_best = LGM.Best(None if self.args.no_persist else app_dir("config") / "games.json")
+        self.overlay_page = OP.Overlay(self)  # the stream overlay; served only while its setting is on
+        QTimer.singleShot(0, self.apply_overlay)
+        self.line_feed = None                 # the sung line for status bars (--pipe)
+        if not self.args.no_persist and not getattr(self.args, "fixture", None):
+            self.line_feed = LFD.Feed(self)
+        self.looper.changed.connect(self.update)
+        self.sleep_timer = "off"              # the drawer row's value; never saved
+        self.play_speed = 1.0                 # Mild Lyrics' own player's speed; never saved
+        self.sleeper.changed.connect(self._sleep_changed)
         self.tray_icon = TR.Tray(self, self.tray)
         QTimer.singleShot(0, self.tray_icon.apply)
         _mine = _disk.get("presets")
@@ -9386,7 +9926,8 @@ class LyricsView(QWidget):
         self._read_tid = None
         self.pump = Pump(self.clock, pin_pause=lambda: self.resync, parent=self)
         self.pump.read.connect(self.on_reading)
-        self.pump.start()
+        if not getattr(args, "fixture", None):  # a file shown alone: no player is read, not even before it loads
+            self.pump.start()
 
         self.poll_timer = QTimer(self)
         self.poll_timer.timeout.connect(self.poll)
@@ -9962,7 +10503,10 @@ class LyricsView(QWidget):
             if want in have:
                 return want
             fold = {f.lower(): f for f in have}
-            return fold.get(want.lower())
+            if want.lower() in fold:
+                return fold[want.lower()]
+            loose = {_font_key(f): f for f in sorted(have, key=len, reverse=True)}
+            return loose.get(_font_key(want))
 
         got = pick()
         if got is None and want and online:
@@ -10102,10 +10646,102 @@ class LyricsView(QWidget):
             return
         self.clock.seek(to)
 
+    def _listen_first(self) -> None:
+        """Somebody joined the share: what was free alone goes back to what a room can carry."""
+        if abs(getattr(self, "play_speed", 1.0) - 1.0) > 1e-3:
+            self.set_speed(1.0)
+        radio = getattr(self, "radio", None)
+        if radio is not None and radio.active:
+            radio.stop()
+            self.toast("someone joined — stations are not shared, so the station stopped")
+
+    def set_speed(self, rate: float, say: bool = False) -> None:
+        """Mild Lyrics' own player's speed; 1x while listening along, where the room has one clock."""
+        lp = getattr(self, "local_player", None)
+        if self.listen.binds() and abs(rate - 1.0) > 1e-3:
+            rate = 1.0
+            self.toast("speed stays at 1x while listening along")
+        elif lp is None or not lp.active:
+            if abs(rate - 1.0) > 1e-3:      # kept for when it plays; Spotify and the rest stay at their own
+                self.toast("speed is for songs played in Mild Lyrics")
+            rate = 1.0 if lp is None else rate
+        self.play_speed = max(LP.RATE_MIN, min(LP.RATE_MAX, round(float(rate), 2)))
+        if lp is not None:
+            lp.set_rate(self.play_speed)
+        if say:
+            self.toast(f"speed {self.play_speed:.2f}x")
+        self._dr_rev += 1
+
+    def apply_strip(self) -> None:
+        """Desktop lyrics as the settings say; not at Memory use minimal (a second window's surfaces)."""
+        on = bool(self.home_strip) and MM.pick(self.memory) != "minimal"
+        if self.strip is None:
+            if not on:
+                return
+            self.strip = DS.Strip(self)
+        self.strip.apply(on, self.home_strip_size, self.home_strip_at, self.home_strip_xy, self.home_strip_lock)
+
+    def apply_overlay(self, say: bool = False) -> None:
+        """The stream overlay as its setting says; switched on by hand, its link is copied."""
+        ov = self.overlay_page
+        if not self.home_overlay or self.args.no_persist and not say:
+            ov.stop()
+            return
+        if not ov.start():
+            self.toast(f"stream overlay: {ov.why or 'no free port'}")
+        elif say:
+            QApplication.clipboard().setText(ov.url())
+            self.toast("stream overlay on — link copied, add it in OBS as a browser source")
+
+    def font_file(self) -> str:
+        """The lyric font's file when the app fetched it itself (so other programs cannot see it), else ""."""
+        fam = split_font(self.font_name)[0]
+        safe = re.sub(r"[^A-Za-z0-9 _-]", "", fam or "").strip()
+        path = FONT_DIR / f"{safe.replace(' ', '_')}.v{FONT_REV}.ttf" if safe else None
+        return str(path) if path is not None and path.is_file() else ""
+
+    def home_overlay_link(self) -> None:
+        if not self.overlay_page.on():
+            self.toast("the stream overlay is off")
+            return
+        QApplication.clipboard().setText(self.overlay_page.url())
+        self.toast("overlay link copied")
+
+    def toggle_strip(self) -> None:
+        self.menu_set("home_strip", not self.home_strip)
+        self.toast(f"desktop lyrics {'on' if self.home_strip else 'off'}")
+
+    def seek_wave(self) -> bytes | None:
+        """The playing song's waveform bars, when Mild Lyrics plays it from a file on disk."""
+        lp = getattr(self, "local_player", None)
+        if not self.home_seek_wave or lp is None or not lp.active or self.editor_position() is not None \
+                or MM.pick(self.memory) == "minimal":
+            return None
+        t, now = lp.current, mono()
+        if t is not self._wave_at[1] or (not self._wave_at[2] and now - self._wave_at[0] > 1.0):
+            path = ""
+            if t is not None:           # a file of yours, or a stream once the heard store holds it
+                path = lp._heard_file(t, touch=False)[0] or "" if t.get("stream") else t.get("path", "")
+            self._wave_at = (now, t, path)
+        return self.waves.get(self._wave_at[2]) if self._wave_at[2] else None
+
+    def set_sleep(self, choice: str) -> None:
+        self.sleeper.set(choice)
+        self.toast("sleep timer off" if self.sleeper.choice == "off" else f"sleep timer: {self.sleeper.choice}")
+
+    def _sleep_changed(self) -> None:
+        self.sleep_timer = self.sleeper.choice
+        self.tray_icon._sync()
+        if self.show_menu or self.view == "browse":
+            self.update()
+
     def player_do(self, name: str) -> None:
         """Tell the player, and say so where it would not (see
         MprisTransport._able)."""
         if name in ("Next", "Previous") and self.listen.holds(name):
+            return
+        if name in ("Next", "Previous") and getattr(self.clock.io, "on_air", lambda: False)():
+            self.toast("a station has no next or previous")
             return
         if name == "PlayPause" and self.editor_position() is not None:
             # The words are drawn by the editor's own file, and that is what
@@ -10152,7 +10788,28 @@ class LyricsView(QWidget):
                 self._mpris_tick = QTimer(self, interval=1000, timeout=self.mpris.changed)
                 self._mpris_tick.start()
                 QTimer.singleShot(0, self.mpris.changed)
-        return LP.LocalOverlay(io, self.local_player)
+            elif (os.name == "nt" and not self.args.no_persist and not getattr(self.args, "fixture", None)
+                    and not os.environ.get("MILD_NO_MPRIS") and WSM.available(winrt_projection())):
+                # Windows' media flyout and Quick Settings see Mild Lyrics' own player.
+                self.mpris = WSM.WinSmtc(self.local_player, winrt_projection(), _WINRT.call,
+                                         _run_winrt_here, lambda ev, **kw: follow_log("smtc", ev, **kw))
+                self.local_player.changed.connect(self.mpris.changed)
+                self._mpris_tick = QTimer(self, interval=1000, timeout=self.mpris.changed)
+                self._mpris_tick.start()
+                QTimer.singleShot(0, self.mpris.changed)
+        ov = LP.LocalOverlay(io, self.local_player)
+        if getattr(self, "radio", None) is None:
+            import mixer_volume as MXV
+            self.radio = RDO.RadioPlayer(self, self.local_player.volume, MXV.gain, song_key,
+                                         lambda ev, **kw: follow_log("radio", ev, **kw))
+            self.radio.changed.connect(self.update)
+            self.radio.failed.connect(self.toast)
+            # one sound at a time: the own player starting takes the station off air
+            self.local_player.changed.connect(
+                lambda: self.radio.active and self.local_player.active and self.local_player.playing()
+                and self.radio.stop())
+        ov.radio = self.radio
+        return ov
 
     def raise_window(self) -> None:
         if self._home is not None and self._home.mini:
@@ -10213,6 +10870,8 @@ class LyricsView(QWidget):
         if getattr(self.args, "fixture", None):
             return
         was, self.last_version = self.last_version, APP_VERSION
+        if was and UP.newer(APP_VERSION, was):
+            QTimer.singleShot(4000, self.features.after_update)
         if (was and UP.newer(APP_VERSION, was) and self.show_changelog):
             def notes():
                 try:
@@ -10222,6 +10881,20 @@ class LyricsView(QWidget):
             threading.Thread(target=notes, daemon=True).start()
         if self.update_check:
             self.check_updates()
+            threading.Thread(target=self._fresh_ytdlp, daemon=True).start()
+
+    @staticmethod
+    def _fresh_ytdlp() -> None:
+        """A newer yt-dlp from PyPI, for the next start (see ytdlp_fresh)."""
+        try:
+            got = ytdlp_fresh.refresh()
+            if got:
+                print(f"[ytdlp] {got} fetched; used from the next start", file=sys.stderr)
+            got = ytdlp_fresh.refresh_deno()
+            if got:
+                print(f"[ytdlp] deno {got} fetched for YouTube's player checks", file=sys.stderr)
+        except Exception as exc:                            # noqa: BLE001
+            print(f"[ytdlp] no refresh: {exc}", file=sys.stderr)
 
     def check_updates(self, then_install: bool = False) -> None:
         def look():
@@ -10261,6 +10934,10 @@ class LyricsView(QWidget):
         else:
             self.toast("checking for updates…")
             self.check_updates(then_install=True)
+
+    def features_check(self) -> None:
+        """The settings row: offer every missing feature again, declined ones too."""
+        self.features.by_hand()
 
     def install_update(self) -> None:
         if self._updating or not self.update_rel:
@@ -10559,6 +11236,7 @@ class LyricsView(QWidget):
         self.on_player(getattr(self.clock.io, "app", DEVICE_APP))
         self.plugin_queue_step()
         self.mv_step()
+        self.recog_step()
         if self.any_player:
             self.vet_pending()
             self.want_card(self.clock.tid or "", self.clock.meta)
@@ -11178,8 +11856,17 @@ class LyricsView(QWidget):
         # fold (untimed, or interludes off), and the credits must not land in raw.
         base = [ln for ln in (self.raw if raw is None else raw)
                 if not ln.get("credits")]
+        written = getattr(self, "adlibs_written", lambda: False)()
+        if written:
+            base = SL.as_written(base)
+        if raw is None:
+            self._lines_written = written
         if getattr(self, "lone_adlibs", False):
             base = SL.lone_adlibs(base)
+        if raw is None and getattr(self, "game", None) is not None:
+            base = self.game.g.masked(base)         # a Gaps game: the words to type are not shown
+        if raw is None and getattr(self, "radio_rough", lambda: False)():
+            base = [{**ln, "start": None, "end": None, "syls": [], "sung": None} for ln in base]
         lines = prepare(base, self.interlude, self.merge_ms / 1000.0)
         if raw is not None:
             return lines            # an upcoming song's, for LayoutAhead
@@ -11195,6 +11882,20 @@ class LyricsView(QWidget):
                 lines.append(block)
         return lines
 
+    def adlibs_written(self) -> bool:
+        """Whether ad-libs keep their file's order (no BG_LEAD lift): always,
+        or only while reviewing."""
+        return not getattr(self, "adlibs_reorder", True) or bool(
+            getattr(self, "review_adlibs_written", False) and self.review_mode_on())
+
+    def adlibs_order_step(self) -> None:
+        """Rebuild the lines when the ad-lib order they were built with is
+        no longer the one asked for (review opened or closed)."""
+        if self.raw and getattr(self, "_lines_written", False) != self.adlibs_written():
+            self.rebuild_lines()
+            self._rev_plan = self._rev_key = self._rev_spans = None
+            self.update()
+
     def rebuild_lines(self) -> None:
         """Re-fold interludes at the current gap setting."""
         if not self.raw:
@@ -11203,6 +11904,8 @@ class LyricsView(QWidget):
         self.lines = self.build_lines()
         self.apply_romaji_fixes()
         self.layout_cache.clear()
+        # new dicts: a renderer's layouts keyed by id() would match one freed at the same address
+        self._ink_gen = getattr(self, "_ink_gen", 0) + 1
         self.activation.clear()
         self.line_rects = []
 
@@ -11251,15 +11954,80 @@ class LyricsView(QWidget):
         self.dropped = tid
         self.dropped_from = name
         self.from_editor = False
-        self.on_lyrics(tid, lines, body, force=True)
         timed = sum(1 for ln in lines if ln.get("start") is not None)
         if tid:
             LS.forget(tid)
             LS.save_dropped(tid, SL.payload(body), name)
-        if self.review_on_ttml:
-            QTimer.singleShot(0, lambda: self.auto_review(name))
-        self.toast(f"{name} — {timed}/{len(lines)} lines timed · Y to review it")
+
+        def up(job) -> None:
+            self.put_up_laid(tid, lines, body, job)
+            if self.review_on_ttml:
+                QTimer.singleShot(0, lambda: self.auto_review(name))
+            self.toast(f"{name} — {timed}/{len(lines)} lines timed · Y to review it")
+        self.lay_first(tid, lines, up, name)
         return True
+
+    def lay_first(self, tid: str, lines, then, name: str = "") -> None:
+        """then(job) once `lines` are laid out. A document longer than any
+        song (RD.LONG_DOC: text art) is laid a slice a turn first, with the
+        old words still moving, not in one first paint (lyrics_gui.md,
+        2026-11-08); a song goes straight up, then(None)."""
+        self._lay_job = None
+        if len(lines) <= RD.LONG_DOC:
+            then(None)
+            return
+        laid = self.build_lines(lines)
+        job = {"tid": tid, "lines": laid, "cache": {}, "i": 0, "then": then,
+               "width": self._lyr_width(),
+               "japanese": any(SL.KANA.search(ln.get("text") or "")
+                               for ln in laid)}
+        self._lay_job = job
+        self.toast(f"{name or 'lyrics'} — laying out {len(lines)} lines…")
+        QTimer.singleShot(0, lambda: self._lay_step(job))
+
+    def _lay_step(self, job) -> None:
+        if self._lay_job is not job:
+            return                          # replaced, or let go
+        if self.dropped != job["tid"]:
+            self._lay_job = None            # removed (R) while laying out
+            return
+        end = time.perf_counter() + LAY_SLICE_S
+        laid = job["lines"]
+        held = self.lines, self.japanese, self.layout_cache
+        self.lines, self.japanese = laid, job["japanese"]
+        self.layout_cache = job["cache"]
+        try:
+            while job["i"] < len(laid) and time.perf_counter() < end:
+                self.layout_line(job["i"], job["width"])
+                job["i"] += 1
+        except Exception:                               # noqa: BLE001
+            job["i"], job["cache"] = len(laid), {}      # the first paint will
+        finally:
+            self.lines, self.japanese, self.layout_cache = held
+        if job["i"] < len(laid):
+            QTimer.singleShot(1, lambda: self._lay_step(job))
+            return
+        self._lay_job = None
+        job["then"](job)
+
+    def put_up_laid(self, tid: str, lines, body, job) -> None:
+        """on_lyrics, then the lay_first job's rows kept for every line laid
+        from the same timed pieces at the same settings. The job's lines
+        lack the credits row, so a top one shifts them by one."""
+        self.on_lyrics(tid, lines, body, force=True)
+        if not job or not job["cache"] or tid != self.clock.tid:
+            return
+        laid, now = job["lines"], self.lines
+        shift = 1 if now and now[0].get("credits") else 0
+        for key, out in job["cache"].items():
+            i = key[0]
+            if type(i) is not int or len(key) != 7 or not 0 <= i + shift < len(now):
+                continue
+            a, b = laid[i], now[i + shift]
+            if (a.get("pieces") == b.get("pieces")
+                    and a.get("pieces_roman") == b.get("pieces_roman")
+                    and self.line_ink(a) == self.line_ink(b)):
+                self.layout_cache.setdefault((i + shift, *key[1:]), out)
 
     def restore_dropped(self) -> bool:
         """Put this track's dropped file back up on returning to it, marked
@@ -11279,7 +12047,8 @@ class LyricsView(QWidget):
             return False
         self.dropped = tid
         self.dropped_from = name
-        self.on_lyrics(tid, lines, body, force=True)
+        self.lay_first(tid, lines,
+                       lambda job: self.put_up_laid(tid, lines, body, job), name)
         return True
 
     def show_live_lyric(self, xml: str, name: str = "the editor") -> bool:
@@ -11389,6 +12158,25 @@ class LyricsView(QWidget):
         the playing track; the editor's counts with no track."""
         return (bool(self.from_editor or self.dropped is not None)
                 and self.dropped == self.clock.tid)
+
+    def _editor_drives(self) -> bool:
+        """Whether the editor's own audio is the clock drawn by (editor_position
+        without the offset, which asks this)."""
+        got = self._editor_clock
+        return bool(got is not None and self.from_editor
+                    and self.dropped == self.clock.tid
+                    and mono() - got[3] <= FOLLOW_GONE)
+
+    def editor_offset(self) -> float:
+        """The offset for the editor's own audio: this output's own-player one
+        ("mild lyrics@device"), not the followed player's (2026-11-27 notes)."""
+        key = f"{OWN_PLAYER_APP}@{self.device}" if self.device else ""
+        if not key or key == self.offset_key():
+            return self.offset
+        try:
+            return round(float(self.dev_offsets.get(key, self.offset)), 3)
+        except (TypeError, ValueError):
+            return self.offset
 
     def editor_position(self, now: float | None = None) -> float | None:
         """Where the editor's own audio is, as this window's clock, or None;
@@ -11657,6 +12445,7 @@ class LyricsView(QWidget):
             self.line_rects = []
             self._marq.clear()
             self.scroll = self.scroll_target = self.content_h = 0.0
+            self.user_scroll_until = 0.0
             self.hover_idx = -1
         self.track_at = mono()
         self._section = 0
@@ -11871,6 +12660,8 @@ class LyricsView(QWidget):
         tid = (self.clock.tid or "") if tid is None else tid
         whose, origin = self._origin
         upload = self.upload()
+        if upload and isinstance(self.body, dict) and self.body.get("_yt_shift"):
+            upload += "~moved"       # lyrics already on the upload's clock: an offset typed before is not theirs
         if not tid or not origin or whose != tid:
             return f"{tid}#{upload}" if tid and upload else tid
         memo = (tid, origin, len(self.offsets), upload)
@@ -11989,7 +12780,7 @@ class LyricsView(QWidget):
         """Global offset plus this track's correction (hand or measured);
         documents that are not the song's own get the global only."""
         if self.live_shown():
-            return self.offset
+            return self.editor_offset() if self._editor_drives() else self.offset
         tid = self.clock.tid or ""
         held = self.hand_key(tid)
         return self.offset + self.offsets.get(held, self.auto_offset(tid, held))
@@ -12014,12 +12805,17 @@ class LyricsView(QWidget):
                 and self.clock.status == "Playing" and self.showing()
                 and not (self.beat.segs and not self.beat.live))
         video = not mine and self.clock.status == "Playing" and self._mv_hearing()   # the music video's
+        ear = not mine and self._recog_listen
         self.live_audio.analyse = want                                                # sound map, heard
         self.live_audio.raw = self._mv_feed if video else None
-        if not want and not video:
+        if not ear and self.live_audio.ear is not None:
+            self.ear.clear()
+        self.live_audio.ear = self.ear.feed if ear else None
+        if not want and not video and not ear:
             self.live_audio.want(None)
         elif mine:
-            self.live_audio.want("mine", player=self.local_player.player)
+            if self.local_player.cast is None:       # a cast device's sound is not ours to tap
+                self.live_audio.want("mine", player=self.local_player.player)
         else:
             self.live_audio.want("mixer", getattr(self.clock.io, "app", DEVICE_APP))
 
@@ -12145,15 +12941,65 @@ class LyricsView(QWidget):
         vid = str((self.clock.meta or {}).get("yt") or "")
         if not vid or not body or tid != self.clock.tid:
             return
+        release = self._upload_release(vid)
 
         def work():
-            try:
-                out = YC.retime(body, YC.captions(vid, app_dir("cache") / "youtube-captions"))
-            except Exception:                            # noqa: BLE001
-                out = None
+            out = None
+            if release is not None:
+                try:
+                    out = YC.shifted(body, self._release_map(tid, vid, *release))
+                except Exception:                        # noqa: BLE001
+                    out = None
+            if out is None:
+                try:
+                    out = YC.retime(body, YC.captions(vid, app_dir("cache") / "youtube-captions"))
+                except Exception:                        # noqa: BLE001
+                    out = None
             if out is not None:
                 self.yt_ready.emit(tid, body, out)
         threading.Thread(target=work, daemon=True).start()
+
+    RELEASE_WAIT = 60.0     # s the album cut's link is waited for before captions are tried instead
+
+    def _upload_release(self, vid: str):
+        """(the album cut by name, the playing upload's sound) when Mild Lyrics plays a chosen
+        upload of another length than Apple's (This Is America's video: intro, a silence), else None."""
+        import stream_source as SS
+        lp = getattr(self, "local_player", None)
+        io = self.clock.io
+        cur = (getattr(lp, "current", None) or {}) if getattr(io, "mine", lambda: False)() else {}
+        res = getattr(lp, "resolver", None)
+        ms, card = float(cur.get("ms") or 0), float(cur.get("card_ms") or 0)
+        if (res is None or not cur.get("stream") or cur.get("yt") != vid or not ms or not card
+                or abs(ms - card) / 1000.0 <= SS.DURATION_SLACK or not cur.get("title")):
+            return None
+        rel = {"title": str(cur["title"]), "artist": str(cur.get("artist") or ""),
+               "album": str(cur.get("album") or ""), "ms": int(card), "stream": True}
+        heard = lp._heard_file(cur, touch=False)[0]
+        got = res.known(cur)
+        return rel, heard or (got or {}).get("url") or ""
+
+    def _release_map(self, tid: str, vid: str, rel: dict, sound: str) -> list:
+        """The upload's sound found in the album cut's (worker thread): [(first, last, shift)]
+        on the album's clock, which the lyrics follow; [] when either sound is missing."""
+        cache, song_len = app_dir("cache") / "youtube-captions", rel["ms"] / 1000.0
+        runs = MV.kept_map(vid, song_len, cache)
+        if runs is not None:
+            return runs
+        lp = self.local_player
+        src, t0, asked = "", mono(), False
+        while not src and mono() - t0 < self.RELEASE_WAIT and tid == self.clock.tid:
+            src = lp._heard_file(rel, touch=False)[0] or (lp.resolver.known(rel) or {}).get("url") or ""
+            if not src and not asked:
+                lp.resolver.want(rel)                    # one lookup, in the prefetch lane
+                asked = True
+            if not src:
+                time.sleep(0.5)
+        if not src or tid != self.clock.tid:
+            return []
+        if sound and vid not in MV.AUDIO:
+            MV.AUDIO[vid] = sound                        # the upload as it plays: no lookup of its own
+        return MV.audio_map(vid, src, song_len, cache)
 
     def on_yt_ready(self, tid: str, was, out) -> None:
         if tid == self.clock.tid and self.body is was:   # still the song, and still those lyrics
@@ -12485,6 +13331,7 @@ class LyricsView(QWidget):
         MV.log("map", stretches=len(runs or []), lyrics=read[0] is not None, after=round(mono() - self._mv_t0, 2))
         if not runs:
             if read[0] is not None and self.mv.song is None:
+                self._mv_unmapped = want     # (a held lyric video export stops waiting)
                 self.mv.stop()               # no way to keep it in step: the cover, not a drifting picture
             return                           # (no lyrics yet: their captions may still say)
         vid, vlen = self._mv_got[0], self._mv_got[2]
@@ -12508,6 +13355,9 @@ class LyricsView(QWidget):
     def on_lyrics(self, tid: str, lines, body, force: bool = False) -> None:
         if tid != self.clock.tid:
             return
+        theirs = self.connect.lyrics_for(tid) if getattr(self, "connect", None) is not None else None
+        if theirs is not None and body is not theirs[0]:
+            body, lines, force = theirs[0], theirs[1], True     # the paired device's lyrics win
         self.wake_frames()
         if not force and self.dropped == tid and body is not self.body:
             if body is not None and self.own_body is None:
@@ -12666,11 +13516,8 @@ class LyricsView(QWidget):
     def source_name(self, doc: dict) -> str:
         """Where the lyrics on screen came from: the catalogue (not the proxy),
         a blend's makeup, and both sources when words and clock differ."""
-        via = {"apple": "Apple Music", "musixmatch": "Musixmatch",
-               "musixmatch-word": "Musixmatch", "qq": "QQ Music",
+        via = {"apple": "Apple Music", "qq": "QQ Music",
                "deezer": "Deezer", "qaple": "Apple Music with QQ"}
-        was_really = {"apple": "apple", "qaple": "blend", "qq": "qq",
-                      "musixmatch": "mxm", "musixmatch-word": "mxm"}
         if self.live_shown():
             whose = str(getattr(self, "dropped_from", "") or "")
             return f"the TTML Editor · {whose}" if whose else "the TTML Editor"
@@ -12683,7 +13530,7 @@ class LyricsView(QWidget):
                 "lrcmodel": "lrc.red (model-timed)",
                 "unison": "Unison",
                 "qq": "QQ Music", "kugou": "Kugou", "kuwo": "Kuwo",
-                "netease": "NetEase Cloud Music", "mxm": "Musixmatch",
+                "netease": "NetEase Cloud Music",
                 "deezer": "Deezer", "blend": "Apple Music with QQ",
                 "kublend": "Apple Music with Kugou",
                 "neblend": "Apple Music with NetEase",
@@ -12762,9 +13609,19 @@ class LyricsView(QWidget):
         if writers:
             row(", ".join(writers))
         src = self.source_name(doc)
-        unison = [(LS.UNISON_BASE, LS.UNISON_BASE)]
-        if str(doc.get("_source") or "") == "unison":
-            row(LS.UNISON_CREDIT, unison)
+        gap = RD.FACE_GAP if self.credit_faces_on else ""
+        unison = [(LS.UNISON_CREDIT,
+                   str(doc.get("_unison_song") or "") or LS.UNISON_SITE)]
+        uni = str(doc.get("_source") or "") == "unison"
+        if uni:
+            by = (LS.people_of(LS.maker_slot(doc)) or [None])[0]
+            if by and by.get("url"):
+                row(LS.UNISON_CREDIT + LS.UNISON_BY + by["name"]
+                    + (gap if by.get("avatar") else ""),
+                    unison + [(by["name"], by["url"])])
+            else:
+                uni = False
+                row(LS.UNISON_CREDIT, unison)
         elif src and src != "—":
             row(src)
             if str(doc.get("_via") or "").startswith(LS.BASE_WORDS["unison"]):
@@ -12773,8 +13630,8 @@ class LyricsView(QWidget):
         why = got.masks_kept(self.clock.tid) if got is not None else ""
         if why and not why.startswith(LS.COMMUNITY_SYNC):
             row(f"Masked words kept · {why}")
-        made, who = self.made_by_linked(
-            doc, RD.FACE_GAP if self.credit_faces_on else "")
+        made, who = self.made_by_linked(     # the submitter is on Unison's row
+            dict(doc, _maker="") if uni else doc, gap)
         self.credit_faces = [(p["name"], p["avatar"]) for p in sum(credited(doc), [])
                              if self.credit_faces_on and p.get("avatar")]
         if made:
@@ -13080,11 +13937,95 @@ class LyricsView(QWidget):
         """What the name-based providers need: the recording's length from a
         catalogue where known, else the player's."""
         m = self.clock.meta
+        heard = {"isrc": m["isrc"], "isrcs": [m["isrc"]]} if m.get("heard") and m.get("isrc") else {}
         return {"title": m.get("title", ""), "artist": self.artist(),
                 "album": m.get("album", ""),
                 "length": self.card_len.get(self.clock.tid or "",
                                             m.get("length", 0.0)),
-                "explicit": m.get("explicit")}
+                "explicit": m.get("explicit"), **heard}
+
+    # ------------------------------------------------------------ recognise by sound
+    def recog_step(self) -> None:
+        """Whether the ear should listen to the followed player, and whether it may ask."""
+        c, ear = self.clock, self.ear
+        key = c.raw_key
+        rough = getattr(self, "radio_rough", lambda: False)()
+        if rough != getattr(self, "_radio_rough", False):
+            self._radio_rough = rough               # placed by sound, or a new title: timed, or not yet
+            if self.raw:
+                self.rebuild_lines()
+                self.synced = any(ln["start"] is not None for ln in self.lines)
+        hand = mono() < self._recog_hand
+        mine = getattr(c.io, "mine", lambda: False)()
+        theirs = key is not None and (key[1] is None or bool(SONG_KEY.fullmatch(str(key[1]))))
+        if not (self.recognise or hand) or mine or not theirs or self.live_shown():
+            self._recog_listen, ear.want = False, None
+            if c.named is not None and (mine or key != c.named.get("for")):
+                c.named = None
+            return
+        if key != self._recog_key:
+            self._recog_key, self._recog_tried, self._recog_bad = key, False, False
+            c.named = None
+        if not self._recog_bad:
+            self._recog_bad = (not key[2] or not key[3] or bool((c.meta or {}).get("radio"))
+                               or (c.named is None and self.searched() and not self.lines))
+        length = float((c.meta or {}).get("length") or 0.0)
+        stream = c.named["stream"] if c.named else not 0 < length < RC.STREAM
+        again = self._recog_tried and ear.fresh and stream     # a stream's next song, after a gap
+        self._recog_listen = c.status == "Playing" and (hand or self._recog_bad)
+        if not self._recog_listen:
+            ear.want = None
+        elif hand or not self._recog_tried or again:
+            ear.hand, ear.want = hand, key
+        else:
+            ear.want = None
+
+    def radio_rough(self) -> bool:
+        """A station's song not yet placed by sound: its title says which song, never where in it,
+        so its lyrics are shown untimed until Shazam hears the place."""
+        c = self.clock
+        return bool((c.meta or {}).get("radio")) and not (c.named and "shift" in c.named)
+
+    def recognise_now(self) -> None:
+        """Asked for by hand: listen for the next ten seconds and name what plays."""
+        c = self.clock
+        if getattr(c.io, "mine", lambda: False)() or c.raw_key is None or not (
+                c.raw_key[1] is None or SONG_KEY.fullmatch(str(c.raw_key[1]))):
+            self.toast("this player says what it is playing")
+            return
+        why = LV.can_hear()
+        if c.status != "Playing" or why:
+            self.toast(f"cannot listen: {why}" if why else "nothing is playing to listen to")
+            return
+        self._recog_hand = mono() + RC.TAKE + 12.0
+        self.toast("listening…")
+        self.recog_step()
+
+    def on_named(self, want, got, why: str) -> None:
+        """The ear's answer about the card `want`: the clock wears the name from its next reading."""
+        hand, self._recog_hand = mono() < self._recog_hand, 0.0
+        if want != self._recog_key or want != self.clock.raw_key:
+            return                                  # the player moved on while it was asked
+        first, self._recog_tried = not self._recog_tried, True
+        follow_log("player", "recognised", found=bool(got), why=why, hand=hand,
+                   title=(got or {}).get("title", ""), artist=(got or {}).get("artist", ""),
+                   isrc=(got or {}).get("isrc", ""))
+        if not got:
+            if hand or (first and why):
+                self.toast(why or "Shazam does not know this one")
+            return
+        c = self.clock
+        length = float((c.meta or {}).get("length") or 0.0)
+        named = {"for": want, "title": got["title"], "artist": got["artist"], "isrc": got.get("isrc", ""),
+                 "stream": c.named["stream"] if c.named else not 0 < length < RC.STREAM}
+        with c.lock:                                # where the player was when the sample began
+            shift = float((c.named or {}).get("shift") or 0.0)
+            at_began = c._raw - shift + (got["began"] - c._at if c.status == "Playing" else 0.0)
+        shift = got["offset"] - at_began
+        if named["stream"] or abs(shift) > RC.OFF_BY:   # a stream has no time line; a video's may not be the song's
+            named["shift"] = shift
+        c.named = named
+        self.toast(f"recognised by sound: {got['title']} · {got['artist']}")
 
     def roman_ahead(self, tid: str, raw) -> None:
         """With Use Genius on, a coming song's romanisation (Genius's and NetEase's) asked
@@ -13717,6 +14658,9 @@ class LyricsView(QWidget):
             return
         self.step_drift()
         pos = self.position() - self.track_offset()
+        was, self._tick_pos = getattr(self, "_tick_pos", pos), pos
+        if math.isinf(self.user_scroll_until) and abs(pos - was) > 1.5:
+            self.release_scroll()           # a seek ends the hold
         live = set(self.sounding(pos)) if self.synced else set()
         moving = False
         for i in range(len(self.lines)):
@@ -14162,14 +15106,24 @@ class LyricsView(QWidget):
             return not (self.mesh_style == "veil"
                         or (self.mesh_style == "blobs" and self.viz_live()
                             and self.viz_mode == "bloom"))
-        return self.bg_mode == "art" and bool(self.art_bg)
+        return self.bg_mode in ("art", "kawarp") and bool(self.art_bg)
+
+    def scene_period(self) -> float:
+        """The least time between rebuilds of a moving wall: Kawarp moves up to
+        13/255 in 1/15s, so it takes 1/30 (notes/kawarp.md)."""
+        return 1 / 30 if self.bg_mode == "kawarp" and not KW.usable() else 1 / 15
 
     def scene_layer(self) -> QPixmap:
         """The whole background composited at 15fps and blitted per frame; in
         clear mode only the dim over transparency."""
         W, H = self.width(), self.height()
         div = self.scene_div()
+        # Full size is built in device pixels, so each frame's blit is a plain copy rather than a
+        # rescale (125%: 2 MB a frame through Qt's filter; notes lyrics_gui.md 2026-11-28).
+        k = self.devicePixelRatioF() if div == 1 else 1.0
         sw, sh = max(1, -(-W // div)), max(1, -(-H // div))
+        if k != 1.0:
+            sw, sh = math.ceil(W * k), math.ceil(H * k)
         now = mono()
         t = self.scene_t(now * 0.06 * self.motion_now())
         key = (W, H, tuple(c.rgb() for c in self.palette), self.art_gen,
@@ -14177,14 +15131,15 @@ class LyricsView(QWidget):
                self._section, self.viz_live(), self.viz_mode,
                self.mesh_style, round(self.mesh_tint, 2),
                round(self.mesh_spread, 2), int(self.mesh_colours),
-               self.clear_bg(), div, self._material, self.true_black)
+               self.clear_bg(), div, self._material, self.true_black,
+               self.kawarp_look() if self.bg_mode == "kawarp" else None, k)
         assert key[VIZ_IN_KEY] is self.viz_live(), "VIZ_IN_KEY is out of step"
         moved = self.scene_moves() and t != self._scene_t
         vgen = self.mv.gen if self.music_video else 0
         frame = ((vgen != self._scene_vgen or (self.music_video and self.mv.fading(now)))
                  and now - self._scene_at >= self.video_period(vgen != self._scene_vgen))
         if (self._scene_pm is not None and key == self._scene_key and not frame
-                and (not moved or now - self._scene_at < 1 / 15)):
+                and (not moved or now - self._scene_at < self.scene_period())):
             return self._scene_pm
         self._scene_vgen = vgen
         if (self.bg_fade > 0 and self._scene_pm is not None
@@ -14198,6 +15153,8 @@ class LyricsView(QWidget):
                 and all(a == b for i, (a, b) in enumerate(zip(key, old_key))
                         if i != VIZ_IN_KEY) else None)
         pm = QPixmap(sw, sh)
+        if k != 1.0:
+            pm.setDevicePixelRatio(k)
         if self.clear_bg():
             pm.fill(Qt.GlobalColor.transparent)
         p = QPainter(pm)
@@ -14213,7 +15170,10 @@ class LyricsView(QWidget):
                 self.viz_live() and self.viz_mode == "bloom"
                 and self.mesh_style == "blobs"):
             self._paint_mesh(p, W, H, t)
-        elif self.bg_mode == "art" and self.art_bg:
+        elif (self.bg_mode == "kawarp" and self.art_bg and not KW.usable()
+              and self._paint_kawarp(p, W, H, t)):
+            pass
+        elif self.bg_mode in ("art", "kawarp") and self.art_bg:
             p.setOpacity(0.55)
             p.drawPixmap(QRectF(0, 0, W, H), self.art_bg, self._art_src(self.art_bg, t))
             p.setOpacity(1.0)
@@ -14313,6 +15273,8 @@ class LyricsView(QWidget):
 
     def scene_t(self, t: float) -> float:
         """The drift time, held until the wall would visibly differ."""
+        if self.bg_mode == "kawarp":
+            return t                            # moves too fast to hold (scene_period)
         style = "art" if self.bg_mode == "art" else self.mesh_style
         q = self.SCENE_STEP.get(style)
         if not q:
@@ -14334,6 +15296,8 @@ class LyricsView(QWidget):
         def lay(pix: QPixmap) -> None:
             if pix.width() == 1 and pix.height() == 1:      # a flat wall
                 p.fillRect(dst, pix.toImage().pixelColor(0, 0))
+            elif dst.x() == 0 and dst.y() == 0 and device_blit(p, pix):
+                pass
             else:
                 p.drawPixmap(dst, pix, QRectF(pix.rect()))
         if old is not None and mix < 1.0:
@@ -14526,8 +15490,18 @@ class LyricsView(QWidget):
         A fast song should move faster, but only somewhat -- taking tempo
         straight would have a 170bpm track tearing across the window.
         """
+        return self._viz_phase
+
+    def viz_advance(self, dt: float) -> None:
+        """Move the drift on by one frame at today's speed.
+
+        The drift is summed frame by frame, not taken as ``now * speed``: the
+        monotonic clock is the time since boot, so any change in the speed (a
+        new tempo guess, Motion, power saving) times that would throw every
+        shape to a new place at once.
+        """
         tempo = self.beat.tempo or 120.0
-        return now * 0.06 * self.motion_now() * (0.55 + 0.45 * tempo / 120.0)
+        self._viz_phase += dt * 0.06 * self.motion_now() * (0.55 + 0.45 * tempo / 120.0)
 
     def viz_layer(self, W: int, H: int) -> QPixmap:
         """The driven visualiser layer in the chosen mode, painted at a reduced
@@ -14540,6 +15514,7 @@ class LyricsView(QWidget):
         dt = min(0.25, now - self._viz_at) if self._viz_at else 1 / 60.0
         self._viz_at = now
         bands = self.viz_bands(dt)
+        self.viz_advance(dt)
 
         d = self.VIZ_DIVS.get(self.viz_mode, self.VIZ_DIV)
         w, h = max(1, W // d), max(1, H // d)
@@ -15043,11 +16018,13 @@ class LyricsView(QWidget):
         # changes down.
         thin = self.gl_canvas is not None or MM.profile(self.memory)["lean"]
         W = 1 if thin else self.width()
+        k = 1.0 if thin else self.devicePixelRatioF()   # device pixels: drawn without a rescale
         clear = self.clear_bg()
-        if ((W, H, clear, self.true_black) == self._fade_key
+        if ((W, H, clear, self.true_black, k) == self._fade_key
                 and self._fade_pm is not None):
             return self._fade_pm
-        pm = QPixmap(W, H)
+        pm = QPixmap(math.ceil(W * k), math.ceil(H * k))
+        pm.setDevicePixelRatio(k)
         pm.fill(Qt.GlobalColor.transparent)
         p = QPainter(pm)
         g = QLinearGradient(0, 0, 0, H)
@@ -15060,13 +16037,14 @@ class LyricsView(QWidget):
         g.setColorAt(1.0, edge)
         p.fillRect(0, 0, W, H, g)
         p.end()
-        self._fade_key, self._fade_pm = (W, H, clear, self.true_black), pm
+        self._fade_key, self._fade_pm = (W, H, clear, self.true_black, k), pm
         return pm
 
     def _paint_fade(self, p: QPainter) -> None:
         """Wear the vignette, drawing only its two bands."""
         pm = self.fade_layer()
-        W, H = self.width(), pm.height()
+        k = pm.devicePixelRatio()
+        W, H = self.width(), round(pm.height() / k)
         top = min(H, math.ceil(H * 0.26) + 2)
         low = max(top, math.floor(H * 0.74) - 2)
         clear = self.clear_bg()
@@ -15075,7 +16053,9 @@ class LyricsView(QWidget):
                 QPainter.CompositionMode.CompositionMode_DestinationIn)
         for y, h in ((0, top), (low, H - low)):
             if h > 0:
-                p.drawPixmap(QRectF(0, y, W, h), pm, QRectF(0, y, pm.width(), h))
+                band = QRectF(0, round(y * k), pm.width(), round((y + h) * k) - round(y * k))
+                if not device_blit(p, pm, band):
+                    p.drawPixmap(QRectF(0, y, W, h), pm, QRectF(0, y * k, pm.width(), h * k))
         if clear:
             p.setCompositionMode(
                 QPainter.CompositionMode.CompositionMode_SourceOver)
@@ -15142,6 +16122,10 @@ class LyricsView(QWidget):
             FTR.sect("p0")
         try:
             self._paint_window(p, None)
+            if self.game is not None and self.view == "lyrics" and not self.overlay():
+                self.game.paint(p, self.width(), self.height())
+            elif self.pitch is not None and self.view == "lyrics" and not self.overlay():
+                self.pitch.paint(p, self.width(), self.height())
             self.draw_autoscroll(p)
             self.hud.paint(p, self, began)
         finally:
@@ -15230,6 +16214,8 @@ class LyricsView(QWidget):
             ov = self.overlay()
             if ov in ("help", "menu"):
                 {"help": self._paint_help, "menu": self._paint_menu_any}[ov](p, W, H)
+            if self.nudge is not None:
+                self._paint_nudge(p, W, H)
             if self.dlg is not None:
                 self._paint_dialogue(p, W, H)
             return
@@ -15241,6 +16227,8 @@ class LyricsView(QWidget):
             ov = self.overlay()
             if ov in ("help", "menu"):
                 {"help": self._paint_help, "menu": self._paint_menu_any}[ov](p, W, H)
+            if self.nudge is not None:
+                self._paint_nudge(p, W, H)
             if self.dlg is not None:
                 self._paint_dialogue(p, W, H)
             return
@@ -15252,6 +16240,8 @@ class LyricsView(QWidget):
             ov = self.overlay()
             if ov in ("help", "menu"):
                 {"help": self._paint_help, "menu": self._paint_menu_any}[ov](p, W, H)
+            if self.nudge is not None:
+                self._paint_nudge(p, W, H)
             if self.dlg is not None:
                 self._paint_dialogue(p, W, H)
             return
@@ -15338,16 +16328,26 @@ class LyricsView(QWidget):
         if self.show_gear and not self.dr_open():
             self._paint_gear(p, W)
         self.entry_rects = []
-        if (self.show_gear and not self.classic() and not self.dr_open()
-                and not self.overlay() and mono() - self.last_move < 3.0):
-            self.entry_rects = self.homep().paint_entry(p, W, H)
+        if ((self.show_gear or self.status_pills) and not self.classic() and not self.dr_open()
+                and not self.overlay()
+                and (mono() - self.last_move < 3.0 or self.sing_drag is not None)):
+            self.entry_rects = self.homep().paint_entry(p, W, H, self.show_gear,
+                                                        self.status_pills)
+        elif (self.status_pills and not self.classic() and not self.dr_open() and not self.overlay()
+              and self.local_player.active and self.local_player.fading()):
+            self.homep().paint_fade_only(p, W, H)
         ov = self.overlay()
         if ov:
             {"help": self._paint_help, "menu": self._paint_menu_any,
              "search": self._paint_search, "info": self._paint_info,
              "editor": self._paint_editor}[ov](p, W, H)
+        self.resume_rect = None
+        if self.scroll_held() and not ov:
+            self._paint_resume(p, W, H)
         if self.toast_until > mono():
             self._paint_toast(p, W, H)
+        if self.nudge is not None:
+            self._paint_nudge(p, W, H)
         if self.dlg is not None:
             self._paint_dialogue(p, W, H)
 
@@ -15357,6 +16357,27 @@ class LyricsView(QWidget):
             self._paint_menu(p, W, H)
         else:
             self._paint_drawer(p, W, H)
+
+    def kawarp_look(self) -> tuple:
+        """The Kawarp rows as kawarp.look takes them, clamped."""
+        return KW.look(self.kawarp_blur, self.kawarp_warp,
+                       self.kawarp_saturation, self.kawarp_scale)
+
+    def _paint_kawarp(self, p, W: int, H: int, t: float) -> bool:
+        """Background ▸ kawarp: the cover warped like a fluid, built a period
+        ahead on kawarp.py's thread; False (draw it as art) if that failed.
+        `t` runs 0.06 a second at motion 1, Kawarp's time 1."""
+        held = self.__dict__.get("_kw_cover")
+        if held is None or held[0] is not self.art_bg:
+            held = self._kw_cover = (self.art_bg, self.art_bg.toImage())   # QPixmap stays here
+        warper = self.__dict__.get("_kw") or self.__dict__.setdefault("_kw", KW.Warper())
+        size = (p.device().width(), p.device().height())
+        img = warper.frame(held[1], size, t / 0.06, self.scene_period() * self.motion_now(),
+                           self.kawarp_look())
+        if img is None:
+            return False
+        p.drawImage(QRectF(0, 0, W, H), img, QRectF(img.rect()))
+        return True
 
     def _art_src(self, pm: QPixmap, t: float) -> QRectF:
         """Cover-crop the blurred art, drifting slowly so the wall is not static."""
@@ -15677,11 +16698,15 @@ class LyricsView(QWidget):
         hot = self.drag_frac is not None or bar.adjusted(0, -9, 0, 9).contains(self.mouse_pos)
         self.bar_rect = bar
         p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor(234, 234, 234, 55))
-        p.drawRoundedRect(bar, bar.height() / 2, bar.height() / 2)
         done = QRectF(bar.x(), bar.y(), bar.width() * frac, bar.height())
-        p.setBrush(QColor(234, 234, 234, 220))
-        p.drawRoundedRect(done, bar.height() / 2, bar.height() / 2)
+        wave = self.seek_wave()
+        if wave:
+            SW.paint(p, bar, frac, wave, QColor(234, 234, 234, 220), QColor(234, 234, 234, 60), 18.0)
+        else:
+            p.setBrush(QColor(234, 234, 234, 55))
+            p.drawRoundedRect(bar, bar.height() / 2, bar.height() / 2)
+            p.setBrush(QColor(234, 234, 234, 220))
+            p.drawRoundedRect(done, bar.height() / 2, bar.height() / 2)
         if hot:
             p.setBrush(TEXT)
             p.drawEllipse(QPointF(done.right(), bar.center().y()), 6.0, 6.0)
@@ -15885,32 +16910,34 @@ class LyricsView(QWidget):
                                                face_metrics(fb).height() * 1.3), fb)
 
     def gear_box(self, W: int) -> QRectF:
-        """Where the settings button sits: the top right, centred on the Home/Search pills' row."""
-        s = max(24.0, min(34.0, W * 0.02))
+        """Where the settings button sits: the top right, the size and row of the Home/Search pills."""
         side = self.review_side_w() if self.art_side != "right" else 0.0
         H = max(1, self.height())
         u = max(0.82, min(1.45, min(W / 1440.0, H / 900.0) * 1.05))   # the pills' scale (paint_entry)
-        return QRectF(W - side - self.margin() - s, 40.0 * u - s / 2, s, s)
+        return QRectF(W - side - 60.0 * u, 20.0 * u, 40.0 * u, 40.0 * u)
 
     def _paint_gear(self, p, W: int) -> None:
-        """The sliders at the top right that open the settings (the M key), as on the home page.
+        """The sliders at the top right that open the settings (the M key).
 
-        There so somebody who has never pressed M knows there are settings
-        at all. Brighter under the mouse, with a disc behind it, so it reads
-        as a button rather than as decoration.
+        Always there, faint, so somebody who has never pressed M knows there
+        are settings; on the pills' glass while they show or it is hovered.
         """
         box = self.gear_box(W)
         self.gear_rect = box
-        hot = box.adjusted(-6, -6, 6, 6).contains(self.mouse_pos)
-        c, r = box.center(), box.width() / 2
+        hot = box.contains(self.mouse_pos)
+        live = (not self.classic() and not self.overlay()
+                and mono() - self.last_move < 3.0)
+        c, r = box.center(), box.width() * 0.2
         p.save()
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        if live or hot or self.show_menu:
+            p.setPen(QPen(QColor(234, 234, 234, 76 if hot else 41), 1))
+            p.setBrush(QColor(16, 16, 21, 215 if hot else 160))
+            p.drawEllipse(box)
         p.setPen(Qt.PenStyle.NoPen)
-        if hot or self.show_menu:
-            p.setBrush(QColor(234, 234, 234, 36))
-            p.drawEllipse(c, r + 6, r + 6)
-        HI.draw(p, "settings", QRectF(c.x() - r * 0.72, c.y() - r * 0.72, r * 1.44, r * 1.44),
-                QColor(234, 234, 234, 235 if hot or self.show_menu else 150))
+        HI.draw(p, "settings", QRectF(c.x() - r, c.y() - r, r * 2, r * 2),
+                QColor(234, 234, 234, 255 if hot or self.show_menu
+                       else 217 if live else 150))
         p.restore()
 
     def credit_font(self) -> QFont:
@@ -15964,6 +16991,25 @@ class LyricsView(QWidget):
         c = self.palette[min(1, len(self.palette) - 1)] if self.palette else TEXT
         h, s, v, _ = c.getHsv()
         return QColor.fromHsv(h, min(140, int(s * 0.8)), 255)
+
+    def _paint_resume(self, p, W: int, H: int) -> None:
+        """The Resume button, under the lyrics while they are held by hand."""
+        text = "Resume auto-scroll"
+        f = self.ui_font(max(11, W * 0.011), QFont.Weight.DemiBold)
+        fm = QFontMetricsF(f)
+        w, h = fm.horizontalAdvance(text) + 40, fm.height() + 20
+        x0, lw = self._lyr_x(), self._lyr_width()
+        lift = (H * 0.122 + max(14.0, H * 0.033) + 12
+                if self.np_layout == "bar" else 0.0)
+        box = QRectF(x0 + (lw - w) / 2, H - h - max(24.0, H * 0.04) - lift, w, h)
+        hov = self.mouse_pos is not None and box.contains(self.mouse_pos)
+        p.setPen(QColor(234, 234, 234, 70 if hov else 45))
+        p.setBrush(QColor(44, 44, 52, 240) if hov else QColor(24, 24, 29, 225))
+        p.drawRoundedRect(box, h / 2, h / 2)
+        p.setFont(f)
+        p.setPen(QColor(234, 234, 234, 245))
+        p.drawText(box, int(Qt.AlignmentFlag.AlignCenter), text)
+        self.resume_rect = box
 
     def _paint_toast(self, p, W: int, H: int) -> None:
         left = self.toast_until - mono()
@@ -16298,7 +17344,7 @@ class LyricsView(QWidget):
         self.detail_rows = []
         self.hot = []
         p.fillRect(QRectF(0, 0, W, H), self.page_ink())
-        if self.art_bg and self.bg_mode == "art" and self.view == "review":
+        if self.art_bg and self.bg_mode in ("art", "kawarp") and self.view == "review":
             p.setOpacity(0.30)
             p.drawPixmap(QRectF(0, 0, W, H), self.art_bg,
                          self._art_src(self.art_bg, 0.0))
@@ -16698,6 +17744,13 @@ class LyricsView(QWidget):
         self.autosave()
 
     def dr_section_to(self, name: str) -> None:
+        """Open a drawer page by name, or the page a menu section starts on."""
+        for k, (_g, n, _items) in enumerate(DRAWER_NAV):
+            if n == name:
+                rows = [r for r in self.dr_rows(k) if "i" in r]
+                if rows:
+                    self.menu_idx = rows[0]["i"]
+                    return
         for s, (n, _rows) in enumerate(MENU_SECTIONS):
             if n == name:
                 self.menu_idx = MENU_SPANS[s][0]
@@ -16797,6 +17850,137 @@ class LyricsView(QWidget):
 
     def home_drop_folder(self) -> None:
         self.homep().remove_folders()
+
+    def home_cast(self) -> None:
+        self.homep().cast_pick()
+
+    def home_remote(self) -> None:
+        """Phone remote: switch it on and show its code, or show the code again."""
+        if self.remote.on() and self.remote.ready:
+            self.show_remote_code()
+            return
+        self._remote_show = True
+        if not self.remote.start():
+            self._remote_show = False
+            self.toast(f"phone remote: {self.remote.why}")
+
+    def _remote_changed(self) -> None:
+        self._dr_rev += 1
+        self.update()
+        if self._remote_show and self.remote.ready:
+            self._remote_show = False
+            QTimer.singleShot(0, self.show_remote_code)
+        elif self._remote_show and not self.remote.on():
+            self._remote_show = False
+            self.toast(f"phone remote: {self.remote.why or 'could not start'}")
+
+    def show_remote_code(self) -> None:
+        """The remote's QR code and link, with Copy and Switch off."""
+        url = self.remote.url()
+        box = QMessageBox(self)
+        box.setWindowTitle("Phone remote")
+        box.setText("Scan this with your phone, or open the link on it.\n"
+                    "Whoever has the code can play, pause, skip and seek until you switch it off.")
+        img = RM.qr_image(url)
+        if img is not None:
+            box.setIconPixmap(QPixmap.fromImage(img))
+        else:
+            box.setInformativeText("No QR code: the optional package segno is not installed (run setup again).")
+        copy = box.addButton("Copy link", QMessageBox.ButtonRole.ActionRole)
+        off = box.addButton("Switch off", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton(QMessageBox.StandardButton.Close)
+        box.exec()
+        if box.clickedButton() is copy:
+            QApplication.clipboard().setText(url)
+            self.toast("remote link copied")
+        elif box.clickedButton() is off:
+            self.remote.stop()
+            self.toast("phone remote off")
+
+    def home_connect(self) -> None:
+        self.connect_menu()
+
+    def _connect_changed(self) -> None:
+        self._dr_rev += 1
+        self.update()
+
+    def connect_menu(self) -> None:
+        """Mild Connect's devices: play on one, play here, pair, disconnect, forget."""
+        import connect_popup as CP
+        CP.show(self, QCursor.pos())
+
+    def _connect_hand(self, d: str) -> None:
+        if not self.connect.hand_to(d):
+            self.toast("Mild Connect: play a song in Mild Lyrics' own player first"
+                       if self.connect.active in ("", self.connect.store.me) else "Mild Connect: could not reach it")
+
+    def connect_pair(self, show_only: bool = False) -> None:
+        """The key as a QR code for the phone to scan (Mild Lyrics ▸ Settings ▸ Connect ▸ Scan), and as text."""
+        cn = self.connect
+        code = cn.code() if cn.paired() else cn.new_key()
+        if not cn.on():
+            cn.start()
+        box = QMessageBox(self)
+        box.setWindowTitle("Pair with Mild Connect")
+        box.setText("Scan this with your phone's camera, or in Mild Lyrics ▸ Settings ▸ Mild Connect ▸ Scan.\n"
+                    "Another computer: Enter a pairing code, and paste this one.\n\n"
+                    "Whoever has this code can see and steer what you play, until you forget the key.")
+        img = RM.qr_image(cn.link())         # the camera opens the app with it
+        if img is not None:
+            box.setIconPixmap(QPixmap.fromImage(img))
+        else:
+            box.setInformativeText("No QR code: the optional package segno is not installed (run setup again).")
+        copy = box.addButton("Copy code", QMessageBox.ButtonRole.ActionRole)
+        box.addButton(QMessageBox.StandardButton.Close)
+        box.exec()
+        if box.clickedButton() is copy:
+            QApplication.clipboard().setText(code)
+            self.toast("pairing code copied")
+
+    def connect_enter(self) -> None:
+        clip = QApplication.clipboard().text() or ""
+        text, ok = QInputDialog.getText(self, "Enter a pairing code",
+                                        "The ml-connect: code from your other device:",
+                                        text=clip if CN.read_code(clip) else "")
+        if not ok:
+            return
+        if self.connect.use_code(text):
+            self.toast("Mild Connect: paired, looking for your devices")
+        else:
+            self.toast("that is not a Mild Connect code")
+
+    def connect_rename(self) -> None:
+        text, ok = QInputDialog.getText(self, "Rename this computer", "Shown on your other devices as:",
+                                        text=self.connect.store.name)
+        if ok and text.strip():
+            self.connect.rename(text)
+
+    def connect_forget(self) -> None:
+        self.ask({"title": "Forget the Mild Connect key?",
+                  "body": ["This computer leaves your paired devices. To come back, pair again with a code from one of them."],
+                  "yes": "Forget it", "no": "Keep it", "default_no": True,
+                  "ok": lambda _d: (self.connect.forget(), self.toast("Mild Connect key forgotten"))})
+
+    def home_import(self) -> None:
+        self.homep().import_playlists()
+
+    def home_backup(self) -> None:
+        self.homep().backup_to()
+
+    def home_restore(self) -> None:
+        self.homep().restore_from()
+
+    @staticmethod
+    def app_version() -> str:
+        return APP_VERSION
+
+    def restored(self, n: int, was) -> None:
+        """A backup is in place: say so and close, so nothing of the old state is used again."""
+        follow_log("home", "restored", files=n)
+        QMessageBox.information(self, "Backup restored",
+                                f"{n} files restored. What was there before is in\n{was}\n\n"
+                                "Mild Lyrics closes now. Start it again.")
+        self.close()
 
     def home_forget(self) -> None:
         self.ask({"title": "Forget your listening history?",
@@ -17025,7 +18209,7 @@ class LyricsView(QWidget):
     def _paint_review(self, p, W: int, H: int) -> None:
         """The review, as a page of the document with what is wrong marked on it."""
         p.fillRect(QRectF(0, 0, W, H), self.page_ink())
-        if self.art_bg and self.bg_mode == "art" and self.view == "review":
+        if self.art_bg and self.bg_mode in ("art", "kawarp") and self.view == "review":
             p.setOpacity(0.18)
             p.drawPixmap(QRectF(0, 0, W, H), self.art_bg,
                          self._art_src(self.art_bg, 0.0))
@@ -17472,6 +18656,7 @@ class LyricsView(QWidget):
     def _use_renderer(self, name: str) -> None:
         self.renderer = name
         self.render = RD.RENDERERS[name](self)
+        self.user_scroll_until = 0.0
         self.layout_cache.clear()
         self.drop_pixmaps()
         self.scroll = self.scroll_target = 0.0
@@ -17480,6 +18665,7 @@ class LyricsView(QWidget):
     def review_mode_renderer(self) -> None:
         """Swap the review renderer in while reviewing, holding the saved one
         in _rev_home_renderer."""
+        getattr(self, "adlibs_order_step", lambda: None)()
         want = self.review_renderer if self.review_mode_on() else "keep"
         if want in RD.RENDERERS:
             if self._rev_home_renderer is None:
@@ -17514,6 +18700,7 @@ class LyricsView(QWidget):
         self._rev_home_renderer = home if home != shown else None
         if shown != self.renderer and shown in RD.RENDERERS:
             self._use_renderer(shown)
+        getattr(self, "adlibs_order_step", lambda: None)()
         if self.review_mode_on():
             self.build_review()
         self.update()
@@ -18720,7 +19907,9 @@ class LyricsView(QWidget):
                 why = "  (not sure, not used)"
             rows.append(("Heard", f"{off_s(own['delta'])} from the song's audio, "
                                   f"{own['n']} entries{why}"))
-        if self.device:
+        remote = getattr(type(self.clock.io), "remote_name", None)
+        if self.device and not (remote is not None and self.clock.io.remote_name()):
+            # (another device's sound does not come out of this one's output)
             rows.append(("Output", f"{self.device_name}  "
                                    f"({off_s(self.offset)} global"
                                    + (f", {self.player}" if self.player else "")
@@ -18760,6 +19949,9 @@ class LyricsView(QWidget):
         that is shut from one that answers and cannot be read."""
         io = self.clock.io
         who = str(getattr(io, "name", "") or "")
+        remote = getattr(type(io), "remote_name", None)
+        if remote is not None and io.remote_name():
+            return io.remote_name()     # another device plays (Mild Connect): nothing here is read
         if who == "Spotify":
             return "Spotify (debug port)"
         mine = getattr(io, "mine", None)
@@ -18819,6 +20011,18 @@ class LyricsView(QWidget):
             self.update()
             return True
         return False
+
+    def save_picture(self, pm, name: str) -> None:
+        """A picture to the save folder and the clipboard, as share_card's is."""
+        name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name)[:110]
+        where, asked = save_dir(self.args.save_dir)
+        path = where / f"{name}.png"
+        try:
+            wrote = pm.save(str(path))
+            QApplication.clipboard().setPixmap(pm)
+            self.toast(f"copied · {path.name if asked else path}" if wrote else f"copied · could not write {path}")
+        except Exception as exc:                            # noqa: BLE001
+            self.toast(f"could not save it: {exc}")
 
     def share_card(self) -> None:
         """The line you are on, the cover, and who made it -- as one image."""
@@ -19205,29 +20409,41 @@ class LyricsView(QWidget):
             self._dr_index = got
         return got
 
+    def dr_page(self) -> int:
+        """Which page of the drawer the selected row is on."""
+        return DRAWER_PAGE_OF.get(self.menu_idx, 0)
+
+    def _dr_memo(self) -> dict:
+        """Rows worked out since the last input (_dr_rev); read-only to callers.
+        A key press asked for every page's rows three times over."""
+        rev = (self._dr_rev, tuple(self.src_order), self.source_list,
+               tuple(getattr(self, "sync_custom", None) or ()),
+               len(getattr(self, "sync_off", ())))     # reorders land on a release
+        m = self.__dict__.get("_dr_memo_d")
+        if m is None or m.get("rev") != rev:
+            m = self._dr_memo_d = {"rev": rev}
+        return m
+
     def dr_rows(self, tab: int, found: bool = False) -> list[dict]:
-        """The rows the drawer shows for one section, headings included;
+        """The rows the drawer shows for one page, headings included;
         found (a search) keeps DRAWER_WHY rows, marked hidden."""
-        name = MENU_SECTIONS[tab][0]
-        first, count = MENU_SPANS[tab]
-        idx = self.dr_menu_index()
-        order = DRAWER_ORDER.get(name)
-        out: list[dict] = []
-        if order:
-            seen = set()
-            for item in order:
-                if isinstance(item, tuple):
-                    out.append({"head": item[1]})
-                    continue
-                if item in idx:
-                    out.append(self._dr_row(idx[item]))
-                    seen.add(idx[item])
-            for i in range(first, first + count):
-                if i not in seen and MENU[i][1] != "interface":
-                    out.append(self._dr_row(i))
-        else:
-            out = [self._dr_row(i) for i in range(first, first + count)
-                   if MENU[i][1] != "interface"]
+        m = self._dr_memo()
+        got = m.get((tab, found))
+        if got is None:
+            got = m[(tab, found)] = self._dr_rows(tab, found)
+        return got
+
+    def dr_page_has(self, tab: int) -> bool:
+        """Whether page tab shows any row; read off a search's rows when it has them."""
+        hit = self._dr_memo().get((tab, True))
+        if hit is not None:
+            return any("i" in r and "hidden" not in r for r in hit)
+        return any("i" in r for r in self.dr_rows(tab))
+
+    def _dr_rows(self, tab: int, found: bool) -> list[dict]:
+        _group, name, items = DRAWER_NAV[tab]
+        out = [{"head": it[1]} if isinstance(it, tuple) else self._dr_row(it)
+               for it in items]
         shown = []
         for r in out:
             test = DRAWER_WHEN.get(r.get("key"))
@@ -19271,23 +20487,37 @@ class LyricsView(QWidget):
         in every section, under the name of the section each came from."""
         q = self.dr_fold(self.dr_query.text.strip())
         if not q:
-            return self.dr_rows(self.menu_section())
-        out = []
-        for s_, (name, _rows) in enumerate(MENU_SECTIONS):
+            return self.dr_rows(self.dr_page())
+        m = self._dr_memo()
+        got = m.get(("find", q))
+        if got is not None:
+            return got
+        out, words = [], q.split()
+        for s_, (_group, name, _items) in enumerate(DRAWER_NAV):
             hits = []
             for r in self.dr_rows(s_, found=True):
                 if "i" not in r:
                     continue
-                opts = r["spec"] if r["kind"] == "choice" and r["spec"] else []
-                hay = " ".join([r["label"], r["key"], name,
-                                SEARCH_ALSO.get(r["key"], "")]
-                               + [str(o) for o in opts])
-                if all(w in self.dr_fold(hay) for w in q.split()):
+                if all(w in self._dr_hay(r, name) for w in words):
                     hits.append(r)
             if hits:
                 out.append({"head": name})
                 out += hits
+        m[("find", q)] = out
         return out
+
+    def _dr_hay(self, r: dict, name: str) -> str:
+        """The folded text a search looks through for one row, kept by its words."""
+        opts = r["spec"] if r["kind"] == "choice" and r["spec"] else []
+        parts = (r["label"], r["key"], name, SEARCH_ALSO.get(r["key"], ""),
+                 *(str(o) for o in opts))
+        kept = self.__dict__.setdefault("_dr_hays", {})
+        got = kept.get(parts)
+        if got is None:
+            if len(kept) > 4000:
+                kept.clear()
+            got = kept[parts] = self.dr_fold(" ".join(parts))
+        return got
 
     def _dr_row(self, i: int) -> dict:
         label, key, kind, spec = self.menu_row(i)
@@ -19301,6 +20531,8 @@ class LyricsView(QWidget):
         if blend is not None:
             label = BLEND_LABEL[blend]
         label = DRAWER_LABEL.get(key, label)
+        if key == "clear_cache" and spec != "*":            # under "Caches"; the button says Clear
+            label = label.removeprefix("Clear ").capitalize()
         return {"i": i, "label": label, "key": key, "kind": kind,
                 "spec": spec, "src": name}
 
@@ -19375,6 +20607,10 @@ class LyricsView(QWidget):
         elif key == "start_backfill":
             verb = "Start"
             off = meta == "done"
+        elif key == "features_check":
+            verb = "Check"
+            meta = "" if meta == "check" else meta
+            off = self.features.busy
         elif key == "update_now":
             verb = "Check now"
             meta = "" if meta == "check" else meta
@@ -19388,6 +20624,21 @@ class LyricsView(QWidget):
             verb = "Keys…"
         elif key == "home_pick_folder":
             verb = "Add folder…"
+        elif key == "home_remote":
+            verb = "Show code…"
+        elif key == "home_connect":
+            verb = "Devices…"
+        elif key == "home_overlay_link":
+            verb = "Copy"
+            off = not self.overlay_page.on()
+        elif key == "home_cast":
+            verb = "Choose…"
+        elif key == "home_import":
+            verb = "Choose a file…"
+        elif key == "home_backup":
+            verb = "Save…"
+        elif key == "home_restore":
+            verb, danger = "Choose a backup…", True
         elif key == "home_drop_folder":
             verb, danger = "Remove…", True
             off = meta == "none"
@@ -19441,9 +20692,9 @@ class LyricsView(QWidget):
         fml = QFontMetricsF(flab)
         labs = [fml.horizontalAdvance(r["label"]) for r in rows
                 if "i" in r and r["kind"] == "num"]
-        widest = min(max(labs, default=0.0), cw * 0.42)
+        widest = min(math.ceil(max(labs, default=0.0)) + 1, cw * 0.48)
         self._dr_track = max(90 * u, min(170 * u, cw - 24 * u - 84 * u
-                                         - 14 * u - 16 * u - widest))
+                                         - 14 * u - 16 * u - 8 * u - widest))
         y = 0.0
         out = []
         for r in rows:
@@ -19459,17 +20710,22 @@ class LyricsView(QWidget):
             ctl = self.dr_control(r)
             if ctl == "seg":
                 wide = self._dr_seg_w(self.dr_options(r), fseg, u)
+                said = self.dr_value_text(r)
+                if " · " in said:              # the note beside them takes room too
+                    wide += 12 * u + 4 + QFontMetricsF(self.dr_font(14 * u, 500)) \
+                        .horizontalAdvance(said.split(" · ", 1)[1])
                 room = cw - 24 * u - 16 * u - min(
                     QFontMetricsF(flab).horizontalAdvance(r["label"]), 150 * u)
                 if wide > room:
                     ctl = "select"
             if ctl == "tiles":
-                n = max(1, len(self.dr_options(r)))
+                n, tr = self.dr_tile_grid(len(self.dr_options(r)))
                 colw = (cw - 24 * u - 10 * u * (n - 1)) / n
                 note = max(len(wrap_rows(fmn, DRAWER_TILE_NOTE.get(o, ""),
                                          colw, 3, elide=False))
                            for o in self.dr_options(r))
-                h = (8 + 24 + 10 + 62 + 7 + 18) * u + note * fmn.height() * 1.3 + 10 * u
+                h = (8 + 24 + 10) * u + tr * ((62 + 7 + 18) * u + note * fmn.height() * 1.3
+                                              + 10 * u)
             elif ctl == "vizgrid":
                 n = len(r["spec"]) + 1
                 h = (8 + 24 + 10) * u + ((n + 4) // 5) * 40 * u + 8 * u
@@ -19492,13 +20748,14 @@ class LyricsView(QWidget):
     # diffing the window before and after one; a kept picture puts it back.
     DRAWER_STATE = ("dr_hits", "dr_g", "dr_row_rects", "dr_rows_now",
                     "_dr_sel_rect", "dr_scroll_max", "_dr_index", "_dr_track",
-                    "_dr_want", "dr_key_secs", "dr_scroll", "dr_kscroll")
+                    "_dr_want", "dr_key_secs", "dr_scroll", "dr_kscroll",
+                    "dr_nscroll", "dr_nscroll_max", "dr_nav_rect")
 
     def _dr_key(self, W: int, H: int, x0: int) -> tuple:
         hot = tuple(i for i, (r, _w) in enumerate(getattr(self, "dr_hits", ()))
                     if r.contains(self.mouse_pos))
         return (W, H, x0, self.devicePixelRatioF(), self.dr_tab,
-                self.dr_scroll, self.dr_kscroll, self._dr_rev, hot)
+                self.dr_scroll, self.dr_kscroll, self.dr_nscroll, self._dr_rev, hot)
 
     def _paint_drawer(self, p, W: int, H: int) -> None:
         """The settings drawer from a kept CPU picture, redrawn only when its
@@ -19518,6 +20775,7 @@ class LyricsView(QWidget):
                     self._dr_cache = (c[0], now, c[2], c[3], c[4])
                 p.drawPixmap(QPointF(x0, 0), c[2])
                 return
+            self._dr_memo_d = None          # changed with no input: rows may have too
         dpr = self.devicePixelRatioF() or 1.0
         pm = QPixmap(max(1, math.ceil((W - x0) * dpr)), max(1, math.ceil(H * dpr)))
         pm.setDevicePixelRatio(dpr)
@@ -19551,8 +20809,9 @@ class LyricsView(QWidget):
                      if "key" in r and "kind" in r)
 
     def warm_drawer(self) -> None:
-        """Draw the drawer once where nobody sees it, so the first time it is
-        opened does not pay for its fonts. Leaves the window as it found it."""
+        """Draw the drawer once where nobody sees it, then once more with a
+        search open, so neither the first open nor the first letter typed
+        pays for fonts and values. Leaves the window as it found it."""
         if self.dr_open() or self.classic():
             return
         W, H = self.width(), self.height()
@@ -19560,17 +20819,24 @@ class LyricsView(QWidget):
             return
         saved = {k: getattr(self, k) for k in self.DRAWER_STATE
                  if hasattr(self, k)}
+        tab, query = self.dr_tab, self.dr_query.text
         pm = QPixmap(W, H)
         pm.fill(Qt.GlobalColor.transparent)
         pp = QPainter(pm)
         pp.setRenderHint(QPainter.RenderHint.Antialiasing)
         pp.setRenderHint(QPainter.RenderHint.TextAntialiasing)
         try:
-            self._paint_drawer_now(pp, W, H)
+            for q in (query, "e"):          # "e": nearly every row, every page's heading
+                self.dr_tab = "settings" if q != query else tab
+                self.dr_query.set_text(q)
+                self._paint_drawer_now(pp, W, H)
+                self._dr_said()             # the values a kept picture checks
         except Exception:
             traceback.print_exc()
         finally:
             pp.end()
+            self.dr_tab = tab
+            self.dr_query.set_text(query)
             for k, val in saved.items():
                 setattr(self, k, val)
             self._dr_cache = None
@@ -19692,26 +20958,65 @@ class LyricsView(QWidget):
         nav = QRectF(nav.x(), box.bottom(), nav.width(),
                      nav.bottom() - box.bottom())
         f = self.dr_font(16 * u, 600)
-        fm = QFontMetricsF(f)
-        rowh = fm.height() + 20 * u
-        room = nav.height() - 28 * u
-        step = rowh + 2 * u
-        if step * len(MENU_SECTIONS) > room:
-            step = room / len(MENU_SECTIONS)
-            rowh = step - 2 * u
-        y = nav.y() + 10 * u
-        tab = -1 if self.dr_query.text.strip() else self.menu_section()
-        for s, (name, _rows) in enumerate(MENU_SECTIONS):
+        fg = self._dr_spaced(12 * u)
+        rowh = QFontMetricsF(f).height() + 20 * u
+        labh = QFontMetricsF(fg).height() + 22 * u
+        shown = [k for k in range(len(DRAWER_NAV)) if self.dr_page_has(k)]
+        groups = len({DRAWER_NAV[k][0] for k in shown})
+        room = nav.height() - 20 * u
+        total = (rowh + 2 * u) * len(shown) + labh * groups
+        step = rowh + 2 * u                 # full size always: the nav scrolls
+        span = max(0.0, total - room)
+        self.dr_nscroll_max = span
+        tab = -1 if self.dr_query.text.strip() else self.dr_page()
+        if self.dr_nfollow and tab in shown:
+            self.dr_nfollow = False
+            at, seen = 0.0, None
+            for k in shown:
+                if DRAWER_NAV[k][0] != seen:
+                    seen = DRAWER_NAV[k][0]
+                    at += labh
+                if k == tab:
+                    break
+                at += step
+            if at - labh < self.dr_nscroll:
+                self.dr_nscroll = at - labh
+            elif at + step > self.dr_nscroll + room:
+                self.dr_nscroll = at + step - room
+        self.dr_nscroll = max(0.0, min(span, self.dr_nscroll))
+        p.save()
+        p.setClipRect(nav.adjusted(0, 6 * u, 0, -6 * u))
+        y = nav.y() + 6 * u - self.dr_nscroll
+        seen = None
+        for k in shown:
+            group, name, _items = DRAWER_NAV[k]
+            if group != seen:
+                seen = group
+                self._dr_text(p, QRectF(nav.x() + 24 * u, y, nav.width() - 34 * u,
+                                        labh - 7 * u), group.upper(), fg, self.W(0.4),
+                              Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom)
+                y += labh
             r = QRectF(nav.x() + 10 * u, y, nav.width() - 20 * u, rowh)
-            on = s == tab
+            y += step
+            if r.bottom() < nav.y() or r.y() > nav.bottom():
+                continue
+            on = k == tab
             if on:
                 self._dr_pill(p, r, self.W(0.13), radius=9 * u)
             elif r.contains(self.mouse_pos):
                 self._dr_pill(p, r, self.W(0.05), radius=9 * u)
             self._dr_text(p, r.adjusted(14 * u, 0, -6 * u, 0), name, f,
                           QColor(255, 255, 255) if on else self.W(0.62))
-            self.dr_hit(r, ("tab", s))
-            y += step
+            self.dr_hit(r.intersected(nav), ("tab", k))
+        p.restore()
+        self.dr_nav_rect = QRectF(nav)
+        if span > 1:
+            track = QRectF(nav.right() - 5 * u, nav.y() + 8 * u, 3 * u,
+                           nav.height() - 16 * u)
+            frac = room / (room + span)
+            self._dr_pill(p, QRectF(track.x(), track.y() + track.height() * (1 - frac)
+                                    * (self.dr_nscroll / span), track.width(),
+                                    track.height() * frac), self.W(0.18))
         p.fillRect(QRectF(nav.right(), nav.y(), 1, nav.height()), self.W(0.08))
 
     def _paint_dr_content(self, p, g: dict) -> None:
@@ -19720,7 +21025,7 @@ class LyricsView(QWidget):
         self.dr_rows_now = rows
         ftitle = self.dr_font(24 * u, 800)
         fnote = self.dr_font(14 * u, 500)
-        name = MENU_SECTIONS[self.menu_section()][0]
+        name = DRAWER_NAV[self.dr_page()][1]
         query = self.dr_query.text.strip()
         if query:
             name = (f"Results for “{query}”" if rows
@@ -20066,18 +21371,28 @@ class LyricsView(QWidget):
         p.setOpacity(1.0)
         self.dr_hit(btn, ("maker", r))
 
+    @staticmethod
+    def dr_tile_grid(n: int) -> tuple[int, int]:
+        """(tiles across, rows): one row up to four, two rows past that, so a
+        tile's note has room."""
+        across = n if n <= 4 else -(-n // 2)
+        return max(1, across), -(-n // max(1, across)) or 1
+
     def _paint_dr_tiles(self, p, r, box: QRectF, u: float) -> None:
         opts = self.dr_options(r)
         cur = self.dr_current(r)
         gap = 10 * u
-        colw = (box.width() - gap * (len(opts) - 1)) / len(opts)
+        across, tr = self.dr_tile_grid(len(opts))
+        colw = (box.width() - gap * (across - 1)) / across
+        rowh = box.height() / tr
         fl = self.dr_font(14.5 * u, 700)
         fn = self.dr_font(12.5 * u, 500)
         fmn = QFontMetricsF(fn)
         for k, o in enumerate(opts):
-            x = box.x() + k * (colw + gap)
-            pic = QRectF(x, box.y(), colw, 62 * u)
-            col = QRectF(x, box.y(), colw, box.height())
+            x = box.x() + (k % across) * (colw + gap)
+            top = box.y() + (k // across) * rowh
+            pic = QRectF(x, top, colw, 62 * u)
+            col = QRectF(x, top, colw, rowh - 6 * u)
             on = o == cur
             self._paint_tile_pic(p, o, pic, u)
             # Lit over the whole tile, which is what a click takes -- and what
@@ -20162,7 +21477,11 @@ class LyricsView(QWidget):
         c0 = pal[0] if len(pal) > 0 else QColor("#7a3b5c")
         c1 = pal[1] if len(pal) > 1 else QColor("#28506f")
         c2 = pal[2] if len(pal) > 2 else QColor("#c9852f")
-        if o == "art":
+        if o == "kawarp" and self.art_bg and not KW.usable():
+            img = KW.render(KW.prepare(self.art_bg.toImage()),
+                            *KW.grid(int(pic.width()), int(pic.height()), 64), 40.0)
+            p.drawImage(pic, img, QRectF(img.rect()))
+        elif o in ("art", "kawarp"):
             p.fillRect(pic, QColor("#1b1420"))
             blob(0.25, 0.3, 0.6, c0)
             blob(0.8, 0.7, 0.6, c1)
@@ -20292,7 +21611,7 @@ class LyricsView(QWidget):
         self._dr_segmented(p, box.right() - 28 * u - w, y + 21 * u,
                            ["New", "Classic"], "New", u, f, ("iface",))
         info = KM.current(self.keymap).get("info") or ""
-        hint = ("↑↓ pick   ←→ change   Tab section   Enter runs   Esc closes"
+        hint = ("↑↓ pick   ←→ change   Tab next page   Enter runs   Esc closes"
                 if self.dr_tab == "settings" else
                 "Click a row to copy it, a link to open it (right-click: its id)   Other keys work as usual   "
                 + (f"{info} closes   " if info else "") + "Esc closes"
@@ -20811,6 +22130,9 @@ class LyricsView(QWidget):
         if self.dr_tab in ("keys", "song", "plugins"):
             self.dr_kscroll = max(0.0, min(self.dr_scroll_max,
                                            self.dr_kscroll - dy))
+        elif self.dr_nav_rect.contains(ev.position()):
+            self.dr_nscroll = max(0.0, min(self.dr_nscroll_max,
+                                           self.dr_nscroll - dy))
         else:
             self.dr_sel = None
             self.dr_scroll = max(0.0, min(self.dr_scroll_max,
@@ -20818,12 +22140,18 @@ class LyricsView(QWidget):
         self.update()
         return True
 
-    def dr_set_tab(self, s: int) -> None:
-        s %= len(MENU_SECTIONS)
+    def dr_set_tab(self, s: int, step: int = 1) -> None:
+        """Open page s; one with nothing showing is stepped over."""
         self.dr_query.set_text("")
         self.dr_searching = False
-        rows = [r for r in self.dr_rows(s) if "i" in r]
-        self.menu_idx = rows[0]["i"] if rows else MENU_SPANS[s][0]
+        for _ in DRAWER_NAV:
+            s %= len(DRAWER_NAV)
+            rows = [r for r in self.dr_rows(s) if "i" in r]
+            if rows:
+                self.menu_idx = rows[0]["i"]
+                break
+            s += step
+        self.dr_nfollow = True
         self.dr_scroll = 0.0
         self.dr_sel = None
 
@@ -20935,7 +22263,7 @@ class LyricsView(QWidget):
                 self.dr_sel = None
             elif k == Qt.Key.Key_Tab:
                 self.dr_sel = None
-                self.dr_set_tab(self.menu_section() + 1)
+                self.dr_set_tab(self.dr_page() + 1)
             return
         if k in (Qt.Key.Key_Up, Qt.Key.Key_Down):
             if shift:
@@ -20944,9 +22272,9 @@ class LyricsView(QWidget):
             else:
                 self.dr_step_row(-1 if k == Qt.Key.Key_Up else +1)
         elif k == Qt.Key.Key_Tab:
-            self.dr_set_tab(self.menu_section() + 1)
+            self.dr_set_tab(self.dr_page() + 1)
         elif k == Qt.Key.Key_Backtab:
-            self.dr_set_tab(self.menu_section() - 1)
+            self.dr_set_tab(self.dr_page() - 1, -1)
         elif r is None:
             return
         elif k in (Qt.Key.Key_Left, Qt.Key.Key_Right):
@@ -21209,6 +22537,85 @@ class LyricsView(QWidget):
         self.dlg_hits.append((nr, ("no",)))
         self.dlg_hits.append((yr, ("yes",)))
 
+    # A question that need not stop everything (a listener's suggestion): a
+    # card in the bottom-right corner. Only its buttons take clicks; keys and
+    # clicks elsewhere go on to the window as usual.
+    def nudge_ask(self, dlg: dict) -> None:
+        """Put a corner question up: title, body, yes, no, ok(dlg) / cancel(dlg)."""
+        self.nudge = dict(dlg)
+        self.nudge_hits = []
+        self.update()
+
+    def nudge_done(self, ok: bool) -> None:
+        nd, self.nudge = self.nudge, None
+        self.nudge_hits = []
+        fn = nd and nd.get("ok" if ok else "cancel")
+        if fn:
+            fn(nd)
+        self.update()
+
+    def nudge_at(self, pos):
+        """What of the corner card is under pos: "yes", "no", "box" or None."""
+        if self.nudge is None or pos is None:
+            return None
+        for rect, w in reversed(self.nudge_hits):
+            if rect.contains(pos):
+                return w
+        return None
+
+    def _paint_nudge(self, p, W: int, H: int) -> None:
+        nd = self.nudge
+        u = self.dr_u(W, H)
+        self.nudge_hits = []
+        ft = self.dr_font(20 * u, 800)
+        fb = self.dr_font(17.5 * u, 500)
+        fbtn = self.dr_font(17 * u, 700)
+        fmt, fmb, fmbt = QFontMetricsF(ft), QFontMetricsF(fb), QFontMetricsF(fbtn)
+        pad = 22 * u
+        w = min(W - 32.0, 460 * u)
+        inner = w - 2 * pad
+        body = [r for t in nd.get("body") or [] for r in wrap_rows(fmb, t, inner, 2)][:3]
+        bh = fmbt.height() + 20 * u
+        h = pad + fmt.height() * 1.2 + len(body) * fmb.height() * 1.35 + 14 * u + bh + pad
+        lift = (H * 0.122 + max(14.0, H * 0.033) + 12
+                if self.np_layout == "bar" and not self.overlay() else 0.0)
+        room = W - (self.dr_g["box"].width() if self.dr_open()
+                    and getattr(self, "dr_g", None) else 0.0)
+        box = QRectF(room - w - 16 * u, H - h - 16 * u - lift, w, h)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(0, 0, 0, 90))
+        p.drawRoundedRect(box.translated(0, 10 * u), 16 * u, 16 * u)
+        self._dr_pill(p, box, QColor(22, 22, 28, 246), self.W(0.16), radius=16 * u)
+        self.nudge_hits.append((box, "box"))
+        y = box.y() + pad
+        self._dr_text(p, QRectF(box.x() + pad, y, inner, fmt.height() * 1.2),
+                      nd.get("title", ""), ft, self.W(0.96))
+        y += fmt.height() * 1.2
+        for line in body:
+            self._dr_text(p, QRectF(box.x() + pad, y, inner, fmb.height() * 1.35),
+                          line, fb, self.W(0.8))
+            y += fmb.height() * 1.35
+        yes, no = nd.get("yes", "OK"), nd.get("no", "Cancel")
+        yw = fmbt.horizontalAdvance(yes) + 32 * u
+        nw = fmbt.horizontalAdvance(no) + 28 * u
+        by = box.bottom() - pad - bh
+        yr = QRectF(box.right() - pad - yw, by, yw, bh)
+        nr = QRectF(yr.x() - 8 * u - nw, by, nw, bh)
+        over = None
+        if self.mouse_pos is not None:
+            over = "yes" if yr.contains(self.mouse_pos) else (
+                "no" if nr.contains(self.mouse_pos) else None)
+        self._dr_pill(p, nr, self.W(0.08) if over == "no" else QColor(0, 0, 0, 0),
+                      self.W(0.22), radius=10 * u)
+        self._dr_text(p, nr, no, fbtn, TEXT, Qt.AlignmentFlag.AlignCenter, elide=False)
+        p.setOpacity(0.88 if over == "yes" else 1.0)
+        self._dr_pill(p, yr, TEXT, TEXT, radius=10 * u)
+        self._dr_text(p, yr, yes, fbtn, QColor(20, 20, 25),
+                      Qt.AlignmentFlag.AlignCenter, elide=False)
+        p.setOpacity(1.0)
+        self.nudge_hits.append((nr, "no"))
+        self.nudge_hits.append((yr, "yes"))
+
     def dlg_press(self, ev) -> None:
         pos = ev.position()
         what = None
@@ -21379,6 +22786,24 @@ class LyricsView(QWidget):
             pass
         self.update()
 
+    def _creds_held(self) -> int | None:
+        """How many credentials are stored, counted on a thread: the settings
+        file runs to MBs and is saved often, too slow to read in a paint."""
+        d = self.__dict__
+        if not d.get("_creds_busy") and mono() - d.get("_creds_at", -1e9) > 5.0:
+            d["_creds_busy"] = True
+
+            def count():
+                import caches
+                try:
+                    d["_creds_n"] = sum(1 for c in caches.credentials() if c["present"])
+                except Exception:
+                    traceback.print_exc()
+                finally:
+                    d["_creds_at"], d["_creds_busy"] = mono(), False
+            threading.Thread(target=count, name="mild-creds", daemon=True).start()
+        return d.get("_creds_n")
+
     def forget_creds(self) -> None:
         """Drop the stored credentials, and stop using the Genius one now.
 
@@ -21390,6 +22815,7 @@ class LyricsView(QWidget):
         _n, said = caches.forget()
         self.genius_token = ""
         self.lastfm.forget()
+        self.__dict__.pop("_creds_at", None)    # count again
         self.toast("; ".join(said))
         self.update()
 
@@ -21437,8 +22863,9 @@ class LyricsView(QWidget):
         if blend is not None:
             return getattr(self, BLEND_KEY[blend])
         if key in ("start_backfill", "clear_cache", "forget_creds",
-                   "update_now", "pick_fetched_dir", "home_key", "home_pick_folder", "home_drop_folder",
-                   "home_forget", "home_setup", "home_clear_hidden"):
+                   "update_now", "features_check", "pick_fetched_dir", "home_key", "home_pick_folder", "home_drop_folder",
+                   "home_forget", "home_setup", "home_clear_hidden", "home_import", "home_backup", "home_restore", "home_remote", "home_cast",
+                   "home_overlay_link", "home_connect"):
             return None
         if key == "sung_mode":
             return SUNG_MODES[0] if self._sung is not None else SUNG_MODES[1]
@@ -21494,6 +22921,9 @@ class LyricsView(QWidget):
             self._sung = TEXT if value == SUNG_MODES[0] else None
             return
         setattr(self, key, value)
+        if key == "resume_button" and not value \
+                and math.isinf(self.user_scroll_until):
+            self.release_scroll()
         if key in LS.BASE_KEY.values():
             self.apply_bases()
         if key == "fps_cap":
@@ -21505,6 +22935,21 @@ class LyricsView(QWidget):
             self.apply_gpu()
         if key == "tray":
             self.tray_icon.apply(value)
+        if key == "sleep_timer":
+            self.sleeper.set(value)
+        if key == "play_speed":
+            self.set_speed(value)
+        if key in ("home_fade", "home_gapless"):
+            self.homep().set_blend()
+        if key in ("home_sing", "home_sing_vocal"):
+            self.homep().set_sing()
+        if key == "home_overlay":
+            self.apply_overlay(say=True)
+        if key == "home_strip_at":
+            self.home_strip_xy = ""         # a place picked: the dragged spot is let go
+        if key in ("home_strip", "home_strip_size", "home_strip_at", "home_strip_xy", "home_strip_lock",
+                   "memory"):
+            self.apply_strip()
         if key == "home_identify":
             self.homep().set_identify(value)
         if key == "frame_ahead":
@@ -21545,6 +22990,14 @@ class LyricsView(QWidget):
                 LS.forget_spotify_session()
         if key == "genius_auto" and value:
             self.maybe_auto_genius()
+        if key == "recognise":
+            why = LV.can_hear() if value else ""
+            self.toast(f"cannot listen: {why}" if why else
+                       "a player with no usable song name is listened to for ten seconds; a fingerprint "
+                       "of that goes to Shazam, never the sound" if value else "recognise by sound: off")
+            if not value:
+                self.clock.named = None
+            self.recog_step()
         if key in ("any_player", "song_max"):
             self.follow_players(say=key == "any_player")
         if key in ("align", "font_scale", "line_spacing", "show_panel", "roman",
@@ -21556,6 +23009,8 @@ class LyricsView(QWidget):
         elif key in ("interlude", "merge_ms", "credits_top", "credit_faces_on",
                      "lone_adlibs"):
             self.rebuild_lines()
+        elif key in ("adlibs_reorder", "review_adlibs_written", "review_marks"):
+            self.adlibs_order_step()
 
     @staticmethod
     def share_rows() -> dict:
@@ -21999,6 +23454,8 @@ class LyricsView(QWidget):
                 return str(PL.value(key) or "") or "empty"
         if kind == "action" and key == "update_now":
             return self.update_state or "check"
+        if kind == "action" and key == "features_check":
+            return self.features.state or "check"
         if kind == "action":
             if key in LN.KEYS:
                 return self.listen.said(key)
@@ -22012,6 +23469,20 @@ class LyricsView(QWidget):
                 dirs = self.homep().local_dirs()
                 return (", ".join(pathlib.Path(d).name or d for d in dirs) or "none") + \
                     f" · {len(self.homep().lib.tracks)} songs"
+            if key == "home_remote":
+                return self.remote.said()
+            if key == "home_connect":
+                return self.connect.said()
+            if key == "home_overlay_link":
+                return self.overlay_page.url() or self.overlay_page.why or "off"
+            if key == "home_cast":
+                return self.homep().cast_said()
+            if key == "home_import":
+                return "M3U, or a CSV from Exportify or TuneMyMusic"
+            if key == "home_backup":
+                return "library, history and settings in one file"
+            if key == "home_restore":
+                return "replaces what is here"
             if key == "home_drop_folder":
                 n = len(self.homep().local_dirs())
                 return f"{n} folder{'s' if n != 1 else ''}" if n else "none"
@@ -22025,9 +23496,8 @@ class LyricsView(QWidget):
             if key == "clear_cache":
                 return self._cache_size(spec)
             if key == "forget_creds":
-                import caches
-                held = [c for c in caches.credentials() if c["present"]]
-                return f"{len(held)} stored" if held else "none"
+                n = self._creds_held()
+                return "…" if n is None else f"{n} stored" if n else "none"
             if key == "preset_remove":
                 return self.preset if self.preset in self.presets else "built-in"
             if key == "start_backfill":
@@ -22065,10 +23535,18 @@ class LyricsView(QWidget):
         if kind == "choice":
             if key == "tray":
                 return self.tray_icon.said()
+            if key == "sleep_timer":
+                return self.sleeper.said()
             if key == "out_delay":
                 return OD.said()
             if key == "home_play_in" and v == "auto":
                 return "auto · " + ("Spotify" if self.homep().play_in() == "spotify" else "Mild Lyrics")
+            if key == "home_fade" and v != "off":
+                lf = getattr(getattr(self, "local_player", None), "last_fade", None)
+                if lf:
+                    return f"{v} · last: " + (f"{lf['n']:g} s" + (f", {lf['why']}" if lf["why"] else "")
+                                              + (f", {lf['skip']:g} s of silence skipped" if lf.get("skip") else "")
+                                              if lf["n"] else f"none, {lf['why']}")
             if key == "home_offline" and v == "auto":
                 return "auto · " + ("offline" if self.homep().offline else "online")
             if key == "backdrop":
@@ -22281,8 +23759,8 @@ class LyricsView(QWidget):
         self.toast("compact — the cover beside the title" if want == "compact"
                    else "regular — the cover in its own panel")
 
-    def toast(self, text: str) -> None:
-        self.toast_text, self.toast_until = text, mono() + 1.7
+    def toast(self, text: str, secs: float = 1.7) -> None:
+        self.toast_text, self.toast_until = text, mono() + secs
 
     def set_cursor(self, shape) -> None:
         if shape != self._cursor:
@@ -22473,6 +23951,274 @@ class LyricsView(QWidget):
                        + note)
         except Exception as exc:
             self.toast(f"save failed: {exc}")
+
+    # ------------------------------------------------------------ pitch scoring
+    def pitch_refused(self) -> str:
+        """Why your singing cannot be scored now, or "": it is judged against Sing's split vocal."""
+        lp = getattr(self, "local_player", None)
+        if lp is None or not getattr(self.clock.io, "mine", lambda: False)():
+            return "pitch scoring works on songs Mild Lyrics plays itself"
+        if not lp.sing_on:
+            return "turn Sing on first (K): your singing is scored against its vocal"
+        if not self.synced or not self.raw:
+            return "pitch scoring needs word-timed lyrics"
+        src = lp._sing_src(lp.current)
+        if not src or lp.sing is None or not lp.sing.store.has(src):
+            return "the vocal is still being split: try again in a moment"
+        return ""
+
+    def toggle_pitch(self) -> None:
+        """Shift+K: score your singing against the song's vocal; again, it stops."""
+        if self.pitch is not None:
+            self.stop_pitch(say=True)
+            return
+        why = self.pitch_refused()
+        if why:
+            self.toast(why)
+            return
+        lp = self.local_player
+        src = lp._sing_src(lp.current)
+        run = PSC.Run(self, src, lp.sing.store.vocal(src))
+        why = run.start()
+        if why:
+            self.toast(why)
+            return
+        self.pitch, self._pitch_song, self._pitch_pos = run, str(self.clock.tid or ""), self.position()
+        self._pitch_timer.start()
+        follow_log("player", "pitch-on")
+        self.toast("scoring your pitch — headphones on, or the song is heard too")
+
+    def pitch_step(self) -> None:
+        run = self.pitch
+        if run is None:
+            self._pitch_timer.stop()
+            return
+        if str(self.clock.tid or "") != self._pitch_song or self.pitch_refused():
+            self.stop_pitch(say=True)
+            return
+        pos = self.position()
+        if run.scorer is not None and pos < self._pitch_pos - 1.0:
+            run.scorer.forget_after(pos - self.track_offset())     # gone back: sung again
+        self._pitch_pos = pos
+        run.tick()
+        self.update()
+
+    def stop_pitch(self, say: bool = False) -> None:
+        run, self.pitch = self.pitch, None
+        self._pitch_timer.stop()
+        if run is None:
+            return
+        run.stop()
+        if say:
+            self.toast(run.summary())
+        self.update()
+
+    # ------------------------------------------------------------ lyric games
+    def start_game(self) -> None:
+        """Ctrl+G: pick a game and play it over this song; again, it ends."""
+        if self.game is not None:
+            self.end_game(say=True)
+            return
+        if not self.synced or not self.raw:
+            self.toast("a lyric game needs timed lyrics")
+            return
+        if self.radio_rough():
+            self.toast("a station's lyrics are not timed yet: Ctrl+R places them first")
+            return
+        mode, ok = self.ask_item("Lyric game", "Game:", LGM.MODES)
+        if not ok:
+            return
+        # from the lines as fetched, before they are folded for drawing: build_lines blanks those
+        base = [ln for ln in self.raw if not ln.get("credits")]
+        game = LGM.Game(SL.lone_adlibs(base) if getattr(self, "lone_adlibs", False) else base, mode,
+                        seed=random.randrange(1 << 30))
+        if not game.total():
+            self.toast(game.summary())
+            return
+        game.seek(self.position() - self.track_offset())
+        self.game = LGM.Run(self, game, self.game_best)
+        self.rebuild_lines()
+        self.toast(f"{mode}: type as it is sung")
+
+    def end_game(self, say: bool = False) -> None:
+        run, self.game = self.game, None
+        if run is None:
+            return
+        run.stop()
+        if self.raw:
+            self.rebuild_lines()
+        g = run.g
+        if say and g.total():
+            m = self.clock.meta or {}
+            best = (g.right > 0 and str(self.clock.tid or "") == run._song
+                    and self.game_best.put(str(m.get("title") or ""), self.artist(), g.mode, g.score))
+            self.toast(g.summary() + (" · your best here" if best else ""))
+        self.update()
+
+    # ------------------------------------------------------------ lyric video
+    VIDEO_SIZES = ["1080p", "720p", "vertical", "square"]
+
+    def export_video(self) -> None:
+        """This song's lyrics as a video in the window's look, drawn by a process of its own
+        (video_export.py). Pressed again while one runs, it is cancelled."""
+        job = getattr(self, "_video_job", None)
+        if job is not None:
+            job["proc"].kill()
+            self.toast("video export cancelled")
+            return
+        held = getattr(self, "_video_held", None)
+        if held is not None:
+            self._video_unhold()
+            shutil.rmtree(held["tmp"], ignore_errors=True)
+            self.toast("video export cancelled")
+            return
+        if not self.body or not self.synced:
+            self.toast("no timed lyrics to make a video of")
+            return
+        if LS.community_sync(self.body):
+            self.toast("community syncs aren't exported")
+            return
+        if not shutil.which("ffmpeg"):
+            self.toast("a lyric video needs ffmpeg")
+            return
+        size, ok = self.ask_item("Lyric video", "Size:", self.VIDEO_SIZES)
+        if not ok:
+            return
+        m = self.clock.meta
+        name = f"{self.artist()} - {m.get('title', '')}".strip(" -")
+        name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name)[:120] or "lyrics"
+        where, _asked = save_dir(self.args.save_dir or str(saves.from_player(self.save_fetched_dir)))
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="mild-video-"))
+        try:
+            (tmp / "song.ttml").write_text(SL.render(self.body, "ttml") + "\n", encoding="utf-8")
+            (tmp / "credit.json").write_text(json.dumps(export_credit(SL.payload(self.body))), encoding="utf-8")
+            cover = ""
+            if getattr(self, "art_full", None) is not None and not self.art_full.isNull():
+                cover = str(tmp / "cover.png")
+                self.art_full.save(cover)
+        except Exception as exc:                            # noqa: BLE001
+            self.toast(f"video export failed: {exc}")
+            return
+        lp = getattr(self, "local_player", None)
+        audio = lp._file_of(lp.current) if lp is not None and getattr(self.clock.io, "mine", lambda: False)() else ""
+        ctx = {"tmp": tmp, "cover": cover, "audio": audio, "out": where / f"{name}.mp4", "size": size,
+               "title": str(m.get("title", "")), "artist": self.artist(), "tid": self.clock.tid}
+        video, why_not = self._video_for_export(tmp)
+        if video is None and self._mv_coming():
+            self._video_held = {**ctx, "until": mono() + self.VIDEO_WAIT,
+                                "timer": QTimer(self, interval=1000, timeout=self._video_hold_step)}
+            self._video_held["timer"].start()
+            self.toast("lyric video waits for the music video to be built (Ctrl+E cancels)")
+            return
+        self._video_launch(ctx, video, why_not)
+
+    VIDEO_WAIT = 180.0      # seconds an export waits for the song's music video file before going without
+
+    def _mv_coming(self) -> bool:
+        """Whether this song's song-clock video is on its way: a video was found for it and
+        no finished file is there yet."""
+        return bool(self.music_video and self.bg_mode not in CLEAR_MODES and self._mv_want
+                    and getattr(self, "_mv_got", None) and getattr(self, "_mv_unmapped", None) != self._mv_want)
+
+    def _video_hold_step(self) -> None:
+        """A held export: started with the video once its file is built, without it when the
+        song changes, the video falls through, or VIDEO_WAIT runs out."""
+        held = self._video_held
+        if held is None:
+            return
+        if self.clock.tid != held["tid"]:          # never the next song's video
+            video, why_not = None, "the music video"
+        else:
+            video, why_not = self._video_for_export(held["tmp"])
+            if video is None:
+                if self._mv_coming() and mono() < held["until"]:
+                    return
+                why_not = why_not or "the music video"
+        self._video_unhold()
+        self._video_launch(held, video, why_not)
+
+    def _video_unhold(self) -> None:
+        held, self._video_held = getattr(self, "_video_held", None), None
+        if held is not None:
+            held["timer"].stop()
+
+    def _video_launch(self, ctx: dict, video, why_not: str) -> None:
+        """Start video_export.py on what export_video gathered (see there)."""
+        tmp, cover, audio, out, size = ctx["tmp"], ctx["cover"], ctx["audio"], ctx["out"], ctx["size"]
+        if video is None and why_not and ctx["tid"] != self.clock.tid:
+            why_not = "the music video (the song changed before it was built)"
+        cmd = [sys.executable, str(pathlib.Path(__file__).with_name("video_export.py")), "--ttml", str(tmp / "song.ttml"),
+               "--out", noconsole.real_path(out), "--size", size, "--title", ctx["title"],
+               "--artist", ctx["artist"], "--settings", str(CONFIG), "--credit", str(tmp / "credit.json"),
+               "--tmp", str(tmp)]
+        cmd += ["--cover", cover] if cover else []
+        cmd += ["--audio", noconsole.real_path(audio)] if audio else []
+        cmd += ["--video", noconsole.real_path(video[0]), "--video-info", str(video[1])] if video else []
+        try:
+            proc = noconsole.popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        except OSError as exc:
+            self.toast(f"video export failed: {exc}")
+            return
+        rows: queue.Queue = queue.Queue()
+        threading.Thread(target=lambda: ([rows.put(ln) for ln in proc.stdout], rows.put(None)),
+                         name="video-export", daemon=True).start()
+        timer = QTimer(self, interval=250, timeout=self._video_step)
+        self._video_job = {"proc": proc, "rows": rows, "timer": timer, "out": out, "tmp": tmp, "sound": bool(audio),
+                           "said": -1, "end": "", "video": bool(video)}
+        timer.start()
+        missing = ([] if audio else ["sound (the song is not a file here)"]) + ([why_not] if why_not else [])
+        self.toast("exporting a lyric video" + (f" without {' or '.join(missing)}" if missing else "")
+                   + (" with its music video" if video else ""))
+
+    def _video_for_export(self, tmp: pathlib.Path) -> tuple[tuple | None, str]:
+        """(song-clock file, its info written into `tmp`) of the music video behind this song, or
+        None and why not ("" when Music video is off: nothing is missing)."""
+        if not (self.music_video and self.bg_mode not in CLEAR_MODES):
+            return None, ""
+        job = getattr(self, "_mv_job", None)
+        if not job or self.mv.key is None or self.mv.key != self._mv_want or self.mv.song is None:
+            return None, "the music video (none on screen on the song's clock)"
+        key = MV.plan_key(*job)
+        path, info = self.mv_store.song_path(key), self.mv_store.song_info(key)
+        if path is None or info is None:
+            return None, "the music video (still being fetched)"
+        try:
+            (tmp / "video.json").write_text(json.dumps(info), encoding="utf-8")
+        except OSError:
+            return None, "the music video"
+        return (str(path), tmp / "video.json"), ""
+
+    def _video_step(self) -> None:
+        """The exporter's rows, read on the window's thread: progress, then how it ended."""
+        job = self._video_job
+        while True:
+            try:
+                ln = job["rows"].get_nowait()
+            except queue.Empty:
+                return
+            if ln is None:
+                break
+            try:
+                row = json.loads(ln)
+            except ValueError:
+                continue
+            if row.get("ev") == "frame" and row.get("of"):
+                pct = int(100 * row["k"] / row["of"]) // 10 * 10
+                if pct != job["said"]:
+                    job["said"] = pct
+                    self.toast(f"lyric video {pct}%")
+            elif row.get("ev") in ("done", "error"):
+                job["end"] = "done" if row["ev"] == "done" else str(row.get("why") or "it failed")
+        job["timer"].stop()
+        self._video_job = None
+        shutil.rmtree(job["tmp"], ignore_errors=True)
+        code = job["proc"].wait()
+        if job["end"] == "done":
+            self.toast(f"saved {job['out']}" + (" with its music video" if job.get("video") else ""))
+        elif code < 0 or code == 137:
+            pathlib.Path(job["out"]).unlink(missing_ok=True)       # cancelled: no half a file
+        else:
+            self.toast(f"video export failed: {job['end'] or 'the exporter stopped'}")
 
     def bump_font(self, delta: float) -> None:
         self.font_scale = max(0.6, min(1.9, self.font_scale + delta))
@@ -22966,15 +24712,34 @@ class LyricsView(QWidget):
                 self.menu_idx = hit[0]
                 self.menu_step(1 if ev.angleDelta().y() > 0 else -1)
             return
-        if self.vol_wheel(ev):
+        if self.vol_wheel(ev) or self.sing_wheel(ev):
             return
         if (self.view == "lyrics" and self.lines
                 and self.render.wheel(ev.angleDelta().y())):
-            self.user_scroll_until = mono() + 4.0
+            self.hold_scroll()
             self.update()
             return
         self.scroll_target -= ev.angleDelta().y() * 0.7
-        self.user_scroll_until = mono() + 4.0
+        self.hold_scroll()
+
+    HAND_HOLD = 4.0
+
+    def hold_scroll(self) -> None:
+        """Scrolled by hand: hold the column 4s, or until Resume is pressed."""
+        self.user_scroll_until = (math.inf if self.resume_button
+                                  else mono() + self.HAND_HOLD)
+
+    def release_scroll(self) -> None:
+        """Follow the song again (the Resume button, a seek, a new song)."""
+        if self.user_scroll_until:
+            self.user_scroll_until = 0.0
+            self.render.release()
+            self.update()
+
+    def scroll_held(self) -> bool:
+        """Whether the Resume button is up."""
+        return (math.isinf(self.user_scroll_until) and self.view == "lyrics"
+                and bool(self.lines) and self.synced)
 
     VOL_NOTCH = 0.05
     VOL_GAP = 0.065
@@ -22994,6 +24759,55 @@ class LyricsView(QWidget):
         want, self.vol_want = self.vol_want, None
         self._vol_sent_at = now
         self.clock.set_volume(want)
+
+    def sing_bar(self) -> QRectF | None:
+        """The Sing pill's level bar (with its slack), where it was drawn this frame."""
+        return next((r for k, r in getattr(self, "entry_rects", []) if k == "sing_level"), None)
+
+    def sing_level(self, pct: float) -> None:
+        """Set the vocal level in the settings' own 5% steps; heard at once."""
+        pct = max(0, min(100, int(round(pct / 5.0)) * 5))
+        if pct != self.home_sing_vocal:
+            self.menu_set("home_sing_vocal", pct)
+        self.update()
+
+    def sing_slide(self, pos) -> None:
+        """The level bar pressed or dragged at `pos`."""
+        r = self.sing_bar()
+        if r is None:
+            self.sing_drag = None
+            return
+        pad = (r.width() - 100.0 * self.homep().u) / 2      # the slack either side of the bar
+        frac = (pos.x() - r.x() - pad) / max(1.0, r.width() - 2 * pad)
+        self.sing_level(frac * 100)
+        self.sing_drag = int(self.home_sing_vocal)
+
+    def sing_wheel(self, ev) -> bool:
+        """The wheel over the Sing pill's bar: 5% a notch."""
+        r = self.sing_bar()
+        if r is None or not r.contains(ev.position()) or not ev.angleDelta().y():
+            return False
+        self.sing_level(self.home_sing_vocal + (5 if ev.angleDelta().y() > 0 else -5))
+        self.last_move = mono()
+        return True
+
+    def toggle_sing(self) -> None:
+        """Sing on or off (its pill over the lyrics, or its key)."""
+        on = not self.home_sing
+        self.toast_until = 0.0
+        self.menu_set("home_sing", on)
+        if self.toast_until > mono():           # set_sing said what is missing
+            return
+        mine = getattr(self.clock.io, "mine", lambda: False)()
+        self.toast("Sing off" if not on else f"Sing on — vocals {int(self.home_sing_vocal)}%" if mine
+                   else "Sing on — for songs Mild Lyrics plays itself")
+        self.last_move = mono()
+
+    def sing_away(self) -> str:
+        """The Mild Connect device playing the sound, whose player Sing here does not reach; else ""."""
+        remote = getattr(type(self.clock.io), "remote_name", None)
+        name = self.clock.io.remote_name() if remote is not None else ""
+        return name.removeprefix("Mild Lyrics on ") if name else ""
 
     def vol_wheel(self, ev) -> bool:
         """The volume, if the pointer is on its bar (with slack); otherwise not
@@ -23024,6 +24838,13 @@ class LyricsView(QWidget):
             self.set_cursor(Qt.CursorShape.PointingHandCursor if over
                             else Qt.CursorShape.ArrowCursor)
             return
+        if self.nudge is not None:
+            self.update()                      # its buttons light under the pointer
+            hit = self.nudge_at(pos)
+            if hit is not None:
+                self.set_cursor(Qt.CursorShape.PointingHandCursor if hit != "box"
+                                else Qt.CursorShape.ArrowCursor)
+                return
         if self.dr_open():
             self.dr_move(pos)
             return
@@ -23037,6 +24858,9 @@ class LyricsView(QWidget):
                 0.0, min(1.0, (pos.x() - self.vol_rect.x()) / max(1.0, self.vol_rect.width()))
             )
             self.clock.set_volume(self.vol_drag)
+            return
+        if self.sing_drag is not None:
+            self.sing_slide(pos)
             return
         if self.view == "detail" and not self.overlay():
             kind, _ = self.hot_at(pos)
@@ -23113,6 +24937,11 @@ class LyricsView(QWidget):
             if btn == Qt.MouseButton.LeftButton:
                 self.dlg_press(ev)
             return
+        hit = self.nudge_at(pos)
+        if hit is not None:
+            if btn == Qt.MouseButton.LeftButton and hit in ("yes", "no"):
+                self.nudge_done(hit == "yes")
+            return
         if self.dr_open():
             if btn == Qt.MouseButton.LeftButton:
                 self.dr_press(ev)
@@ -23136,11 +24965,24 @@ class LyricsView(QWidget):
         if btn == Qt.MouseButton.RightButton:
             self.right_click(pos, ev.globalPosition().toPoint())
             return
+        if (btn == Qt.MouseButton.LeftButton and self.resume_rect is not None
+                and self.view == "lyrics" and not self.overlay()
+                and self.resume_rect.contains(pos)):
+            self.release_scroll()
+            return
         if (btn == Qt.MouseButton.LeftButton and self.view == "lyrics"
                 and not self.overlay()):
             for kind, r in getattr(self, "entry_rects", []):
                 if r.contains(pos):
-                    self.open_browse(kind)
+                    if kind == "sing":
+                        self.toggle_sing()
+                    elif kind == "loop":
+                        self.looper.stop()
+                        self.toast("loop off")
+                    elif kind == "sing_level":
+                        self.sing_slide(pos)
+                    else:
+                        self.open_browse(kind)
                     return
         if (btn == Qt.MouseButton.LeftButton and self.gear_rect is not None
                 and self.view == "lyrics" and not self.show_menu
@@ -23335,7 +25177,7 @@ class LyricsView(QWidget):
             return
         if not self.render.wheel(step):
             self.scroll_target -= step * 0.7
-        self.user_scroll_until = mono() + 4.0
+        self.hold_scroll()
         self.update()
 
     def stop_autoscroll(self) -> None:
@@ -23464,9 +25306,11 @@ class LyricsView(QWidget):
                 self.seek_song(self.drag_frac * dur)
             self.drag_frac = None
             self.user_scroll_until = 0.0
-        self.vol_drag = None
+        self.vol_drag = self.sing_drag = None
 
     def mouseDoubleClickEvent(self, ev) -> None:
+        if self.dlg is None and self.nudge_at(ev.position()) is not None:
+            return
         fld = self.field_at(ev.position())
         if fld is not None:
             fld.pick_word(ev.position())
@@ -23524,15 +25368,20 @@ class LyricsView(QWidget):
 
     def enter_fullscreen(self) -> None:
         """Fill the screen; on Windows also turn off DWM's rounding and border
-        colour and set the geometry to the screen's rectangle."""
+        colour, set the geometry to the screen's rectangle, and keep a GL
+        window out of exclusive fullscreen (_fullscreen_border)."""
         self.showFullScreen()
         if os.name == "nt":
             _no_dwm_border(self)
             scr = self.screen() or QApplication.primaryScreen()
             if scr is not None and self.geometry() != scr.geometry():
                 self.setGeometry(scr.geometry())
-            if self.gl_canvas is not None and not _fullscreen_border(self):
-                follow_log("frames", "fullscreen-border-refused")
+            if self.gl_canvas is not None:
+                if not _fullscreen_border(self):
+                    follow_log("frames", "fullscreen-border-refused")
+                QTimer.singleShot(300, lambda: self.isFullScreen() or follow_log(
+                    "frames", "fullscreen-state-lost",
+                    w=self.width(), h=self.height()))
 
     def leave_fullscreen(self) -> None:
         """Back to a window. Nothing to undo here: this route never re-creates
@@ -23541,6 +25390,8 @@ class LyricsView(QWidget):
         corner and border attributes are all there is, and they are set again
         on the way back out of fullscreen because Windows re-decorates the
         frame it restores."""
+        if os.name == "nt":
+            _unclip(self)
         self.showNormal()
         if os.name == "nt":
             _no_dwm_border(self, rounded=True)
@@ -23663,6 +25514,14 @@ class LyricsView(QWidget):
                 and not self.show_help and not self.show_info
                 and not self.show_menu and self.review_live_key(ev)):
             return
+        if self.game is not None and self.view == "lyrics" and not self.show_help and not self.show_info:
+            mods = ev.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier
+                                     | Qt.KeyboardModifier.MetaModifier)
+            if k == Qt.Key.Key_Escape:
+                self.end_game(say=True)
+                return
+            if not mods and self.game.key(ev.text(), k == Qt.Key.Key_Tab):
+                return                          # letters are the game's while it runs
         if k == Qt.Key.Key_Escape:
             if self.show_help or self.show_info:
                 self.show_help = self.show_info = False
@@ -23811,6 +25670,12 @@ class LyricsView(QWidget):
             self.save_lyrics()
         elif act == "save_card":
             self.share_card()
+        elif act == "export_video":
+            self.export_video()
+        elif act == "game":
+            self.start_game()
+        elif act == "pitch":
+            self.toggle_pitch()
         elif act == "info":
             if self.classic():
                 self.show_info = not self.show_info
@@ -23841,6 +25706,16 @@ class LyricsView(QWidget):
                        "reloading lyrics")
         elif act == "on_top":
             self.set_on_top(not self.on_top)
+        elif act in ("speed_down", "speed_up"):
+            self.set_speed(self.play_speed + (0.05 if act == "speed_up" else -0.05), say=True)
+        elif act == "speed_reset":
+            self.set_speed(1.0, say=True)
+        elif act == "recognise":
+            self.recognise_now()
+        elif act == "sing":
+            self.toggle_sing()
+        elif act in ("loop_line", "loop_mark"):
+            self.toast(self.looper.toggle_line() if act == "loop_line" else self.looper.toggle_mark())
         elif act == "debug":
             self.debug = DH.next_level(self.debug)
             self.toast(f"debug overlay: {self.debug}")
@@ -24065,6 +25940,7 @@ class LyricsView(QWidget):
                 "voice_denoise": bool(self.voice_denoise),
                 "voice_sense": self.voice_sense,
                 "settings_button": bool(self.show_gear),
+                "status_pills": bool(self.status_pills),
                 "middle_scroll": bool(self.middle_scroll),
                 "duet_colour": self.duet_colour,
                 "font": self.font_name,
@@ -24088,6 +25964,10 @@ class LyricsView(QWidget):
                 "mesh_tint": round(self.mesh_tint, 2),
                 "mesh_spread": round(self.mesh_spread, 2),
                 "mesh_colours": int(self.mesh_colours),
+                "kawarp_warp": round(self.kawarp_warp, 2),
+                "kawarp_blur": int(self.kawarp_blur),
+                "kawarp_saturation": round(self.kawarp_saturation, 2),
+                "kawarp_scale": round(self.kawarp_scale, 2),
                 "viz": round(self.viz, 2),
                 "viz_mode": self.viz_mode,
                 "viz_dim": round(self.viz_dim, 2),
@@ -24110,6 +25990,7 @@ class LyricsView(QWidget):
                 "scroll_lead": round(self.scroll_lead, 2),
                 "focus_height": round(self.focus_height, 2),
                 "hide_gaps": bool(self.hide_gaps),
+                "resume_button": bool(self.resume_button),
                 "resync": bool(self.resync),
                 "auto_time": bool(self.auto_time),
                 "any_player": bool(self.any_player),
@@ -24121,6 +26002,7 @@ class LyricsView(QWidget):
                 "auto_update": bool(self.auto_update),
                 "show_changelog": bool(self.show_changelog),
                 "last_version": self.last_version,
+                "deps_offered": sorted(self.features.offered),
                 "resync_reset": bool(self.resync_reset),
                 "song_max": round(self.song_max, 1),
                 "unpause_delay": round(self.clock.unpause_delay, 3),
@@ -24145,6 +26027,8 @@ class LyricsView(QWidget):
                 "adlibs_with_line": bool(self.adlibs_with_line),
                 "lone_adlibs": bool(self.lone_adlibs),
                 "lone_adlibs_set": True,
+                "adlibs_reorder": bool(self.adlibs_reorder),
+                "review_adlibs_written": bool(self.review_adlibs_written),
                 "credit_faces_on": bool(self.credit_faces_on),
                 "review_marks": bool(self._before_editor[0]
                                      if self._before_editor
@@ -24156,6 +26040,7 @@ class LyricsView(QWidget):
                 "people_skip": list(self.people_skip),
                 "people_pick": list(self.people_pick),
                 "uncensor": bool(self.uncensor),
+                "recognise": bool(self.recognise),
                 "fetch_ahead": int(self.fetch_ahead),
                 "spin": round(self.spin, 2),
                 "zero_g": round(self.zero_g, 2),
@@ -24209,6 +26094,18 @@ class LyricsView(QWidget):
                 self.listen.stop(quiet=True)    # closed is left, even into the tray
             return
         self.tray_icon.close()
+        if self.strip is not None:
+            self.strip.apply(False, self.home_strip_size, self.home_strip_at)
+        self.remote.stop()
+        self.connect.stop(keep_on=True)          # the others hear "bye"; it reconnects at the next start
+        self.overlay_page.stop()
+        if getattr(self, "radio", None) is not None:
+            self.radio.stop()
+        self.stop_pitch()
+        if self.line_feed is not None:
+            self.line_feed.close()
+        if getattr(self, "local_player", None) is not None:
+            self.local_player.cast_stop(quiet=True)        # the device is told to stop
         self.unfollow_editor(pause=False)
         self.frame_timer.stop()
         self.poll_timer.stop()
@@ -24538,6 +26435,11 @@ def main() -> None:
                     help="give an instrumental gap's dots no room until the "
                          "gap starts, and none again once it ends, as Spicy "
                          "Lyrics does -- the scrolling renderers only (default off)")
+    ap.add_argument("--resume-button", action=argparse.BooleanOptionalAction,
+                    default=None,
+                    help="after scrolling the lyrics by hand, hold them until "
+                         "a Resume button is pressed, instead of catching up "
+                         "after 4s (default off)")
     ap.add_argument("--focus-height", type=float, metavar="FRAC",
                     help="where the line being sung sits in a scrolling "
                          "renderer, as a fraction of the window's height from "
@@ -24546,6 +26448,9 @@ def main() -> None:
     bg = ap.add_argument_group("background")
     bg.add_argument("--bg", choices=BG_MODES,
                     help="art: blurred cover, slowly drifting (default). "
+                         "kawarp: the cover tinted, blurred and warped like a "
+                         "fluid, after Better Lyrics' Kawarp; needs numpy, and "
+                         "is drawn as art without it. "
                          "mesh: animated blobs in the cover's palette, no cover "
                          "needed. solid: flat, nothing moving. clear: no wall at "
                          "all -- the window is see-through and the lyrics sit on "
@@ -24587,6 +26492,17 @@ def main() -> None:
                     type=int, metavar="N",
                     help="how many of the cover's dominant colours the mesh may "
                          "use, 1 to 4; 1 is a single-colour background (default 4)")
+    bg.add_argument("--kawarp-warp", type=float, metavar="0-1",
+                    help="how far the kawarp background folds the cover; 0 is "
+                         "the blurred cover standing still (default 1.0)")
+    bg.add_argument("--kawarp-blur", type=int, metavar="0-40",
+                    help="Kawase blur passes over the cover before kawarp warps "
+                         "it; fewer keeps more of the picture (default 8)")
+    bg.add_argument("--kawarp-saturation", type=float, metavar="0-3",
+                    help="colour of the kawarp background; 0 is grey (default 1.5)")
+    bg.add_argument("--kawarp-scale", type=float, metavar="0.5-4",
+                    help="zoom into the kawarp background; past 1 the folds are "
+                         "bigger and fewer (default 1.0)")
     bg.add_argument("--bg-dim", type=float, metavar="0-1",
                     help="veil over the background; higher is darker and makes "
                          "the lyrics carry more (default 0.65)")
@@ -24665,7 +26581,11 @@ def main() -> None:
                          "Spicy Lyrics extension's own renderer -- springs "
                          "per syllable, letters on held notes, a blurred "
                          "column that scrolls itself; the stack's motion "
-                         "knobs do not reach it")
+                         "knobs do not reach it. Braccato: Better Lyrics' "
+                         "renderer -- each word swept in letter by letter "
+                         "with a glow, its letters riding a small wave, "
+                         "past lines dimmed back, the column scrolling with "
+                         "a stagger")
     fx.add_argument("--pop-linger", type=float, metavar="SHARE",
                     help="how long a held word goes on bending after the note "
                          "in the amll renderer: 0 settles it shortly after, 1 "
@@ -24792,10 +26712,6 @@ def main() -> None:
     src.add_argument("--src-kuwo", action=argparse.BooleanOptionalAction, default=None,
                      help="Kuwo: word-timed LRCX, on most songs the same timing "
                           "as QQ Music, asked where QQ has nothing (default on)")
-    src.add_argument("--src-mxm", action=argparse.BooleanOptionalAction, default=None,
-                     help="Musixmatch, through the Lyrics+ door and asked for by "
-                          "name. Line-level: its claimed word timing is dropped "
-                          "(default on)")
     src.add_argument("--src-lrclib", action=argparse.BooleanOptionalAction, default=None,
                      help="LRCLIB: line-level LRC only, so it is the last resort "
                           "of the databases (default on)")
@@ -24844,8 +26760,6 @@ def main() -> None:
                          "(default on)")
     for name, attr, what in (("apple", "blend_base_apple", "Apple Music's"),
                              ("lrclib", "blend_base_lrclib", "LRCLIB's"),
-                             ("mxm", "blend_base_mxm",
-                              "Musixmatch's (never its word sync)"),
                              ("genius", "blend_base_genius", "Genius'")):
         bl.add_argument(f"--blend-base-{name}", dest=attr,
                         action=argparse.BooleanOptionalAction, default=None,
@@ -24891,6 +26805,14 @@ def main() -> None:
                     default=None,
                     help="amll renderer: keep an ad-lib folded away until its "
                          "line (or the ad-lib itself) starts (default on)")
+    ap.add_argument("--adlibs-reorder", action=argparse.BooleanOptionalAction,
+                    default=None,
+                    help="draw an ad-lib sung 0.3s+ before its line above it; "
+                         "off keeps them where the file wrote them (default on)")
+    ap.add_argument("--review-adlibs-written", action=argparse.BooleanOptionalAction,
+                    default=None,
+                    help="keep ad-libs where the file wrote them while "
+                         "reviewing only (default off)")
     ap.add_argument("--lone-adlibs", action=argparse.BooleanOptionalAction,
                     default=None,
                     help="draw ad-libs no line is sung with (above the first "
@@ -24942,10 +26864,13 @@ def main() -> None:
                           "find it in Spotify's catalogue through your signed-in "
                           "Spotify desktop client so Spicy Lyrics' community "
                           "syncs can be fetched for it (default off)")
+    src.add_argument("--recognise", action=argparse.BooleanOptionalAction, default=None,
+                     help="name a song by its sound (Shazam's lookup) when a player other than "
+                          "Spotify gives no usable name for it (default off)")
     src.add_argument("--uncensor", action=argparse.BooleanOptionalAction, default=None,
                      help="put back the letters a clean edit masked out -- "
                           "\"n***a\", \"f**k\", \"****\" -- from a source that "
-                          "writes the word. Musixmatch first and LRCLIB behind "
+                          "writes the word. LRCLIB first and Genius behind "
                           "it, asked only for a document that has masks in it "
                           "at all, and only allowed to fill a mask it is "
                           "exactly the shape of (default on)")

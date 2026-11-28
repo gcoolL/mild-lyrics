@@ -131,3 +131,19 @@ rate > Frame timing (auto/off) as a safety switch.
     answer is Frame timing: off.
   * Once 240Hz is confirmed, remove the Frame timing row (`vblank`,
     VBLANK_MODES, `--vblank`); it is meant for this one update only.
+
+
+## Sing: what is not known yet
+
+Built 2026-11-15 (`docs/notes/mild-lyrics/sing.md`); in use on Linux and
+Windows. Open:
+
+  * macOS untried: QAudioSink from a QThread, the mapped file still open when
+    its song finishes, and no GPU path but CUDA;
+  * a first-heard stream sings once it has been kept (2 s in, then the
+    download); the next song's stream is saved ahead, the first one is not;
+  * the first 0.8-1.1 s of a song never split before plays with its vocal;
+  * other speeds than 1x and casting play the song whole;
+  * crossfade and gapless between sung songs (built 2026-11-28, a second Sing
+    player for the incoming song) checked with fake players only, not heard;
+  * the home page's own now-playing bar has no Sing control.

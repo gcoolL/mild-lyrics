@@ -60,11 +60,11 @@ install packages: run setup again after one to get what new features need.
 - Lyrics from [Spicy Lyrics](https://github.com/Spikerko/spicy-lyrics),
   [Apple Music](https://music.apple.com) (through [lrc.red](https://lrc.red)),
   [AMLL TTML DB](https://github.com/amll-dev/amll-ttml-db),
-  [Unison](https://unison.boidu.dev),
+  [Unison](https://unison.betterlyrics.org),
   [NetEase Cloud Music](https://music.163.com),
   [Kugou](https://www.kugou.com), [QQ Music](https://y.qq.com),
   [Kuwo](https://www.kuwo.cn), [lrc.red](https://lrc.red)'s model syncs,
-  [LRCLIB](https://lrclib.net), [Musixmatch](https://www.musixmatch.com) and
+  [LRCLIB](https://lrclib.net) and
   [Genius](https://genius.com), word by word where they have it
 - Follows Spotify, browsers and other media players
 - Romanisation for Japanese, Chinese, Korean, Cyrillic and Greek
@@ -73,9 +73,38 @@ install packages: run setup again after one to get what new features need.
 - A home page: your library, search, charts, stats and suggestions
 - A music player of its own: streams songs, or plays your own music
   files, with a queue and autoplay. No Spotify needed
-- Listen along with friends, with voice chat
+- Song credits: who wrote, produced, played on and mixed a song, and what
+  else they wrote (from Apple Music, else [MusicBrainz](https://musicbrainz.org))
+- Internet radio: stations from [Radio Browser](https://www.radio-browser.info),
+  with lyrics for the song a station says it is playing
+- Earlier queues are remembered: go back to one where you left it
+- Home shelves from your own history: on this day, and songs you played
+  a lot and then forgot
+- Listen along with friends, with voice chat; listeners can suggest songs
 - Last.fm scrobbling and Discord status
-- Mini player and system tray
+- Mini player, system tray, and desktop lyrics: the sung line over your
+  other windows
+- In its own player: crossfade (fixed, or smart: fitted to how each song
+  ends and the next begins), gapless, playback speed, volume evened out
+  between songs, a sleep timer, and the seek bar as the song's waveform
+- Sing: the vocal turned down or off in songs it plays itself, split on
+  this computer by a 30 MB model (needs onnxruntime and ffmpeg); a mic
+  button over the lyrics, or K, switches it and sets the level
+- Pitch scoring while you sing (Shift+K): your microphone against the
+  song's own vocal, line by line
+- Loop a lyric line, or any span you mark, to practise it
+- Lyric games: type the missing words as they are sung, or type along
+- Lyric videos: any song's lyrics exported as an mp4 in the style you use
+  (needs ffmpeg)
+- A stream overlay: the sung lines as a transparent page for OBS, in the
+  window's font and colours
+- The sung line for your status bar (waybar, polybar, tmux): `--pipe`
+- A recap of your month or year, as an image to share
+- Playlists in from M3U or CSV files, and a backup of your library, history
+  and settings
+- A phone remote: scan a code to see the lyric line and control the player
+- Casting to DLNA and Sonos speakers, and to Chromecasts
+- A song a browser or radio gives no name for, recognised by its sound
 - Plugins (see [docs/plugins](docs/plugins/README.md))
 
 ## The TTML Editor

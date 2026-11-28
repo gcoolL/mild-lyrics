@@ -432,8 +432,16 @@ def ytdlp() -> list[str]:
         return list(got)
     import importlib.util
     import sysconfig
-    found = shutil.which("yt-dlp")
-    if found:
+    try:
+        import ytdlp_fresh
+        fresh = ytdlp_fresh.folder()     # the app's own copy, newer than the installed one
+    except Exception:                                        # noqa: BLE001
+        fresh = ""
+    found = None if fresh else shutil.which("yt-dlp")
+    if fresh:
+        cmd = [_console_python(), "-c",
+               f"import sys; sys.path.insert(0, {fresh!r}); import yt_dlp; yt_dlp.main()"]
+    elif found:
         cmd = [found]
     else:
         cmd = []
@@ -461,6 +469,15 @@ def ytdlp() -> list[str]:
             cmd = [_console_python(), "-c",
                    f"import sys; sys.path.insert(0, {home!r}); "
                    "import yt_dlp; yt_dlp.main()"]
+    try:
+        import ytdlp_fresh
+        # --js-runtimes came with yt-dlp 2025.11.12: an older one would refuse the flag
+        made = fresh or noconsole.run(cmd + ["--version"], capture_output=True, text=True,
+                                      timeout=20).stdout.strip()
+        if fresh or ytdlp_fresh._ver(made) >= (2025, 11, 12):
+            cmd = cmd + ytdlp_fresh.cli_args()
+    except Exception:                                        # noqa: BLE001
+        pass
     _ytdlp_cache["cmd"] = cmd
     return list(cmd)
 
@@ -488,10 +505,11 @@ YT_BY_VIEWS = "https://www.youtube.com/results?search_query={}&sp=CAMSAhAB"
 
 
 def find(query: str, length: float, tries: int = 8,
-         artist: str = "", title: str = "", refuse=None) -> list[tuple[str, float]]:
+         artist: str = "", title: str = "", refuse=None, named: bool = False) -> list[tuple[str, float]]:
     """Every search hit whose length matches, best first, metadata only: the
     artist's own uploads (looser tolerance), then SoundCloud, then YouTube.
-    `find.near`. `refuse`: a pattern whose hits (by title) are left out."""
+    `find.near`. `refuse`: a pattern whose hits (by title) are left out.
+    `named`: every hit's title must name `title`, not only the by-plays ones."""
     find.near, find.seen, find.all, find.gated = None, 0, [], []
     find.missing = ""
     try:
@@ -584,6 +602,8 @@ def find(query: str, length: float, tries: int = 8,
         if by_views.get(url) and want and want not in GR.key(
                 _bare(str(hit.get("title") or ""))):
             continue
+        if named and want and want not in GR.key(str(hit.get("title") or "")):
+            continue                    # its length alone: "eggman" for "e n 1 g m a"
         if where == "scsearch" and str(hit.get("id") or "") in gated:
             find.gated.append((url, gated[str(hit.get("id"))]))
             continue
@@ -606,6 +626,8 @@ def find(query: str, length: float, tries: int = 8,
             continue
         theirs = GR.key(_bare(re.sub(r" - Topic$", "", uploader)))
         mine = _same_artist(theirs, who)
+        if named and who and not mine and who not in GR.key(str(hit.get("title") or "")):
+            continue                    # someone else's song by that name: samuw020's "Aether"
         tol = LENGTH_TOL_MINE if mine else LENGTH_TOL
         # Somebody else's RELEASE of a song by this name is a cover, or a
         # different song: the Topic search brings back NateWantsToBattle's

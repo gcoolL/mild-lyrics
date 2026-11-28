@@ -1,7 +1,7 @@
 """The strip of audio the syllables are dragged around on: lead and backing
 lanes over a 100 Hz RMS envelope, optionally the vocal stem's spectrogram,
-with the beat grid drags snap to. No snapping to the vocal's marks; see
-`ops.consistency`."""
+with the beat grid drags snap to. Drags never snap to the vocal's marks (see
+`ops.consistency`); taps can, Editor._tap_snap."""
 from __future__ import annotations
 
 import bisect

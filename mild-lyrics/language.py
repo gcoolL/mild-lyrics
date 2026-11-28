@@ -96,10 +96,17 @@ def guess(text: str) -> str:
 
 
 # ------------------------------------------------------------ direction
+# Every code point whose bidi class is R or AL lies in one of these.
+_MAYBE_RTL = re.compile("[\u0590-\u08ff\u200f\ufb1d-\ufeff"
+                        "\U00010800-\U00010fff\U0001e800-\U0001efff]")
+
+
 @functools.lru_cache(maxsize=4096)
 def is_rtl(text: str) -> bool:
     """Whether a line reads right to left: more RTL letters than LTR ones,
     counted."""
+    if not _MAYBE_RTL.search(text):
+        return False                # nothing to count (a 1M-char line did)
     r = l = 0
     for ch in text:
         d = unicodedata.bidirectional(ch)

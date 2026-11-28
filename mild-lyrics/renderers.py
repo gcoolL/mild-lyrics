@@ -96,11 +96,20 @@ STAYING = (0.0, None, 1.0)
 MAX_BLUR = 9
 
 WARM_EDGE = 40
+# Lines past which a document is not a song; amll stops swinging what is
+# out of sight (Amll.paint).
+LONG_DOC = 400
 
 WORD_CACHE_BYTES = 8 * 2**20
 
 # all_glow's strips as one drawPixmapFragments on the GL engine; see _glow_flush.
 GLOW_FRAGMENTS = True
+
+
+def row_ink(row) -> tuple[float, float]:
+    """A row's left and right ink edges; an RTL row lists its fragments
+    right to left, so the first and last are not the edges."""
+    return (min(f[0] for f in row), max(f[0] + f[1] for f in row))
 
 
 def row_rtl(row) -> bool:
@@ -831,6 +840,9 @@ class Renderer:
         Default declines."""
         return False
 
+    def release(self) -> None:
+        """The resume button was pressed: follow the song again."""
+
     # ----------------------------------------------------------- the credits
     def credits_index(self):
         """Which line is the credit block, found rather than assumed, or None."""
@@ -1124,7 +1136,7 @@ class Flow(Renderer):
                 span = fm.height() * 0.19 * 3.4 * 2
                 lo, hi = ox - grab, ox + span + grab
             else:
-                ink = [(r[0][0], r[-1][0] + r[-1][1]) for r in rows if r]
+                ink = [row_ink(r) for r in rows if r]
                 lo = ox + min(a for a, _ in ink) - grab if ink else ox
                 hi = ox + max(b for _, b in ink) + grab if ink else ox
             nxt_bg = i + 1 < n and v.lines[i + 1]["background"]
@@ -1861,7 +1873,7 @@ class Flow(Renderer):
             dx += (home_x + st[3] - dx) * out
             dy += (home_y + st[4] - dy) * out
         if out <= 0.0 and tin >= 1.0 and not ln.get("dots"):
-            ink = [(r[0][0], r[-1][0] + r[-1][1]) for r in rows if r]
+            ink = [row_ink(r) for r in rows if r]
             if ink:
                 lo_x = ox + min(a2 for a2, _ in ink)
                 hi_x = ox + max(b for _, b in ink)
@@ -1879,8 +1891,8 @@ class Flow(Renderer):
             for r_i, row in enumerate(rws):
                 by = top + r_i * step
                 if row:
-                    rx0 = ox + row[0][0] + dx
-                    rx1 = ox + row[-1][0] + row[-1][1] + dx
+                    rx0, rx1 = row_ink(row)
+                    rx0, rx1 = ox + rx0 + dx, ox + rx1 + dx
                     ry0 = by - met.ascent() + dy
                     a_row = alpha * tin * (1.0 - out)
                     if a_row > 0.01 and rx1 > 0 and rx0 < W and ry0 + mh > 0 and ry0 < H:
@@ -3626,12 +3638,29 @@ class Amll(Flow):
         self._jolt = False
         small = 1.0 + (self.SCALE - 1.0) * (1.0 - v.browse)
         delay = 0.0
+        # Only a document far longer than a song (text art, an hour-long
+        # file): every song's column moves exactly as it always has.
+        long_doc = len(plan) > LONG_DOC
         for i, entry in enumerate(plan):
             # Aimed at a whole pixel, so that a line which has arrived has no
             # fraction left to glide by -- see _paint_line_at -- and is drawn
             # as sharp glyphs, not pictures. Half a pixel, once, at rest.
-            y = self.on_grid(top + offs[i])
             sp = self.ys[i]
+            if long_doc:
+                raw, h_i = top + offs[i], entry[1]
+                if ((raw + h_i < -H and sp.value + h_i < -H)
+                        or (raw > 2 * H and sp.value > 2 * H)):
+                    # Out of sight a screen away at both ends of its move:
+                    # put there, not swung (renderers.md, 2026-11-08).
+                    if (sp._f is not None or sp._queued is not None
+                            or abs(sp.value - raw) > 0.5):  # on_grid moves <= .5
+                        sp.set_position(self.on_grid(raw))
+                    sc = self.scales[i]
+                    goal = 1.0 if (i == focal or i in live or not playing) else small
+                    if sc._f is not None or sc._queued is not None or sc.value != goal:
+                        sc.set_position(goal)
+                    continue
+            y = self.on_grid(top + offs[i])
             if not (sp._f is None and sp._queued is None
                     and abs(sp.target - y) < 0.001 and sp.stiffness == stiff
                     and sp.damping == damp and sp.mass == 0.9):
@@ -5010,9 +5039,13 @@ class Spicy(Renderer):
             self.hide_blur, self.last_user = False, -1e9
             self._aim(cur, offs, hs, H, now, instant)
             return cur
-        if now - self.last_user > self.COOLDOWN and self._near_view(cur, offs, hs, H):
+        if math.isinf(getattr(self.v, "user_scroll_until", 0.0)):
+            return cur          # held for the resume button
+        recall, self._recall = getattr(self, "_recall", False), False
+        if recall or (now - self.last_user > self.COOLDOWN
+                      and self._near_view(cur, offs, hs, H)):
             self.hide_blur = False
-            if cur != self.last_line:
+            if cur != self.last_line or recall:
                 self.last_line = cur
                 self._aim(cur, offs, hs, H, now, False)
         return cur
@@ -5036,6 +5069,9 @@ class Spicy(Renderer):
         self.last_user = self.now()
         self.hide_blur = True
         return True
+
+    def release(self) -> None:
+        self.last_user, self._recall = -1e9, True
 
     def animating(self) -> bool:
         now = self.now()
@@ -6302,8 +6338,10 @@ class PluginScene(Pinned):
         return done
 
 
+import braccato as _BR  # noqa: E402 -- built on Spicy, so imported after it
+
 RENDERERS = {r.name: r for r in (Flow, Snap, Amll, Spotlight, Karaoke, Word,
-                                 Cards, Spicy)}
+                                 Cards, Spicy, _BR.Braccato)}
 RENDER_MODES = list(RENDERERS)
 
 

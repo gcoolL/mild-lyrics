@@ -254,7 +254,11 @@ GROUPS: tuple[Group, ...] = (
              instead="winsdk.windows.devices.enumeration"),
          Dep("winrt.windows.storage.streams",
              "winrt-Windows.Storage.Streams", "the cover art bytes",
-             instead="winsdk.windows.storage.streams")),
+             instead="winsdk.windows.storage.streams"),
+         Dep("winrt.windows.media.playback",
+             "winrt-Windows.Media.Playback",
+             "Mild Lyrics' own player in Windows' media controls",
+             instead="winsdk.windows.media.playback")),
         only="win",
         use=("Following whatever player is playing, browsers included, not "
              "only Spotify."),
@@ -280,6 +284,39 @@ GROUPS: tuple[Group, ...] = (
              "'arithmetic ok' if m.zeros(4).sum() == 0 else 'wrong answers'"),),
         app="lyrics",
         use="The visualiser for players other than Spotify.",
+    ),
+    Group(
+        "sing", "Sing",
+        "Turning the vocal down in songs Mild Lyrics plays itself. A small "
+        "model (30 MB, fetched the first time) finds each song's vocal as it "
+        "plays; ffmpeg reads the audio.",
+        "optional",
+        (Dep("numpy", "numpy", "the arithmetic under it",
+             "'arithmetic ok' if m.zeros(4).sum() == 0 else 'wrong answers'"),
+         # On Windows the DirectML build: the same CPU path, plus any GPU (checked once, sing.py).
+         Dep("onnxruntime", "onnxruntime-directml" if WIN else "onnxruntime",
+             "runs the model that finds the vocal", "m.__version__"),),
+        app="lyrics",
+        use="Home, Playing, Sing.",
+    ),
+    Group(
+        "cast", "Casting to a Chromecast",
+        "Playing Mild Lyrics' own songs on a Chromecast or a Google Cast "
+        "speaker or TV. DLNA and Sonos devices need nothing extra.",
+        "optional",
+        (Dep("pychromecast", "PyChromecast", "finds and drives Google Cast devices"),),
+        app="lyrics",
+        use="Home, Playing, Play on.",
+    ),
+    Group(
+        "remote-qr", "Phone remote's QR code",
+        "Draws the code your phone scans to open the remote. Without it the "
+        "remote still works: you copy its link to the phone yourself.",
+        "optional",
+        (Dep("segno", "segno", "draws QR codes",
+             "'draws' if m.make('x').matrix else 'no code'"),),
+        app="lyrics",
+        use="Home, Playing, Phone remote.",
     ),
     Group(
         "liveviz-win", "Visualiser for other players",
@@ -1273,7 +1310,7 @@ def choose_python(args, ask: Asker) -> pathlib.Path | None:
 
 PYLIBS = ROOT / "pylibs"
 # Pure-Python (or abi3) groups that can live in PYLIBS outside a venv.
-TARGETABLE = {"words", "multiplayer", "japanese"}
+TARGETABLE = {"words", "multiplayer", "japanese", "remote-qr"}
 
 
 def install_plan(python: pathlib.Path, args,
@@ -1854,6 +1891,109 @@ def uninstall(args, ask: Asker) -> int:
     return 1 if _fails else 0
 
 
+def missing_rows(python: pathlib.Path, rows: dict[str, dict],
+                 group: Group) -> list[Dep]:
+    """`group`'s deps that do not work, quietly (report() without the lines)."""
+    out = []
+    for d in group.deps:
+        row, other = rows.get(d.module, {}), rows.get(d.instead, {}) if d.instead else {}
+        if other.get("ok") and not row.get("ok"):
+            continue
+        if not row.get("ok") or row.get("broke"):
+            out.append(d)
+    return out
+
+
+def has_feature(group: Group, rows: dict[str, dict]) -> bool:
+    """Whether some package only `group` uses already works: the feature was set up once."""
+    shared = {d.pip for g in GROUPS if g is not group for d in g.deps}
+    return any(rows.get(d.module, {}).get("ok") or rows.get(d.instead, {}).get("ok")
+               for d in group.deps if d.pip not in shared)
+
+
+def install_target(python: pathlib.Path) -> tuple[str, list[str]]:
+    """Where --add puts packages for the Python running the app: ("venv"|"user"|"pylibs", pip args)."""
+    if in_venv(python):
+        return "venv", []
+    if not managed(python):
+        return "user", ["--user"]
+    return "pylibs", ["--target", str(PYLIBS)]
+
+
+def missing_report(apps: frozenset) -> dict:
+    """The optional features this Python lacks, for the app's after-update offer (--missing)."""
+    python = pathlib.Path(sys.executable)
+    groups = [g for g in GROUPS if wanted(g) and g.need in ("wanted", "optional")
+              and (g.app == "both" or g.app in apps)]
+    deps = tuple({d.module: d for g in groups for d in g.deps}.values())
+    rows = probe(python, deps)
+    where, _extra = install_target(python)
+    pip_ok = subprocess.run([str(python), "-m", "pip", "--version"],
+                            capture_output=True, text=True).returncode == 0
+    out = []
+    for g in groups:
+        broken = missing_rows(python, rows, g)
+        if not broken:
+            continue
+        if where == "pylibs" and g.key not in TARGETABLE:
+            can = False
+        else:
+            can = pip_ok
+        out.append({"key": g.key, "title": g.title, "use": g.use or g.why, "why": g.why,
+                    "can": can, "items": [{"id": f"{g.key}:{d.pip}", "pip": d.pip,
+                                           "what": d.what} for d in broken]})
+    try:
+        was = json.loads((ROOT / PICKS_FILE).read_text(encoding="utf-8"))
+        offered = sorted(set(was.get("offered", [])) - set(was.get("picked", [])))
+    except Exception:                                    # noqa: BLE001
+        offered = []
+    return {"python": str(python), "where": where, "pip": pip_ok,
+            "declined": offered, "groups": out}
+
+
+def add_features(ids: list[str]) -> int:
+    """Install exactly `ids` (group:pip) into this Python, unasked, and keep the installer's picks
+    file in step (--add)."""
+    python = pathlib.Path(sys.executable)
+    where, extra = install_target(python)
+    by_id = {f"{g.key}:{d.pip}": (g, d) for g in GROUPS if wanted(g) for d in g.deps}
+    want = [by_id[i] for i in ids if i in by_id]
+    if where == "pylibs":
+        want = [(g, d) for g, d in want if g.key in TARGETABLE]
+    pips = list(dict.fromkeys(d.pip for _g, d in want))
+    if not pips:
+        print("nothing to install")
+        return 1
+    print(f"installing {', '.join(pips)} into "
+          + {"venv": "this virtual environment", "user": "your user site",
+             "pylibs": "the project's pylibs folder"}[where], flush=True)
+    if not install(python, pips, extra):
+        return 1
+    again = probe(python, tuple(d for _g, d in want))
+    bad = [d.pip for _g, d in want if not again.get(d.module, {}).get("ok")]
+    for _g, d in want:
+        row = again.get(d.module, {})
+        print(f"{d.pip}: " + ("works " + row.get("version", "") if row.get("ok")
+                              else row.get("why", "does not import")), flush=True)
+    note_offer(ids, [i for i in ids if by_id.get(i) and by_id[i][1].pip not in bad])
+    return 1 if bad else 0
+
+
+def note_offer(offered: list[str], picked: list[str]) -> None:
+    """Merge an offer the app made into the installer's picks file, so a repair starts there."""
+    path = ROOT / PICKS_FILE
+    if not path.is_file():
+        return
+    try:
+        was = json.loads(path.read_text(encoding="utf-8"))
+        new = {"offered": sorted(set(was.get("offered", [])) | set(offered)),
+               "picked": sorted((set(was.get("picked", [])) - set(offered)) | set(picked))}
+        text = json.dumps(new)
+        path.write_text(text, encoding="utf-8")
+    except Exception:                                    # noqa: BLE001
+        pass
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description=__doc__,
@@ -1909,7 +2049,30 @@ def main() -> int:
                          + ", ".join(g.key for g in GROUPS) + ", "
                          + ", ".join(EXTRAS)
                          + ". With --check, only lists them")
+    ap.add_argument("--missing", action="store_true",
+                    help="print, as JSON, the optional features this Python lacks "
+                         "(the app's after-update offer), and stop")
+    ap.add_argument("--add", metavar="IDS",
+                    help="install exactly these group:pip ids into this Python, "
+                         "without asking, and stop")
+    ap.add_argument("--declined", metavar="IDS",
+                    help="note these ids as offered and not wanted, and stop")
+    ap.add_argument("--update", action="store_true",
+                    help="after an update: install what required features and "
+                         "features already set up now need; leave new features "
+                         "to the app's offer")
     args = ap.parse_args()
+    if args.missing:
+        apps = {"lyrics": {"lyrics"}, "editor": {"editor"}}.get(
+            args.for_ or "", {"lyrics", "editor"})
+        print(json.dumps(missing_report(frozenset(apps))))
+        return 0
+    if args.add is not None:
+        return add_features([i for i in args.add.split(",") if i])
+    if args.declined is not None:
+        ids = [i for i in args.declined.split(",") if i]
+        note_offer(ids, [])
+        return 0
     ask = Asker(args.check, args.yes, args.heavy)
     if args.uninstall is not None:
         return uninstall(args, ask)
@@ -1995,7 +2158,12 @@ def main() -> int:
             group = dataclasses.replace(group, deps=deps)
         elif group.need == "heavy" and not args.heavy:
             continue
-        broken = report(group, probe(python, group.deps))
+        rows = probe(python, group.deps)
+        if (args.update and group.need == "optional"
+                and missing_rows(python, rows, group) and not has_feature(group, rows)):
+            print(f"[{SKIP}] {group.title}  new here: Mild Lyrics offers it itself")
+            continue
+        broken = report(group, rows)
         if broken and group.key == "winmedia":
             stale = old_winrt()
             if stale:

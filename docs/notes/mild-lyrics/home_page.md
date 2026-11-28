@@ -5,6 +5,12 @@
 history), `local_player.py` (files played here), `home_icons.py` (Lucide).
 Built from the "Mild Lyrics Home Redesign" design, v4.
 
+## 2026-11-15 — the buttons over the lyrics as one family
+
+Case: Home, Search, the Sing pill and the settings sliders sat in one row and looked like four different things: two dark pills, a pill filled solid with the cover's accent, and a bare icon at another size and margin.
+
+All four now sit on the same glass (`Home.chip`; the settings button draws the same in `LyricsView._paint_gear`), 40u tall, 20u from the window's edges. Sing keeps the glass while on: only the mic's disc is lit, in the cover's light tint, and the bar is filled in that tint with a knob that is always there. The settings button stays a faint bare icon while the mouse rests, and takes the glass when the other pills show or it is hovered. `gear_box` is now the pills' size, so its click area grew with it.
+
 ## 2026-10-29 — Show on screen hides the sidebar's listen line too
 
 Listen along ▸ Show on screen (`listen_badge`) only gated the lyrics view's
@@ -662,7 +668,7 @@ the session scratchpad; the Web API step stubbed, since it is 429 nearly always)
 
 **Song page / read-through lyrics didn't match the song.** Two causes. The bare walk the preview ran (`LS.fallback(..., "none")`) never asked Spicy Lyrics, never offered your own files (`local=`) and never shaped the answer, so NetEase/QQ/Kugou lines showed lumped with their ad-libs inside. Now `Fetcher.preview_body(tid, meta)` runs `_load_words`' picks (Spicy, the walk with `have`/`ahead`/`local`, the NetEase graft) and `_shaped` + uncensor, without touching the screen. Compared sources are shaped too (`shaped_copy`). And on the playing song the "now" line was found by TEXT, so a repeated chorus lit its first copy and dimmed everything before it; it is found by time now.
 **Every source can be fetched to compare**, on the Song page and the read-through page: `source_rows_for_home` adds every provider not asked yet ("not asked · click to fetch", blends last), drawn one line each.
-**Time in the editor** (Song page, song menu): the lyrics go to cache/home/editor/"Artist - Title.ttml" (a Spicy Lyrics sync never does: Apple's via `LS.apple_instead`, or none), and ttml-editor.pyw starts with `--title/--artist` and `--audio` (a file here), `--source spotify` (playing in Spotify), or `--fetch` (the editor finds the audio). Editor flags added for it.
+**Time in the editor** (Song page, song menu): the lyrics go to cache/home/editor/"Artist - Title.ttml" (a Spicy Lyrics sync never does: Apple's via `LS.apple_instead`, or none), and ttml-editor.pyw starts with `--title/--artist` and `--audio` (a file here), or `--fetch` (the editor finds the audio). Since 2026-11-28 never `--source spotify`: see that day's section. Editor flags added for it.
 **Artists:** "Mix from <artist>" (artist page, artist menu) plays `mild:mix:artist:<name>`. "Don't suggest this artist" is kept in `home_hidden` as `*|<norm artist>`; `banned_keys()` hands songs and artists to `autoplay.pick` (which reads `*|artist`), mixes and song radio; `build_recs` skips the artist. Settings ▸ Home ▸ Start suggestions over clears every dismissed song and artist (with Undo). Album menu: Go to artist.
 **Main player** (Settings ▸ Home: Spotify / Mild Lyrics / Another player) decides the banner: "Spotify isn't connected" only for Spotify (with "I don't use Spotify", which sets Mild Lyrics), "No player found" for another player with nothing playing. Mild Lyrics also makes "Play songs in: auto" play here.
 **Top songs chart** (Settings ▸ Home): Global / Viral 50 / Your country for the shelf and the Charts page's first pick; Deezer has Global only.
@@ -1613,3 +1619,137 @@ exactly that name has 200k+ Deezer fans, `dz_search` returns `dz_genre`:
 Checked live: phonk, hyperpop, rock, vocaloid, midwest emo, metal and rap became
 genres, and "believer" did not. Offscreen, the Genre card shows with its songs
 beside it (test_home_page, "a genre leads the search").
+
+## Autoplay: skips count against the list a song came from (2026-11-08)
+
+A run anchored on "Lost" by AL3JANDRO started as melodic EDM and, about 35 songs in, became
+chart pop. The anchor's YouTube Music radio is itself sad mainstream pop (Lord Huron, Lewis
+Capaldi, Harry Styles, 29 of its 49 songs ended up queued), while the EDM came from another of
+its lists. It shared 8 artists with Deezer's AL3JANDRO radio, above AGREE_MIN, so it was not
+judged stray. "Nothing twice" emptied the EDM list first; the pop songs then came from that
+radio, and the heard ones (hop 1, being from the anchor's own lists) seeded more pop. A burst
+of Next presses rebuilt the run from the same lists, so it got worse.
+
+Skips only counted against artists. Now `fuse` tags each pick with `_src`, the list it scored
+most in (`yt:<vid>`, `sp:<id>`, `dz:<artist>`, `dz-top:<artist>`); `auto_heard` keeps
+`src_tally` per anchor ([skips, heard]); net skips halve a list's weight each (SRC_HALF), stop
+its heard songs seeding at SRC_SOUR, and leave the list out at SRC_OUT. Dropping a list can
+bring in Deezer's related artists, which is the point. The values are a first guess, not a
+measurement. follow.log gets `autoplay-fill` (lists and weights, picks per list, tally) and
+`autoplay-skip` rows; re-measure from those after some runs.
+
+## Autoplay: namesakes, and a fill before the song is found (2026-11-14)
+
+"High Enough" by Grant (melodic EDM) was followed by lo-fi house: Felipe Gordon, Holo, Earth
+Boys, Chaos In the CBD. follow.log showed two faults together.
+
+- Deezer has five artists called Grant. `best_artist` took the best-known (`grant`, 32 fans, a
+  house producer) over the one the song is by (6 fans). `dz_artist_of` now asks Deezer for the
+  song itself when a name has namesakes and takes the one its copy credits; `best_artist`
+  stays the fallback when the song is not found.
+- `play_stream` fills at once, before the resolver has the song's upload. With no YouTube id
+  there was no song radio to ask for, nothing was waiting, and all 25 picks came from that one
+  Deezer radio. `auto_candidates` now counts the anchor as waiting while the resolver is busy
+  with it, and the resolver's `ready` runs the held fill. A resolve that fails still emits
+  `ready`, so the fill goes on without the radio.
+
+The skips then soured the list (SRC_OUT), which brought in the related artists of the same
+wrong Grant: the 2026-11-08 fallback helps only when the artist is the right one.
+
+
+## 2026-11-16 — rediscover shelves from the play log
+
+After Plexamp's Time Travel radio and Last.fm's rediscovery. Two shelves on
+Home, above Recently played, both worked out from `plays.jsonl` alone
+(`play_log.on_this_day`, `play_log.faded`), so they need no service:
+
+  * **On this day**: what was played within `THEN_SLACK` (3) days of this
+    date a month, three or six months, or one to five years ago. The furthest
+    date back with at least `THEN_MIN` (3) counted songs wins, so a young log
+    shows "a month ago" and an old one "three years ago". Most played first.
+  * **Rediscover**: songs counted `FADED_PLAYS` (4) times inside any
+    `FADED_WINDOW` (30) days and not played at all for `FADED_QUIET` (60).
+    A song whose last row is a skip is left out: it was dropped on purpose.
+    Shown from three songs up.
+
+A shelf with nothing to show is not drawn. `Home.rediscover` works them out
+again only when the log's `rev` or the date changes. Each has a row under
+Settings ▸ Home page ▸ Shelves. Tests: `tests/test_rediscover.py` (12).
+
+
+## 2026-11-16 — earlier queues
+
+After Musicolet's several queues, reshaped: nothing to name or manage, the
+player remembers the queues it had so one can be gone back to.
+
+`LocalPlayer.play` calls `_remember` before it replaces a queue of two or
+more songs. The old queue goes to the front of `past` (8 kept, 300 songs
+each, around the song it was on) with its index and place in the song.
+Not remembered: a queue of one song; the same list played again from another
+of its songs; autoplay's songs that had not been reached; anything while
+listening along as a listener (`remember` is off: that queue is the
+sharer's).
+
+`back_to(k)` swaps: queue `k` leaves `past` and plays on from its song and
+place (from the song's start if it was left within its first 3 s), and the
+queue it replaces is remembered in turn. The list is under the queue page
+as EARLIER QUEUES: a click goes back, the cross shown on hover forgets one.
+
+Kept in `<player state>-earlier.json` beside the player's state, written
+only when the list changed: the state itself is saved every 15 s and the
+list can be several hundred rows.
+
+Tests: `tests/test_queue_memory.py` (23), `tests/test_queue_memory_ui.py`
+(6, the real window offscreen). Not tried live.
+
+## 2026-11-25 — mini player keeps its place and size
+
+`home_mini_box` ("x,y,w,h", logical px) is written when a move or resize
+settles (400 ms) and on leaving the mini player, and read back when the
+window is made. A spot whose centre is on no screen now keeps only the size.
+On Wayland the window cannot place itself or learn where it is, so the strip's
+KWin script (`desktop_strip.kwin_place`, now with `path`/`strip` and a
+listen-only 0 width) places it on every show and reports hand moves to
+`/mini` on the strip's private bus. The script is loaded from showEvent, before the
+surface maps, and also places a window of that title as KWin adds it
+(`early`): placed in the same step as `windowAdded`, never drawn elsewhere.
+Placing it 300 ms after show (first try) jumped visibly, and a tray restore
+went through a stale spot too. Measured in headless KWin 6.8 with a probe
+script; hand-move reports not tried there.
+
+## 2026-11-28 — a pre-release's songs not out yet
+
+A pre-release album lists every track, and Spotify marks each one playable or
+not: Starset's r e v e l a t 1 0 n s had 3 singles out and 24 tracks
+`isPlayable: false` (`COUNTRY_RESTRICTED`) on the public embed. Before this,
+only tracks with no length were `locked`, so a click on "[aether]" streamed
+whatever YouTube had under that name. Now `locked` = not playable while the
+album is a pre-release (embed `isPreRelease`; client path `playability.playable`
+under `preReleaseEndDateTime`, that field unseen live). Out-of-pre-release
+albums are not locked: a region-blocked track still streams.
+
+Locked rows are greyed, carry "Out 7 Dec" in the lyrics column, and have no
+click target or heart. `play`, `play_here`, `play_stream` and `queue` drop
+them (`out_now`), so a released single plays through the released ones only.
+After the moment, `released()` asks the album again and the locks clear.
+
+## 2026-11-28 — Time in the editor: the song's own names, and audio the editor plays itself
+
+Goal: the editor opens with the playing song's real title and artist, and plays the audio itself. It no longer follows Mild Lyrics' clock, which had its own problems.
+
+- Names: for the current song, `time_in_editor` takes title and artist from `v.clock.meta` (the player's own item), not the Home row's catalogue names. The artist is the whole string, so "Lil Nas X, Jack Harlow" stays. Before, it was cut at the first comma.
+- The editor's `--title`/`--artist` now win over the lyric file's own Title/Artist. Before, they only filled in what was missing. An `--audio` file is opened `named` with them, so a heard-store or kept-copy file is no longer named by its storage key.
+- Audio: own player → its file, heard file or saved stream, as before. When the song plays elsewhere (Spotify, SMTC, MPRIS), the copy kept for its tid (`LA._kept`) goes as `--audio`. Otherwise it is `--fetch`. `--source spotify` is never passed now, so the editor's SpotifyPlayer only runs when you pick it on the start page.
+
+Test: tests/test_time_in_editor.py (15). The editor side was checked offscreen with a stubbed link: a TTML titled "Wrong Name" opened as the handed-over title, and the player and label showed it too.
+
+## 2026-11-28: sidebar buttons can be hidden
+
+The sidebar does not scroll: the buttons go first and the PLAYLISTS list only gets what is left.
+Radio's row (2026-11-16) took the last of it at 1440x900, and at full screen with a larger scale the
+list did not show at all. Settings ▸ Home page ▸ Sidebar now has an on/off row for every button but
+Home, and one for the playlists list (`home_side_<key>`, `HP.SIDE_KEYS`). All on by default.
+
+Later the same day: below the top buttons the sidebar scrolls (the wheel over it), library and
+playlists together, with a thin bar while there is more. Clicks and drops are clipped to the part
+that shows (`Home.hit` under `_hit_clip`), so a row scrolled up never answers under Queue or Charts.

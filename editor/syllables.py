@@ -989,3 +989,42 @@ def preview(words: list[str], method: str, lang: str, limit: int = 40) -> list[t
         if len(out) >= limit:
             break
     return out
+
+
+# --------------------------------------------------------------------------
+# Syllables that open on hiss (s, sh, ch, f...): the vocal's flux attack
+# sits on the vowel after it, so a tap snap looks back for the hiss. A gate:
+# the audio still has to show one. Measured 2026-11-26, docs/notes/editor/app.md.
+_HISS_KANA = set("さしすせそざじずぜぞひふつち")    # h is too faint to find
+_FRICATIVE_J = ("es", "fr", "pt")
+_FRICATIVE_V = ("nl", "de", "af")
+
+
+def hiss_led(text: str, roman: str = "", lang: str = DEFAULT_LANG) -> bool:
+    """Whether a syllable opens on a hissed consonant, by its spelling (or
+    its reading, for kana and other scripts)."""
+    raw = str(text or "").strip()
+    head = raw[:1]
+    if head and _KANA.match(head):
+        k = chr(ord(head) - 0x60) if "ァ" <= head <= "ヶ" else head
+        return k in _HISS_KANA
+    if script(raw):
+        raw = str(roman or "")
+    t = "".join(c for c in raw.lower() if c.isalpha())
+    if not t:
+        return False
+    lg = str(lang or "").lower().replace("-", "_").split("_")[0]
+    c, nxt = t[0], t[1:2]
+    if c in "sßzçšž" or t.startswith(("ps", "ph", "ch", "tch", "ts")):
+        return True
+    if c == "c":
+        return nxt in ("e", "i", "y")
+    if c in "fx":
+        return True
+    if c == "j":
+        return lg in _FRICATIVE_J
+    if c == "v":
+        return lg in _FRICATIVE_V
+    if c == "g":
+        return lg == "nl"
+    return False

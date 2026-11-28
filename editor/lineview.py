@@ -3,6 +3,7 @@ on rows of their own. Painted, only rows in view, layout cached."""
 from __future__ import annotations
 
 import bisect
+import copy
 from dataclasses import dataclass, field
 
 from PyQt6.QtCore import QPointF, QRect, QRectF, Qt, pyqtSignal
@@ -1626,7 +1627,7 @@ class LineList(QAbstractScrollArea):
 
     def _auto_cut(self, line: int, voice: int, k: int, added: int):
         """Cut the words just typed into syllables, if the setting is on."""
-        ask = self.auto_split() if self.auto_split else None
+        ask = self.auto_split(line) if self.auto_split else None
         g = self.doc.group(line, voice)
         if g is None or not 0 <= k < len(g.syls):
             return None
@@ -1715,8 +1716,7 @@ class LineList(QAbstractScrollArea):
                      lambda: self._split_prompt(line, voice, k))
         if k + 1 < len(g.syls):
             act_word("Merge with the next syllable",
-                     lambda: ops.merge_syllables(self.doc, line, voice, k,
-                                                 k + 1))
+                     lambda: self.merge_syllable(line, voice, k))
         menu.addSeparator()
         if word + 1 < len(runs):
             act_word("Join with the next word",
@@ -2183,6 +2183,86 @@ class LineList(QAbstractScrollArea):
         else:
             self.edited.emit("")
 
+    def merge_syllable(self, line: int, voice: int, k: int) -> str | None:
+        """Merge syllable k with the next; inside a word, offer the same merge
+        on every copy of the word cut the same way."""
+        g = self.doc.group(line, voice)
+        if g is None or not 0 <= k < len(g.syls) - 1:
+            return None
+        inside = g.syls[k].part
+        w, run = next((n, r) for n, r in enumerate(g.words()) if k in r)
+        old = [g.syls[i].text for i in run]
+        said = ops.merge_syllables(self.doc, line, voice, k, k + 1)
+        if said and inside:
+            said += self._merge_copies([(line, voice, w, old)])
+        return said
+
+    def merge_words(self, picks) -> str | None:
+        """ops.merge_words, then the same offer for the other copies."""
+        done = []
+        for line, voice, w in picks:
+            g = self.doc.group(line, voice)
+            runs = g.words() if g is not None else []
+            if 0 <= w < len(runs) and len(runs[w]) > 1:
+                done.append((line, voice, w, [g.syls[i].text for i in runs[w]]))
+        said = ops.merge_words(self.doc, picks)
+        if said:
+            said += self._merge_copies(done)
+        return said
+
+    def _merge_copies(self, done) -> str:
+        """Ask once whether the other copies of these merged words, cut as they
+        were before, are merged too; does it on yes. (line, voice, word, old
+        pieces) each. Returns the note to add to the status line."""
+        from PyQt6.QtWidgets import QMessageBox
+
+        def at(line, voice, w):
+            g = self.doc.group(line, voice)
+            runs = g.words() if g is not None else []
+            return runs[w] if 0 <= w < len(runs) else None
+
+        here = {(ln, v, at(ln, v, w)[0]) for ln, v, w, _o in done
+                if at(ln, v, w)}
+        jobs, seen = [], set()
+        for line, voice, w, old in done:
+            key = ops._bare_key(old)
+            run = at(line, voice, w)
+            if key is None or key in seen or not run:
+                continue
+            seen.add(key)
+            n = len(ops.copies_cut_as(self.doc, old, here))
+            if n:
+                g = self.doc.group(line, voice)
+                jobs.append((old, g.word_text(run),
+                             [g.syls[i].text for i in run], n))
+        if not jobs:
+            return ""
+        total = sum(j[3] for j in jobs)
+        if len(jobs) == 1:
+            old, _word, new, n = jobs[0]
+            ask = (f"“{''.join(old)}” is cut as {'|'.join(old)} "
+                   f"{n} more time{'s' if n > 1 else ''} in this song.\n\n"
+                   f"Merge {'them all' if n > 1 else 'it'} into "
+                   f"{'|'.join(new)} too?")
+        else:
+            ask = (f"These words are cut the same way {total} more times "
+                   "in this song.\n\nMerge all of them too?")
+        box = QMessageBox(self)
+        box.setWindowTitle("Merge every copy?")
+        box.setText(ask)
+        every = box.addButton("Merge all", QMessageBox.ButtonRole.YesRole)
+        one = box.addButton("Only this one", QMessageBox.ButtonRole.NoRole)
+        box.setDefaultButton(every)
+        box.setEscapeButton(one)
+        box.exec()
+        if box.clickedButton() is not every:
+            return ""
+        n = 0
+        for old, word, new, _n in jobs:
+            only = set(ops.copies_cut_as(self.doc, old, here))
+            n += ops.split_everywhere(self.doc, word, new, only=only)
+        return f", and {n} more like it" if n else ""
+
     def _edit_current(self) -> None:
         line, voice, k = self.cursor
         for r in self.rows:
@@ -2208,6 +2288,7 @@ class LineList(QAbstractScrollArea):
         if not run:
             return None
         piece = self._cjk_piece(g, run, k)
+        was = [] if piece else [copy.copy(g.syls[i]) for i in run]
         if len(run) > 1 and not piece:
             ops.merge_syllables(self.doc, line, voice, run[0], run[-1])
             run = [run[0]]
@@ -2228,11 +2309,21 @@ class LineList(QAbstractScrollArea):
             K.config().get("split_everywhere", True)), parent=self,
             ways=ways)
         if dlg.exec() != QDialog.DialogCode.Accepted:
+            if len(was) > 1:
+                g.syls[k:k + 1] = was       # cancelled: as it was, times too
             return None
         K.remember(split_everywhere=dlg.everywhere.isChecked())
         self.split_also = bool(ways) and dlg.also.isChecked()
         pieces = dlg.pieces()
-        said = ops.split_at(self.doc, line, voice, k, dlg.cuts())
+        if len(was) > 1 and [y.text for y in was] == pieces:
+            g.syls[k:k + 1] = was           # the same cut: nothing moves
+            said = f"{'|'.join(pieces)} already split that way"
+        else:
+            said = ops.split_at(self.doc, line, voice, k, dlg.cuts())
+            if said is None and len(was) > 1:
+                g.syls[k:k + 1] = was
+            elif said is not None and len(was) > 1:
+                ops.keep_times(g, k, was)
         if said is None:
             return None
         if dlg.everywhere.isChecked():

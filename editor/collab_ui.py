@@ -576,7 +576,7 @@ class Controller(QObject):
                           "Fetch audio… to look for it yourself")
                 self.song_state = f"not here — {why}"
             else:
-                ed.open_audio(path)
+                ed.open_audio(path, named=info)
                 ed.audio_url = info["url"]
                 ed.notify(f"opened the host's song, “{what}”")
                 self.song_state = "here"
@@ -663,7 +663,9 @@ class Controller(QObject):
                     f"{'later' if late > 0 else 'earlier'} than the host's")
             if out:
                 url = getattr(ed, "audio_url", "")
-                ed.open_audio(out)
+                named = {"title": ed.player.title(),
+                         "artist": ed.player.artist()}
+                ed.open_audio(out, named=named)
                 ed.audio_url = url          # still the host's song
                 log(f"{said}; lined it up ({out})")
                 ed.notify(f"{said} — lined it up, so your times match theirs")

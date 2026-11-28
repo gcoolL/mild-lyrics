@@ -40,6 +40,7 @@ MENU_ROWS = [
     ("Stop",               "listen_stop",  "action", None),
     ("Voice chat",         "listen_voice", "action", None),
     ("Microphone",         "listen_mic",   "action", None),
+    ("Listeners can add songs", "home_guests", "choice", ["off", "ask", "add"]),
     ("Show on screen",     "listen_badge", "bool",   None),
     ("Voice volume",       "voice_volume", "num",    (0.0, 2.0, 0.1, "{:.1f}×")),
     ("Microphone sensitivity", "voice_sense", "choice", ["low", "normal", "high"]),
@@ -82,6 +83,11 @@ LEFT_KEEP = 32            # rooms left by hand, remembered so a link to one asks
 UPCOMING = 7              # the sharer's next songs sent along, at most (fetch ahead's own most)
 QUEUE_GAP = 3.0           # a change to the queue alone is sent this long after the last send
 STATE_MAX = 1024          # the Worker's limit on one sealed state (worker.js): fuller is dropped
+ASK_MAX = 400             # the Worker's limit on one sealed suggestion from a listener
+ASK_GAP = 6.0             # seconds between two suggestions from one listener (the Worker closes at 5)
+ANSWER_SHOWN = 5.0        # seconds a listener sees "accepted" / "rejected"
+ASKS_HELD = 8             # suggestions a sharer holds unanswered; more are dropped
+ASKS_A_MINUTE = 10        # ...and takes at all
 CUT = 80                  # a queued song sent by name: title and artist cut to this many characters
 ART_MAX = 300             # a cover address longer than this is left out of the state
 ISRC = re.compile(r"[A-Z]{2}[A-Z0-9]{3}\d{7}")
@@ -89,36 +95,37 @@ SPOTIFY_ID = re.compile(r"[A-Za-z0-9]{22}")
 
 
 # ------------------------------------------------------------------ crypto
-def _derive(secret: bytes, what: bytes, n: int) -> bytes:
-    return hashlib.blake2b(key=secret, digest_size=n, person=b"ml-listen-" + what).digest()
+def _derive(secret: bytes, what: bytes, n: int, kind: bytes = b"listen") -> bytes:
+    # kind: b"listen" for listen along and the remote; b"connect" for connect.py's paired devices.
+    return hashlib.blake2b(key=secret, digest_size=n, person=b"ml-" + kind + b"-" + what).digest()
 
 
-def room_of(secret: bytes) -> str:
-    return _derive(secret, b"room", 16).hex()
+def room_of(secret: bytes, kind: bytes = b"listen") -> str:
+    return _derive(secret, b"room", 16, kind).hex()
 
 
-def seal(secret: bytes, data: bytes) -> bytes:
+def seal(secret: bytes, data: bytes, kind: bytes = b"listen") -> bytes:
     """nonce | data under a BLAKE2b keystream | BLAKE2b tag (encrypt-then-MAC)."""
     nonce = os.urandom(16)
-    body = bytes(a ^ b for a, b in zip(data, _stream(secret, nonce, len(data))))
-    tag = hashlib.blake2b(nonce + body, key=_derive(secret, b"mac", 32),
+    body = bytes(a ^ b for a, b in zip(data, _stream(secret, nonce, len(data), kind)))
+    tag = hashlib.blake2b(nonce + body, key=_derive(secret, b"mac", 32, kind),
                           digest_size=16).digest()
     return nonce + body + tag
 
 
-def unseal(secret: bytes, blob: bytes) -> bytes | None:
+def unseal(secret: bytes, blob: bytes, kind: bytes = b"listen") -> bytes | None:
     if len(blob) < 32:
         return None
     nonce, body, tag = blob[:16], blob[16:-16], blob[-16:]
-    want = hashlib.blake2b(nonce + body, key=_derive(secret, b"mac", 32),
+    want = hashlib.blake2b(nonce + body, key=_derive(secret, b"mac", 32, kind),
                            digest_size=16).digest()
     if not hmac.compare_digest(tag, want):
         return None
-    return bytes(a ^ b for a, b in zip(body, _stream(secret, nonce, len(body))))
+    return bytes(a ^ b for a, b in zip(body, _stream(secret, nonce, len(body), kind)))
 
 
-def _stream(secret: bytes, nonce: bytes, n: int) -> bytes:
-    key = _derive(secret, b"enc", 32)
+def _stream(secret: bytes, nonce: bytes, n: int, kind: bytes = b"listen") -> bytes:
+    key = _derive(secret, b"enc", 32, kind)
     out = b"".join(hashlib.blake2b(nonce + i.to_bytes(8, "big"), key=key).digest()
                    for i in range((n + 63) // 64))
     return out[:n]
@@ -280,20 +287,27 @@ class Link(QObject):
     got = pyqtSignal(bytes)
     said = pyqtSignal(dict)          # the room's own text: n, gone
     failed = pyqtSignal(str)         # never opened, or gave up
+    clocked = pyqtSignal(float)      # a better server-minus-ours, from timed round trips
 
     def __init__(self, room: str, host_key: str = "", base: str = "",
-                 parent=None) -> None:
+                 parent=None, url: str = "") -> None:
         super().__init__(parent)
         if MISSING:
             raise RuntimeError(f"listen along needs {MISSING}")
-        self.url = (f"{(base or WORKER).rstrip('/')}/listen/{room}?"
-                    + (f"as=host&k={host_key}" if host_key else "as=hear"))
+        # url: another room on the Worker (connect.py's), with the same greeting and clock.
+        self.url = url or (f"{(base or WORKER).rstrip('/')}/listen/{room}?"
+                           + (f"as=host&k={host_key}" if host_key else "as=hear"))
         self.ws = None
         self.up = False
         self.closed = False
         self.opened_once = False
         self.tries = 0
         self.sent = 0
+        self.asks = False               # this Worker passes a listener's suggestion on to the sharer
+        self.ctl = False                # ...and has the phone remote (remote.py)
+        self.clock = False              # ...and answers "t" with its time (time_room)
+        self._asked: list[float] = []   # when each unanswered "t" went
+        self._trips: list[tuple[float, float]] = []    # (round trip, offset), newest last
         self._wait = QTimer(self, singleShot=True, timeout=self._late)
         self._ping = QTimer(self, timeout=self._pinged)
         self._open()
@@ -327,12 +341,35 @@ class Link(QObject):
             if not isinstance(now, (int, float)):
                 return
             self.up, self.opened_once, self.tries = True, True, 0
+            self.asks = msg.get("ask") is True
+            self.ctl = msg.get("ctl") is True
+            self.clock = msg.get("clock") is True
+            self._asked, self._trips = [], []
             self._wait.stop()
             self._ping.start(PING_MS)
             self.ready.emit(now / 1000.0 - time.time())
             self.said.emit(msg)
+        elif msg.get("t") == "now":
+            self._timed(msg.get("now"))
         else:
             self.said.emit(msg)
+
+    def time_room(self) -> bool:
+        """Ask the room its time; the answer comes back on clocked."""
+        if self.ws is None or not self.up or not self.clock:
+            return False
+        self._asked.append(time.time())
+        self.ws.sendTextMessage("t")
+        return True
+
+    def _timed(self, now) -> None:
+        """The room's time was stamped as the ask arrived: half the round trip
+        ago, as well as a round trip can say. The shortest of the last few wins."""
+        if not self._asked or not isinstance(now, (int, float)):
+            return
+        sent, back = self._asked.pop(0), time.time()
+        self._trips = (self._trips + [(back - sent, now / 1000.0 - (sent + back) / 2.0)])[-8:]
+        self.clocked.emit(min(self._trips)[1])
 
     def _dropped(self, ws) -> None:
         if ws is not self.ws or self.closed:
@@ -441,6 +478,7 @@ class ListenAlong(QObject):
         self.link: Link | None = None
         self.offset = 0.0
         self.heard = 0             # listeners, as the room counts them
+        self.on_first = None       # () -> None: the first listener came in
         self.error = ("", "")      # (role it ended, why): shown until the next try
         self.timer = QTimer(self, timeout=self._tick)
         # sharing
@@ -468,6 +506,10 @@ class ListenAlong(QObject):
         self._warned = ""
         self._act_after = 0.0              # a joiner's first states may be stale
         self._held_at = 0.0                # when a skip was last refused (holds)
+        self._sugg_at = 0.0                # listening: when a song was last suggested
+        self._asked: deque = deque(maxlen=ASKS_HELD)   # listening: titles suggested, awaiting an answer
+        self._suggs: deque = deque()       # sharing: suggestions waiting for an answer
+        self._sugg_times: deque = deque(maxlen=ASKS_A_MINUTE)
         self._end_armed = ""               # our tid whose end pause is set (_arm_end)
         # sharing by itself, for the Discord button (keep_auto)
         self.auto = False
@@ -506,6 +548,11 @@ class ListenAlong(QObject):
             return self.voice.mic_said()
         return "run"
 
+    def binds(self) -> bool:
+        """Whether the room ties this player down (one clock, no stations): listening,
+        or sharing with somebody there. Sharing to nobody yet binds nothing."""
+        return self.role == "hear" or (self.role == "host" and self.heard > 0)
+
     def badge(self) -> tuple[str, bool] | None:
         """(text, live) for the main view's badge, or None to draw nothing:
         sharing shows only once somebody listens."""
@@ -530,8 +577,11 @@ class ListenAlong(QObject):
             return self.voice.mic_look()
         return "Stop", not self.role
 
-    def toast(self, text: str) -> None:
-        self.view.toast(text)
+    def toast(self, text: str, secs: float | None = None) -> None:
+        if secs is None:
+            self.view.toast(text)
+        else:
+            self.view.toast(text, secs)
         self._changed()
 
     def _changed(self) -> None:
@@ -540,6 +590,8 @@ class ListenAlong(QObject):
         update = getattr(self.view, "update", None)
         if update is not None:
             update()
+        if self.role and getattr(self.view, "play_speed", 1.0) != 1.0:
+            self.view.set_speed(1.0)        # a room has one clock: no speed but 1x in it
 
     # ------------------------------------------------------------ actions
     def keep_auto(self, want: bool) -> None:
@@ -612,6 +664,11 @@ class ListenAlong(QObject):
             self._left(room_of(self.secret))
         self.voice.stop(quiet=True)
         self.voice.offered = ""
+        self._suggs.clear()
+        nd = getattr(self.view, "nudge", None)
+        if nd is not None and nd.get("from") == "listen":
+            self.view.nudge = None             # its answer has no share to go to now
+            self.view.update()
         if self.role == "host" and self.link is not None and self.link.up \
                 and self.heard:
             self._send({"end": True})
@@ -833,6 +890,8 @@ class ListenAlong(QObject):
             if n > self.heard:
                 self.toast(f"{n} listening along")
                 self._last = None      # nothing is sent to nobody: send it now
+                if not self.heard and self.on_first is not None:
+                    self.on_first()    # what was free alone (speed, a station) is put right
             self.heard = n
             self._changed()
             self._tick()
@@ -867,6 +926,8 @@ class ListenAlong(QObject):
             out["art"] = art                     # the listener's own player has no other cover for it
         if self.voice.v is not None and self.voice.room:
             out["vc"] = self.voice.room          # the voice room; its key is the secret's
+        if self.guests() != "off" and self.link is not None and self.link.asks:
+            out["g"] = 1                         # listeners may suggest songs
         cur = self._own_track()
         if cur and st["tid"]:
             out.update({k: str(cur.get(k) or "") for k in ("yt", "isrc", "album") if cur.get(k)})
@@ -985,7 +1046,111 @@ class ListenAlong(QObject):
             self._send(st)
 
     # --------------------------------------------------------- listening
+    # ------------------------------------------------------------- suggestions
+    def guests(self) -> str:
+        """off, ask or add: what the sharer does with a listener's suggestion."""
+        g = getattr(self.view, "home_guests", "off")
+        return g if g in ("ask", "add") else "off"
+
+    def can_suggest(self) -> bool:
+        """Listening, to a sharer who takes suggestions, through a room that passes them on."""
+        return bool(self.role == "hear" and self.link is not None and self.link.up and self.link.asks
+                    and self.want and self.want.get("g"))
+
+    def suggest(self, item: dict) -> bool:
+        """Send the sharer a song to queue. Sealed like a state, so the room cannot read it."""
+        if not self.can_suggest():
+            return False
+        now = time.monotonic()
+        if now - self._sugg_at < ASK_GAP:
+            self.toast("one suggestion at a time — try again in a moment")
+            return False
+        title = str(item.get("name") or item.get("title") or "")
+        artist = str(item.get("sub") or item.get("artist") or "")
+        uri = str(item.get("uri") or "")
+        sp = uri.rsplit(":", 1)[-1] if uri.startswith("spotify:track:") else str(item.get("spotify") or "")
+        isrc = str(item.get("isrc") or "").upper()
+        e = {"t": _drop_feat(title, artist)[:CUT], "a": artist[:CUT],
+             "l": round(float(item.get("ms") or 0) / 1000.0, 1)}
+        if ISRC.fullmatch(isrc):
+            e["i"] = isrc
+        if SPOTIFY_ID.fullmatch(sp):
+            e["s"] = sp
+        if not e["t"]:
+            return False
+        blob = seal(self.secret, _compact({"v": 1, "ask": e}))
+        if len(blob) > ASK_MAX or not self.link.send(blob):
+            return False
+        self._sugg_at = now
+        self._asked.append(e["t"])
+        self.toast(f"suggested “{e['t']}” to the sharer")
+        return True
+
+    def _suggested(self, blob: bytes) -> None:
+        """Sharing: a listener's suggestion arrived. Checked, then queued or asked about."""
+        mode = self.guests()
+        raw = unseal(self.secret, blob) if mode != "off" and len(blob) <= ASK_MAX else None
+        try:
+            e = (json.loads(raw) or {}).get("ask") if raw else None
+        except (ValueError, AttributeError):
+            e = None
+        if not isinstance(e, dict) or not isinstance(e.get("t"), str) or not e["t"].strip():
+            return
+        now = time.monotonic()
+        if (len(self._sugg_times) == ASKS_A_MINUTE and now - self._sugg_times[0] < 60.0) \
+                or len(self._suggs) >= ASKS_HELD:
+            return                              # more than a room of friends sends: dropped, unsaid
+        self._sugg_times.append(now)
+        item = {"kind": "track", "name": e["t"].strip()[:CUT], "sub": str(e.get("a") or "")[:CUT],
+                "ms": int(max(0.0, min(7200.0, float(e.get("l") or 0) if isinstance(e.get("l"), (int, float)) else 0.0))
+                          * 1000), "guest": True}
+        if isinstance(e.get("i"), str) and ISRC.fullmatch(e["i"]):
+            item["isrc"] = e["i"]
+        if isinstance(e.get("s"), str) and SPOTIFY_ID.fullmatch(e["s"]):
+            item["uri"] = "spotify:track:" + e["s"]
+        if mode == "add":
+            self._take_suggestion(item)
+        else:
+            self._suggs.append(item)
+            self._ask_next()
+
+    def _take_suggestion(self, item: dict) -> None:
+        home = getattr(self.view, "homep", None)
+        if home is None or not home().queue_guest(item):
+            self.toast(f"a listener suggested “{item['name']}” — it could not be queued here")
+            self._answer(item, False)
+            return
+        self.toast(f"a listener added “{item['name']}”")
+        self._answer(item, True)
+        self._last = None                       # the queue changed: the room hears it
+
+    def _answer(self, item: dict, ok: bool) -> None:
+        """Tell the room what became of a suggestion; only the listener who sent it shows it.
+        Not a state: past _send, so it never becomes _last or the room's kept state."""
+        if self.role != "host" or self.link is None:
+            return
+        body = _compact({"v": 1, "ans": {"t": item["name"], "ok": bool(ok)}})
+        body += b" " * max(0, STATE_MAX + 1 - 32 - len(body))   # past STATE_MAX: the room does not keep it as the state
+        self.link.send(seal(self.secret, body))
+
+    def _ask_next(self) -> None:
+        """One question at a time, in a corner card; the rest wait for its answer."""
+        corner = hasattr(self.view, "nudge_ask")
+        busy = getattr(self.view, "nudge" if corner else "dlg", None)
+        if not self._suggs or busy is not None or self.role != "host":
+            return
+        item = self._suggs.popleft()
+        who = f"{item['name']} — {item['sub']}" if item["sub"] else item["name"]
+        (self.view.nudge_ask if corner else self.view.ask)({
+            "from": "listen", "title": "A listener suggests a song", "body": [who],
+            "yes": "Add to queue", "no": "Not now",
+            "ok": lambda _d: (self._take_suggestion(item), QTimer.singleShot(0, self._ask_next)),
+            "cancel": lambda _d: (self._answer(item, False), QTimer.singleShot(0, self._ask_next))})
+
     def _got(self, blob: bytes) -> None:
+        if self.role == "host":
+            self._suggested(blob)
+            return
         if self.role != "hear":
             return
         raw = unseal(self.secret, blob)
@@ -1015,6 +1180,13 @@ class ListenAlong(QObject):
             self._changed()
         self._host_gone_at = 0.0
         self._gone_wait = HOST_WAIT
+        ans = st.get("ans")
+        if isinstance(ans, dict):
+            t = ans.get("t")
+            if isinstance(t, str) and t in self._asked:   # someone else's suggestion: not ours to show
+                self._asked.remove(t)
+                self.toast(f"“{t}” was {'accepted' if ans.get('ok') else 'rejected'}", ANSWER_SHOWN)
+            return
         if st.get("end"):
             self.stop(quiet=True)
             self.toast("the sharer stopped — listen along ended")

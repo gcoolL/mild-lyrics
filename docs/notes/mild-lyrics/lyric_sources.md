@@ -2,6 +2,14 @@
 
 Comments lifted out of `mild-lyrics/lyric_sources.py`. Docstrings stayed in the code, and so did tool directives (`noqa`, `pragma`, the shebang).
 
+## 2026-11-19 — a three-way blend named for a donor that lent nothing; look-alike letters; QQ untimed
+
+On Foreigner (LEDGER), "Apple+NetEase+Kugou" was listed word-by-word even though NetEase has nothing. Its only pressing (550772034, LEDGER EP) is `uncollected`, with no lrc or yrc, and the cloudsearch API lists no other pressing. `_blend` put the filler's borrowed lines into the lead donor's list, and the start and end checks then credited them to "qq" (the lead donor) rather than "spare". The blend's `_via` named NetEase for Kugou's words. Those checks now credit "spare" for borrowed lines. `_blended` also drops a three-way whose words did not come from both donors (`_both_used`), because that is just the two-way blend under the wrong name.
+
+The Kugou, QQ and Kuwo copies of that song are one text salted with Greek look-alike letters ("Τhe", "knοw", "Ηeavens"), so 5 of 53 lines did not match Apple's words. `_or_native` (QQ, NetEase, Kugou, Kuwo) now folds them with `_unlookalike`. It acts only on lines that are at least `LOOKALIKE_LATIN` (0.8) Latin and whose other letters all have a Latin twin, so real Greek and Russian lines are left alone. Apple+Kugou went from 48 to 52 of 53 lines timed.
+
+QQ answered that song with plain words and no QRC stamps. `_qq_plain` now keeps such a copy as a Static document, and `_qq` still prefers the first word-timed copy. QQ gains a "qq@u" Syncs entry. Tests: tests/test_blends.py, tests/test_qrc.py, tests/test_syncs.py.
+
 ## 2026-11-02 — a CJK answer against an English base, with no Spicy
 
 Loca (AL3JANDRO) showed QQ's word-timed lyrics for a Korean song also called Loca ("Na loca loca loca", then Hangul). Spicy had not been asked yet, because the Spotify id came 36s late (see stream_source.md, same date). The reference was a base in English. `other_song` judged mostly-CJK against mostly-Latin only against Spicy's text, so QQ passed with 0.005 of its word pairs shared.
@@ -5712,13 +5720,18 @@ Comments lifted out of `mild-lyrics/lyric_sources.py` on 2026-09-26; the line nu
 
 ### module level
 
-**line 4238** — before `UNISON_CREDIT = f"Lyrics from Unison ({UNISON_BASE})"`
+**`UNISON_CREDIT`, `UNISON_BY`, `UNISON_SITE`** (2026-11-11)
 
-> How Unison is to be named wherever its words are on screen: it asks
-> for its address alongside its name, and that is the whole of what it
-> asks for. Only the footer under the lyrics prints this -- see
-> lyrics_gui.credit_rows. The menus, the header and the toasts go on
-> saying "Unison", where a URL is noise rather than credit.
+> How Unison is to be named wherever its words are on screen, as one
+> footer row: "Lyrics from Unison • submitted by <name>". The first part
+> links to the song's page (`UNISON_SITE/song/<videoId>`, kept on the
+> document as `_unison_song`), the name to the submitter's page
+> (`UNISON_SITE/u/<displayName>`, kept as `_maker_url`). With no video id
+> the first part links to the site; with no submitter the row stops at
+> "Lyrics from Unison". The submitter is not repeated on a "Made by" row.
+> Only the footer prints this -- see lyrics_gui.credit_rows. The menus,
+> the header and the toasts go on saying "Unison". The API and the pages
+> are both on the betterlyrics.org host, the one Unison's docs give.
 
 **line 4249** — before `KRC_SLACK = 2.0`
 
@@ -8489,3 +8502,28 @@ Seven Nation Army was stored with Apple Music as `static` (2026-11-05 22:43, dur
 - **`_settled`: an untimed Apple answer (`kinds.bini == "static"`) stands one day (`STATIC_APPLE_STANDS`).** A source that answered with something is never in `missed`, so one bad walk was stored for good. Apple's own untimed songs cost one extra walk per day.
 
 Checked live: length 0 now gives `['USVT10300001']` from Apple and the word sync from lrc.red (also with the album code failing once); a "(Mixed)" title still gets its DJ-mix codes. test_lrcred_model 23, test_search_title_artist 5, test_sources_review 16, test_no_refetch 9, test_fault_cache 5, test_names 112, test_kuwo 29 and test_blends 194 are green.
+
+## 2026-11-14 — Musixmatch is removed
+
+Musixmatch is no longer a source. It rarely answered, and when it did its lyrics were worse than every other provider's. Gone with it: the fetcher (`from_musixmatch` and the `_mxm_*` helpers), its place as a blend base (`blend_base_mxm`, `_line_only`), its row in Sources and Syncs (`src_mxm`, `--src-mxm`, `--blend-base-mxm`), and `lrclib_first`, which only reordered it.
+
+- **Saved settings need no migration.** `carried` and the Syncs readers keep only names this build has, so `mxm` falls out of a saved order; `src_mxm` and `blend_base_mxm` are ignored.
+- **Stored answers are walked once more.** A record's `bases` and `names` no longer match, so `fallback` asks again the first time each song plays.
+- **Uncensoring asks LRCLIB, then Genius** (`UNMASK_FROM`).
+- **`clean_edit` lost its last question.** Musixmatch's explicit flag was the fallback for players that hand over no flag of their own (MPRIS, the Windows session). There, a clean cut is now recognised only by its title or album marker, so a clean recording with no marker can have its masks filled.
+- **`musixmatch-token.json`** is no longer written or listed by doctor; Forget credentials still deletes one left by an older version.
+
+Sections above that describe Musixmatch are history.
+
+## 2026-11-23 Other players' kept Spotify ids; swaps that could not ask
+
+Hate CD (Steve Lacy) through Windows media (MusicBee) showed Apple Music with NetEase, while Spotify's own id
+`6L8E…` has Spicy's community syllable sync. The search by name picks the Apollo XXI copy `67DG…` (the same
+sync); with the album "Hate CD" it picks the single `4MWd…`, which has Apple's line sync only. The two are twins
+(same length), so `spicy_swap` recovers the sync when it can ask.
+- `Fetcher._spotify_id` kept a found id forever. An id kept before the search (1.2.2), or by a stream lookup
+  with the catalogue's album, was never looked at again. Now a kept id whose held doc is not a community sync is
+  searched once by name, and `s:<key>` in spotify-ids.json marks it checked. This matches stream_source's `SP_V` 6.
+- `spicy_swap` swallowed a refused twin search (look-ahead reserve) or twin fetch and returned the line sync as
+  final. A look-ahead then kept it as the pick. `misses` now collects what went unasked, and `_spicy_body` marks
+  such a look-ahead `flawed`, so the live load asks again.

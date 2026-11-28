@@ -227,3 +227,80 @@ Measured on 51 real songs (39 with held Spicy docs, 12 without an id). 25 of 39 
 DARE: Demon Days comes in two pressings, 244.999s (the community sync) and 244.306s (Apple's length, which is what is sent). The search rightly puts the 244.306 one first and lists the other under it. `spicy_swap` now finds twins the same way: `LS.spicy_twins` reads how the search groups releases, nearest length first within `TWIN_SLACK` (1s), from a search made this run or one asked by name as a look-ahead. It tries at most `TWIN_TRIES` (2) of them and keeps the result a week under `s:` keys in spicy-twins.json. `most_played_twin`, which scraped the artist page, is gone. Live: DARE now gets the community syllable sync from `4Hff…` in 0.77s (3 requests: search, own lyrics, twin lyrics). One caveat: that sync's first line is at 1.04s, while Apple's sync for the 244.306 pressing starts at 0.28s, and the two lengths differ by 0.69s. If the extra length is lead-in, the carried sync runs about 0.7s late on that cut. The heard-offset measurement corrects that for the program's own player (see heard_lyric_offset); a Spotify-played 2WEe keeps it uncorrected.
 
 Tests: test_spotify_id (rewritten for the search), test_spicy_search (replaces test_isrc_match), test_pasted_links' swap section.
+
+## 2026-11-08 SoundCloud links through the relay
+
+SoundCloud picks played as "Could not open file" ×4. Two causes:
+- `stream_relay.open_new` logged `relay-wait` with `round(age, 2)`, but `age` is None for any link
+  that isn't googlevideo; an open slower than 0.1s raised TypeError and the relay answered 502.
+  This came in with the 11-03 young-link 403 wait.
+- SoundCloud's audio is fMP4 HLS signed by CloudFront: the playlist's Policy has `DateLessThan` about
+  5 min after the link is made, and its segments about 2 h (the `expires=` query field). `_audio` gave the link a 1 h
+  life, so a link resolved ahead was handed out dead. `_policy_end` reads the Policy now, and
+  `known()` needs only 30 s of life on such a link (enough to open the playlist), not 300 s.
+A YouTube bot block no longer stops SoundCloud links from resolving.
+
+## 2026-11-28 — uploads picked by name, not length alone
+
+STARSET's unreleased songs (r e v e l a t 1 0 n s) were played as whatever
+fitted their length: "e n 1 g m a" as SoundCloud's "eggman", "p a p e r m a c h e"
+as "a-e-r-o-p-o-r-t", "a l w a y s y 0 u" as another STARSET song. Two faults:
+
+- `norm()` emptied names that are all brackets: "[aether]", "[hex]" and every
+  other interlude were one key, `|starset|41`, and one search for "STARSET".
+  Such a name now keeps its bracketed words.
+- `local_align.find` asked only the by-plays hits and Topic releases to name the
+  song; SoundCloud and plain YouTube hits passed on length. The audio search
+  now passes `named=True`: every hit's full title must contain the song's name,
+  and its uploader or title the artist's (samuw020's own "Aether" fitted
+  [aether]'s length). The fallback searches in `_candidates` follow the same
+  rule. The editor's search keeps length-only, where the user picks.
+
+A title in a script `GR.key` drops (kana, hangul) has no key, so it is still
+picked by length. `PICK_V` 8 picks every saved upload again once, with its
+cached link. Offline test: tests/test_named_pick.py.
+
+## 2026-11-28 — same-named twins told apart by a guest (`twin_cut`)
+
+Enemy has two 173s releases on YouTube Music named alike, `vxa8ShIm9yw` (solo,
+USUM72120989) and `IOrbP1OqNsg` (with JID, USUM72119916), and both rows credit
+JID, so no title or credit rule could separate them. A queue row carried the
+solo upload under JID's card: JID's video and JID's lyrics over the solo bridge.
+Told apart by sound (the two differ only at 1:45–2:15) and by ISRC.
+
+`twin_cut` reads Deezer's twins (same name, lead, length to 2s) whole, takes the
+names that alone set two of them apart (Riot's re-issue credits JID without
+Arcane/League of Legends: that pair is noise), and plays the twin whose credits
+match the ask, through `isrc_release` (YouTube Music's ISRC search finds each
+cut exactly). Applied:
+
+- in `_candidates` when the release search keeps more than one row, both ways:
+  a solo ask gets the solo, a guest ask the guest's cut;
+- to an upload a row carried, only toward a guest the ask names, never away;
+  pasted links (`video` set) are left as pasted, so either cut stays playable
+  by its link;
+- to kept picks once each, on look-ahead resolves only (no delay at start).
+
+The answer is kept as `twin: {of, to, v}` per song key; `pick_of`/`yt_of` follow
+it, since the queue keeps the carried upload. `TWIN_V` re-checks them all.
+
+## The app's own yt-dlp (2026-11-28)
+
+Just Like Fire's YouTube Music release (iM_kZ930uic) played in a browser, but the installed
+yt-dlp 2026.10.26 said "This video is not available": its JavaScript challenge solver failed
+on YouTube's new player (b485e332). 2026.11.23 played it. Users can't be expected to update a
+system package, so `ytdlp_fresh.py` keeps a copy under the cache (`yt-dlp/<version>/`):
+yt-dlp's pure wheel plus the yt-dlp-ejs version it pins, checked against PyPI's sha256. It
+looks every 12h when update checks are on. The copy goes on `sys.path` at start only when it
+is newer than the installed one; `local_align.ytdlp()` gives child processes the same copy.
+It still needs a JavaScript runtime (deno, node, bun) on the machine for the challenges.
+
+When every release candidate fails, the resolver goes on to the wider search. That pick is
+saved as `spare`: the release is tried first again on every resolve, so a fixed yt-dlp moves
+the song back to the official upload.
+
+Checked on a Windows laptop with no deno, node or bun (yt-dlp 2026.10.21): the old setup said
+"not available"; the app fetched yt-dlp 2026.11.23 (2.6s) and deno 2.9.8 (7.2s), and the song
+played with deno solving the challenges. The new yt-dlp also played it with every runtime turned
+off, using the player clients that need no JavaScript. So for this song the yt-dlp version was the
+fix, and deno covers the uploads those clients can't play.

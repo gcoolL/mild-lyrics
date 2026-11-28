@@ -62,3 +62,32 @@ the editor's `position()` while Qt reports pitch compensation; the setting's
 off turns it off too. Mild Lyrics' own player always plays at 1.
 
 Confirmed by ear the same day: taps at 1x and below land on the spectrogram.
+
+## 2026-11-26: lossless files read later
+
+Words in the editor showed after the voice on a fetched WAV. The same
+null-sink bench (Qt position minus the sound reaching the sink, median):
+
+| source | from play | after a seek |
+|---|---|---|
+| WAV 44.1k | −6 ms | −7 ms |
+| WAV 48k | +3 ms | +2 ms |
+| FLAC | −6 ms | −9 ms |
+| m4a (AAC) | +28 ms | +40 ms |
+| MP3 | +22 ms | +34 ms |
+| Opus | +17 ms | +39 ms |
+
+The output delay was tuned on lossy sources, where Qt leads. Lossless ones
+have no such lead, so taking the full delay off put the words ~30 ms late,
+and every editor fetch is a WAV. `for_source()` takes `LOSSLESS_GAP` (30 ms)
+less off for lossless extensions, in both players. Unconfirmed by ear.
+
+## 2026-11-27: the editor's share takes the own-player offset
+
+A document shared from the editor while the editor's own audio played was
+drawn under the followed player's standing offset (`spotify@<output>`, 0),
+not the one set for our own player on that output (`mild lyrics@<output>`,
+−0.15 on the G435). The same file pushed under Spotify's clock looked right
+because Spotify reads ~140 ms ahead of its sound, about that same lead.
+`track_offset()` now returns `editor_offset()` while `_editor_drives()`.
+Display only: the editor's saved times and its own preview are unchanged.

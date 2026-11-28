@@ -927,12 +927,28 @@ def _queue(raw) -> tuple | None:
 def players() -> dict[str, dict]:
     """Every running plugin's player still speaking: "plugin:<id>" -> reading."""
     now = time.perf_counter()
-    return {f"plugin:{p.id}": p.player for p in list(_PLUGINS.values())
-            if p.running and p.player and now - p.player["at"] < PLAYER_STALE}
+    out = {f"plugin:{p.id}": p.player for p in list(_PLUGINS.values())
+           if p.running and p.player and now - p.player["at"] < PLAYER_STALE}
+    for who, (read, _cmd) in list(VIRTUAL.items()):
+        try:
+            got = read()
+        except Exception:                                   # noqa: BLE001
+            got = None
+        if got:
+            out[who] = got
+    return out
+
+
+# Players that are not plugins but are read and driven the same way: who -> (reading(),
+# command(name, value)). connect.py's "plugin:connect", the paired device that plays.
+VIRTUAL: dict[str, tuple] = {}
 
 
 def player_command(who: str, name: str, value=None) -> None:
     """Pass the window's PlayPause/Next/Previous/seek/volume to a plugin's player."""
+    if who in VIRTUAL:
+        VIRTUAL[who][1](name, value)
+        return
     p = _PLUGINS.get(str(who).partition("plugin:")[2])
     if p is None or not p.running or not p.player:
         raise RuntimeError(f"{who} is not playing")

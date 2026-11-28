@@ -98,6 +98,7 @@ JS_ALBUM = "(async () => { try {" + _PRE + r"""
   const a = ((r.data || {}).albumUnion) || {};
   if (!a.uri) return null;
   const ar = ((a.artists || {}).items || []).map(y => ({name: (y.profile || {}).name || "", uri: y.uri || ""}));
+  const pre = !!((a.preReleaseEndDateTime || {}).isoString);
   const tracks = [];
   for (const x of (((a.tracksV2 || a.tracks || {}).items) || [])) {
     const t = x.track || ((x.trackV2 || {}).data) || x || {};
@@ -105,7 +106,9 @@ JS_ALBUM = "(async () => { try {" + _PRE + r"""
     const ta = ((t.artists || {}).items || []).map(y => ({name: (y.profile || {}).name || "", uri: y.uri || ""}));
     tracks.push({uri: t.uri, name: t.name || "", artists: ta, sub: ta.map(y => y.name).join(", "),
       ms: ((t.duration || {}).totalMilliseconds) || 0, plays: Number(t.playcount || 0) || 0,
-      album: a.name || "", album_uri: a.uri, art: img(a.coverArt)});
+      album: a.name || "", album_uri: a.uri, art: img(a.coverArt),
+      disc: Number(t.discNumber || 0) || 0, no: Number(t.trackNumber || 0) || 0,
+      locked: pre && (t.playability || {}).playable === false});
   }
   return {uri: a.uri, name: a.name || "", year: (((a.date || {}).isoString) || "").slice(0, 4),
     type: (a.type || "album").toLowerCase(), label: a.label || "", art: img(a.coverArt),

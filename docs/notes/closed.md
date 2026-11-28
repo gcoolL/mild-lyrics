@@ -6,6 +6,55 @@ the part still open. Each is copied here word for word as it stood when it
 came off, so a suspect that was cleared is not chased again. File names and
 line numbers in them are as they were on that day.
 
+## Taken off 2026-11-28
+
+### Sing: what is not known yet (as it stood)
+
+Trimmed: Sing has been used on Linux and Windows and works there. Crossfade and gapless with Sing on
+were built the same day (sing.md). What is still open is on TODO.md.
+
+#### The entry
+
+Built 2026-11-15 (`docs/notes/mild-lyrics/sing.md`). Open:
+
+  * not heard in the real player: whether the window's work ever starves
+    the feed thread into a gap (120 ms queued), and how the model's band
+    sounds across a week of ordinary songs;
+  * Windows and macOS untried: QAudioSink from a QThread, the mapped file
+    still open when its song finishes, and no GPU path but CUDA;
+  * a first-heard stream sings once it has been kept (2 s in, then the
+    download); reading the link itself would close that;
+  * the first 0.8-1.1 s of a song never split before plays with its vocal;
+  * other speeds than 1x and casting play the song whole; no crossfade or
+    gapless while Sing is on;
+  * the pill over the lyrics and the K key are checked offscreen only; the
+    home page's own now-playing bar has no Sing control.
+
+### The 2026-11-16 batch: what is not known yet
+
+All eleven used by a person since; off the list.
+
+#### The entry
+
+Eleven features built 2026-11-16 (notes: `line_loop.md`, `home_page.md`
+(rediscover shelves, earlier queues), `line_feed.md`, `overlay_page.md`,
+`credits.md`, `smart_fade.md`, `radio.md`, `video_export.md`,
+`lyric_game.md`, `pitch_score.md`). All tested offscreen; none used by a
+person yet. Open, by what each needs:
+
+  * heard: smart fade lengths (judged from numbers only), a radio station
+    through Qt's player (codecs through the relay, join time), the line
+    loop against Spotify's late seeks;
+  * a microphone: pitch scoring has never had a real one;
+  * outside programs: the overlay in OBS, `--pipe` in waybar/polybar, a
+    watched exported video;
+  * Windows and macOS: the status-bar socket (a named pipe there), the
+    radio relay, the exporter's process;
+  * built 2026-11-21, never used by a person: romanised typing in lyric
+    games (Japanese, Chinese, Korean lines typed on their romanisation), the
+    music video behind an exported video (only once its song-clock file is
+    built), smart fades starting past the next song's leading silence.
+
 ## Taken off 2026-10-30
 
 ### The changelog drops everything after a stray tag

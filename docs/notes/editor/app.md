@@ -2,6 +2,16 @@
 
 Comments lifted out of `editor/app.py`. Docstrings stayed in the code, and so did tool directives (`noqa`, `pragma`, the shebang).
 
+## 2026-11-09 — replace beside find (`ops.replace_in`, `Editor.replace_one`)
+
+Ctrl+H (or the bar's Replace… button) adds a "Replace with" row under the find bar. A hit is still a ROW: Replace rewrites every match in the row shown and steps to the next row, Replace all does every row in one undo step. Only the text is rewritten; a row found by its reading alone is left, and says so. An empty replacement removes the words, and a row left empty goes as `delete_syllables` takes it.
+
+Matching is the find bar's fold (`ops.fold_map` keeps where each folded character came from, so the span is cut out of the real text). Punctuation the query starts or ends with is swallowed where the text has it, so "Hello, world!" → "Goodbye, moon?" does not leave "?!". A query of punctuation alone (’ → ', ... → …) has nothing left after the fold, so find and replace both take it as written.
+
+Times (`ops._replace_span`): words outside the match are never touched. When the match and its replacement have the same number of words, each new word sits on the old word's time: over the same syllable cuts when it is still much the same word (difflib ratio ≥ 0.6, `_share`), else as one syllable over the word's span. With a different word count, as `rewrite_line`: words still spelled the same keep their times and new ones are untimed. A changed syllable loses its own reading; the line's is left, and auto-romanise fills the rows afterwards.
+
+Ctrl+Enter is not Replace all: it is the default key of "Split the line here", and the shortcut wins over the field.
+
 ## 2026-10-19 — in the media controls while timing a file (`editor/mpris.py`)
 
 While a local audio file is open the editor is on the session bus as org.mpris.MediaPlayer2.ttml_editor, "TTML Editor" (DesktopEntry ttml-editor): title/artist as `_audio_meta` finds them, play/pause, seek, volume, the playback rate. It is `mpris_player.Mpris` with an adapter shaped like the player's LocalPlayer; `Mpris` now takes a name/identity/desktop, `skips=False` (no Next/Previous), reports `Rate`, and says `Seeked` when the position jumps inside the app (a line click). The player never follows that name (`mpris_player.OWN`). Not published offscreen or with MILD_NO_MPRIS=1. Checked on a `dbus-run-session` bus driven from a second process.
@@ -1483,3 +1493,246 @@ With Split after hyphens on, `take_doc` and `open_lyric` cut every import's unti
 ## Tap lag test: built and removed (2026-10-26)
 
 A Settings ▸ Timing button had you tap along to clicks played through the editor's own output, and set Tap lag from the median lateness. It measured key taps placed 70/131/−19/86ms late to within 1ms. In use it gave a different answer every run, and it was taken out. Tapping to a metronome tends to land ahead of it, by more when the clicks are hard to hear, and a metronome is not a singer. Tap lag stays a number set by hand.
+
+## Tap snap to vocal attacks (2026-11-24)
+
+`Editor._tap_snap`, Settings ▸ Timing ▸ "Snap taps to vocal attacks" (off by
+default) and "Attack snap reach" (80 ms). With the vocal view loaded, F and G
+move the tapped time onto the nearest `VocalMap.marks()["starts"]` within
+reach; H may also take an activity exit (`"ends"`). An end never lands within
+20 ms after its own start. Out of reach, the tap stays where it was, and the
+status line says how far a snapped tap moved.
+
+Unlike the drag snap that was taken out (see `waveform`, `ops.consistency`),
+this one has a claimant: the syllable under the cursor at the moment of the
+key, so the "which syllable owns this mark" question `ops.claims` exists for
+does not arise. What it does not fix is the repeat scatter `consistency`
+measured -- a mark the vocal misses on one delivery leaves that tap unsnapped.
+The house bias (`ops.vocal_bias`, about -0.03 s on the measured file) is not
+applied: a snapped tap lands on the attack itself.
+
+Toggled by `snap_taps` (V by default) or Vocal ▸ Snap taps, both writing
+`tap_attack_snap`. Ad-lib voices (voice > 0) are left out unless
+`tap_attack_adlibs`: a backing vocal under the lead seldom makes an attack of
+its own in the separated stem, so a tap there would be pulled onto the lead's.
+
+## Tap snap: bounds, strength and hiss (2026-11-26)
+
+Three faults in the 11-24 snap: syllables crammed together, taps moved far
+for no reason, and s-led syllables put on the vowel. The picking moved into
+`ops.snap_tap` (pure, tested in `test_tap_snap`); `Editor._tap_snap` gathers
+the bounds and hands it `VocalMap.strengths()` and, for syllables
+`syllables.hiss_led` accepts, `VocalMap.hiss_start`.
+
+Measured on 150 demucs vocals with Apple TTMLs (`memory/bench/tapsnap`:
+`build.py` caches, `score.py` scores, `hiss.py` per letter, `e2e.py` runs
+the real Editor offscreen). Taps are Apple's starts plus Gaussian jitter;
+"worse"/"better" = the snap moved the tap over 30 ms further from / over
+10 ms nearer to Apple's start. Not hiss-led syllables:
+
+    jitter   old 80 ms nearest     new                none
+    20 ms    27.2% / 8.2%   26ms   5.0% / 4.9%  16ms  13ms
+    35 ms    23.8% / 15.6%  33ms   4.6% / 8.5%  25ms  24ms
+    50 ms    22.2% / 19.9%  40ms   4.5% / 10.8% 34ms  34ms
+
+So the old snap was net harmful at every jitter. No setting beats a careful
+tapper's median against Apple: at 7+ marks a second the stem's attacks are
+no more exact than a 20 ms tap. What is left is help for loose taps that
+does not hurt careful ones. Reach is the knob that matters (50 ms: 10.1% /
+5.6% at 20 ms jitter; 40 ms: 4.8% / 4.7%), so the default is now 40 ms.
+The weight of a weak mark, the contest margin and a strength floor moved
+help and harm together and stayed at their first values (no floor).
+
+- **Bounds.** A start stays `SNAP_GAP` (60 ms) after the timed syllable
+  before it in its voice (the line before's last, for a first word) and
+  before the timed one after it; an end, 60 ms after its own start (was
+  20). A tap that lands behind the bound is held at it ("kept clear"): one
+  syllable snapped later followed by a jittered-early tap had put two
+  starts out of order. Crowding (under 60 ms where the truth had 100+):
+  old 1.4-3.9%, unsnapped 0.1-2.6%, now 0.0%.
+- **Strength.** Entrances 1, flux attacks their onset peak, notes 0.25.
+  A note is only taken when no other mark is in reach. Cost
+  `distance/reach + 0.5·(1 − strength)`; a runner-up within 0.15 leaves
+  the tap alone ("contested", 0.1-0.3% of taps); within 15 ms of the
+  winner the tap is already on it.
+- **Hiss.** The mel stops at 7.6 kHz, so a sibilant has no flux attack and
+  the mark sits on the vowel. `hiss_start` reads the picture's 5-12 kHz rows
+  (on when 1.5 nats over a 1.2 s running median and above the band's 40th
+  percentile) and walks back from the attack, through dips up to 10 ms, to
+  where the run began. Under 30 ms is a click; a run reaching back 250 ms,
+  or past the previous start + gap, is not one consonant and is ignored.
+  Reach is measured to the nearer of the hiss start and the attack, so a
+  tap on the s and a tap on the vowel both land on the s.
+
+Per lead letter, hiss found before the attack at Apple's start (median lead):
+
+    s 51% 115 ms   ch 49% 62 ms   sh 48% 90 ms   st 37% 95 ms   f 35% 80 ms
+    h 19% 60 ms    vowels and m/n/l/r/w/b 9-19%   t 41% 30 ms   j 31% 35 ms
+
+h finds no more than vowel-led syllables do, so it is not hiss-led; t and j
+already sit within ~30 ms of their attack. The 9-19% stray finds on vowels
+(mostly the previous word's final s) are why the letters gate the look-back.
+`hiss_led`: s/ß/z/ç/š/ž, ps, ph, ch, tch, ts, soft c, f, x; j in es/fr/pt;
+v in nl/de/af; g in nl. Kana: the s/z rows, ひ, ふ, つ, ち. Other scripts go
+by the syllable's romaji. The Dutch and Spanish letters are not measured
+(the corpus is English). On Apple's starts, hiss snaps land a median 47 ms
+earlier: Apple's s-led starts sit between the hiss and the vowel.
+
+## Tap snap: attack confidence (2026-11-26)
+
+`VocalMap.confidence()` gives each start mark a 0..1 score: a logistic fit of
+"an Apple syllable start lies within 25 ms". Taps snap only to marks at or above
+the "Attack snap confidence" setting (`tap_attack_sure`, default 60%). Among the
+marks that pass, cost is weighed by confidence in place of `strengths()`.
+
+- The corpus was 200 demucs vocals with Apple TTMLs. Most of the audio is not on
+  the TTML's clock. `bench/tapsnap/align.py` finds each song's offset (±3 s), and
+  only the 55 songs with a clear peak (z ≥ 4) are used. The fit used the even
+  ones and every score below is on the odd ones. The earlier bench sections
+  above took a per-song median bias, and their absolute numbers are diluted.
+- Features: onset peak; prominence (peak minus the onset median over ±0.24 s);
+  vocal presence 20–60 ms after the mark; whether the mark is a pitch note.
+  AUC 0.73, against 0.68 for `strengths()`. Fourteen features (mel rise and
+  change, hiss rise, voicing, density, gaps) reached only 0.74.
+- The bottom 38% of marks hit a syllable start only 4% of the time, below
+  chance. They are what used to pull good taps away.
+- Even the surest marks sit a median 22 ms from Apple's start (IQR ±24 ms).
+  Refining their time on the 10 ms mel did not narrow this. The spread is the
+  convention, not the frame. A tap already inside about 20 ms cannot be improved.
+- A found hiss bypasses the floor. The vowel attack after an s is often a weak
+  mark, and without the bypass hiss snaps fell from 23% to 9%.
+
+Results, non-hiss syllables on held-out aligned songs, reach 40 ms. Worse
+means the snap moved the tap more than 30 ms further from Apple's start; better
+means it moved it more than 10 ms closer.
+
+| Tap jitter | Before (strengths): moved / worse / better | Floor 60%: moved / worse / better |
+|---|---|---|
+| 20 ms | 30% / 5.0% / 6.6% | 15% / 2.5% / 3.3% |
+| 35 ms | 30% / 4.2% / 10.9% | 15% / 1.9% / 5.9% |
+| 50 ms | 29% / 4.2% / 12.6% | 16% / 1.9% / 7.3% |
+
+At 70% the snap moves half as often again and stays this good. At 50% it moves
+more and does more harm. The hiss rate stays at 20–24% at every floor. Maps
+without an onset trace fall back to `strengths()` with no floor.
+
+## Tap snap: to the millisecond (2026-11-27)
+
+Every mark is a vocal-map frame (`audio.FRAME`, 20 ms) and every hiss start
+a picture column (5 ms), so snapped times sat on that grid in saved files
+(56.120, 56.200, 56.300...), where TTML holds milliseconds. `vocalmap.refine`
+now moves a snapped time to the steepest rise of the 4 ms log energy, read
+from the kept stem at 1 ms steps: from 25 ms before to 20 ms after an attack
+mark, or within 15/10 ms of a hiss start on the 5-12 kHz band. The result
+stays inside the snap's own bounds. A mixture-only view refines on the song.
+With no audio to read, the grid time stays.
+
+On the 55 aligned corpus songs (`bench/tapsnap/refine.py`), using marks over
+the 60% floor within 40 ms of an Apple start, not hiss-led (n = 4568):
+
+    grid     signed -1.0 ms   |err| median 17.0   mean 18.5
+    refined  signed -0.1 ms   |err| median 17.8   mean 19.3
+
+The "foot" of the rise (−5 ms) and the half-rise point were no better. Hiss
+starts move by under 1 ms against Apple. The refinement is neutral: it is
+there for precision in the file, not to get closer to Apple. In the real
+Editor offscreen (`e2e_refine.py`), 2 of 432 snapped starts were left on a
+20 ms multiple (chance), at about 0.2 ms per tap.
+
+## Tap snap on rap (2026-11-27)
+
+Truth here is six rap files timed by hand before the snap existed, each with
+its fetched audio separated into a map: RIP Roach, going down!, SNIPE, sick,
+Mockingbird and How Could You Leave Us. The last two were shifted 75 ms onto
+the audio's clock. The sung side is the held-out aligned Apple songs. Taps are
+truth plus Gaussian jitter. Scripts are in `bench/tapsnap` (`rapdetect`,
+`rapsim`, `gate2`, `bias`, `alignsnap`, `alignvs`).
+
+- **The 11-24 snap** (nearest mark of any strength within 80 ms) moved 87% of
+  taps on RIP Roach and made 21-24% worse. The current snap makes 3-5% worse.
+- **The stem does not resolve rap syllables.** Marks over the 60% floor sit
+  within 25 ms of only 15% of RIP Roach starts. Envelope dips and 2-4 kHz
+  rises found no more at a usable precision.
+- **Gates.** "No snap under 200 ms after the previous tap" and "a raw tap
+  behind the bound is left, not held" each removed harm and help alike, all
+  within ±1 ms of mean error. Not adopted.
+- **Bias.** Their starts sit 3-14 ms before the sure marks. Applying it, as a
+  constant or from the song's first third, changed nothing.
+- **Aligner.** Synchroniser word starts against the hand files had a median
+  error of 27-40 ms, with 15% over 150 ms on RIP Roach: no better than a tap.
+  As a which-attack prior (a mark only when the aligner agrees within 30-50
+  ms), harm halved and help went with it. Not built.
+- **Reach** is the one knob with a better balance. At 30 ms, with 20 ms
+  jitter: rap 2.4% worse / 2.5% better, sung 1.5% / 2.7%. At 40 ms: rap 5.3%
+  / 3.9%, sung 4.3% / 3.5%. At 50 ms jitter, 30 ms keeps most of the help
+  (rap 6.5% better against 8.9%).
+- With careful taps, no variant lowers the mean error: even sure marks sit
+  about 20 ms from a hand start. The snap is for consistency and for
+  loose taps, not for precision.
+- **Reach by confidence** (`confreach.py`; a mark reaches lo + (hi - lo) ×
+  its confidence over a floor, at 10→60, 10→80 or 10→100 ms) moved more taps,
+  and worse rose with better at every jitter. Above 0.7 the score stops
+  sorting: only 35-42% of those marks lie within 25 ms of a start (rap and
+  sung alike). `confidence()` reads 1.0 from p = 0.4 (`CONF_TOP`). Sure marks
+  lag the start of the syllable they fall in: on rap, 19 ms after a plosive,
+  39 after a vowel, 45 after m/n/l/r.
+
+## Tap snap: a sharper confidence, tried (2026-11-27)
+
+The training set is 13 songs timed by hand before the snap existed, 7 of them
+rap, with 6,320 marks inside the sung span. Each has its fetched audio
+separated on this machine. A mark counts as true when it lies within 25 ms of
+a hand start. Scripts are `bench/tapsnap/feats.py` and `fit.py`, scored
+leave-one-song-out.
+
+- The current `confidence()` scores AUC 0.723 (rap 0.664), and its top 10%
+  of marks are 42% true. Refitting its four features on these songs gives
+  0.713.
+- Seventeen features gave AUC 0.716 and a top 10% that is 45% true. The new
+  ones were presence before, entrance, local rank, gaps to the neighbouring
+  marks, 16th- and 8th-note phase (from `beats.for_song`), hiss rise,
+  sample-level steepness on the stem, low- and high-mel rise, voicing onset
+  and density. Boosted trees did worse (0.693). Beat phase alone scores AUC
+  0.55-0.57.
+- No fitted probability goes over about 0.45. Marks at 0.8+ are within 25 ms
+  42% of the time and within 50 ms 68%; the misses fall evenly before and
+  after the start (17% / 16%), and 25% are not near any start. This is
+  scatter, not an offset. So there is no top tier a longer reach could trust.
+- The m/n/l/r look-back is not built either. On these songs, sure attacks
+  lag the hand start by 16-25 ms whatever the first letter. Walking back
+  through the voicing (80-3000 Hz bands, 1-3 nats) did worse at every
+  setting. The 45 ms seen on the corpus was Apple's convention.
+
+## Tap snap: reach by confidence, refine kept on the mark's side (2026-11-27)
+
+Live taps on Illusion (lines 1-3, 37 taps) scattered about ±45 ms from clear
+attacks, wider than the 20-35 ms the simulations assumed. Most were left for
+being 41-48 ms out (reach 40) or within SNAP_SAME of a 20 ms mark (so never
+refined); two snaps were refined back onto the tap (refine's window reached
+25 ms before the mark); a late tap took the untimed next syllable's attack.
+
+- Reach grows with confidence: the set reach at the floor, SNAP_SURE_REACH
+  (1.75×) at 1.0; marks without a strength keep the set reach.
+- `snap_tap(place=)`: the pick is refined before SNAP_SAME and lo/hi are
+  judged, so "already on it" means the millisecond time.
+- `refine(side=tap)`: for a tap outside the mark's frame (≥15 ms), the search
+  keeps to the mark's half; a rise still climbing at that cut keeps the mark.
+- `open_next`: with the next syllable untimed, a sure attack passed over
+  between lo and the tap means the tap is late; attacks after it are left.
+
+Replayed on the Illusion taps every move matched the vocal spectrogram
+(flag onto its f at 5.229, a +47, known/ver/those onto their onsets, late
+"des" left). On the 13 own songs (taps = hand starts + 45 ms jitter): moved
+19% → 23%, better 5.1 → 7.5%, worse 5.9 → 7.8%, mean |err| 37.5 → 37.3 ms
+(bench/tapsnap/newsnap.py). Hand files sit 16-25 ms before the marks, so
+they count some spectrogram-correct moves as worse.
+
+## Tap snap: overlapping lines are not "kept clear" (2026-11-27)
+
+Illusion's "Dance all night" starts under the held "il-lu-sion" (48.3 s vs
+"sion" at 50.0). The first word's lo bound comes from the line before's last
+start, so a correct tap at 48.2 was held at 50.06. A tap more than SNAP_GAP
+before lo (or after hi) is now taken as a meant overlap: that bound is dropped
+and the tap snaps or stays on its own. In that stretch the stem holds lead,
+harmonies and the backing line at once; new syllables start under sounding
+voices and their marks score ~0.2, so taps there are left as tapped.

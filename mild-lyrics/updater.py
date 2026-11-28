@@ -149,8 +149,8 @@ def install(rel: dict, say=lambda _m: None) -> tuple[bool, str]:
 
 
 def ensure_dependencies(say=lambda _m: None) -> bool | None:
-    """What the new release needs, installed into the venv this runs in: True, False,
-    or None when not tried (no venv: setup would make one, which is asked for, not done)."""
+    """What the new release needs for what is already set up, installed into the venv this runs in:
+    True, False, or None when not tried. New features are offered by the app (new_features.py)."""
     setup = ROOT / "mild-setup.py"
     if not setup.is_file() or sys.prefix == sys.base_prefix:
         return None
@@ -160,7 +160,7 @@ def ensure_dependencies(say=lambda _m: None) -> bool | None:
     say("checking dependencies…")
     try:
         got = subprocess.run(
-            [str(python), str(setup), "--yes", "--for", "lyrics", "--no-doctor"],
+            [str(python), str(setup), "--yes", "--update", "--for", "lyrics", "--no-doctor"],
             cwd=str(ROOT), capture_output=True, text=True, timeout=600,
             creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0)
                            if os.name == "nt" else 0),

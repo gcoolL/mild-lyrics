@@ -17,7 +17,18 @@ One Cloudflare Worker, on the free plan with a free `*.workers.dev` address
 - **The player's listen along.** One person shares what they play; anyone
   with the invite follows it in their own Spotify. A `Listen` Durable Object
   passes the sharer's state (encrypted, a few messages a song) to the
-  listeners, who send nothing. See `docs/notes/mild-lyrics/listen_along.md`.
+  listeners. A listener may send one small sealed message now and then (a song
+  suggested for the sharer's queue), passed to the sharer unread. See `docs/notes/mild-lyrics/listen_along.md`.
+
+- **The phone remote.** `GET /r` is a page that joins a `Listen` room as
+  `ctl` with a code from its link's `#` part: it shows what the desktop
+  plays and sends sealed play, skip, seek and volume commands back, at most
+  90 a minute. See `docs/notes/mild-lyrics/remote.md`.
+
+- **Mild Connect.** A person's paired phones and computers share one
+  player. They find each other on the local network; a `Connect` Durable
+  Object relays for the devices that cannot (sealed, a byte saying whether
+  to keep it for joiners). See `docs/notes/mild-lyrics/connect.md`.
 
 - **The plugin marketplace.** What the player's *Browse plugins* lists, and
   the plugins' zips, kept in the same KV namespace. Anyone can submit a

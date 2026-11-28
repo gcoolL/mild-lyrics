@@ -3,6 +3,23 @@
 Comments lifted out of `mild-lyrics/renderers.py`. Docstrings stayed in the code, and so did tool directives (`noqa`, `pragma`, the shebang).
 
 
+## 2026-11-08 — Amll: long documents stop swinging what is out of sight
+
+With 3286 lines (a text-art file, one line per 67 ms), `Amll.paint` retargeted
+and stepped every line's position and scale spring every frame, since the
+column moved on 15 times a second: ~8 ms a frame under the profiler. Past
+LONG_DOC (400) lines, a line a screen or more out of sight on the same side at
+both ends of its move is put at its target instead (`Spring.set_position`),
+and its scale at its goal. A side effect seen in the offscreen A/B: before,
+the column was mostly empty during that file, every line mid-swing far off;
+now the current frames show. Songs stay under the gate, so their columns move
+as before: pre-drop frames of the A/B pixel-identical to the baseline.
+
+`SL.focus_index` keeps the last document's lead-line list and ad-lib
+openings (held, compared with `is`) and resumes its walk where it stopped
+when the position has not gone back: each of its tests only turns true as
+the position grows, so the steps it took before it would take again.
+
 ## 2026-10-25 — the rise schedule
 
 Gathered from the RISE_LEAD, EMP_LEAD and FLOAT_MIN notes below and the two `word_lifts` docstrings (lifted further down), which each made part of this case. `Renderer.rise_plan`, `Flow.word_lifts`, `Pinned.line_lifts` and `Amll.word_lifts` point here.

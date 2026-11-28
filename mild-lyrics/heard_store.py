@@ -30,6 +30,7 @@ class Store:
         self._lock = threading.Lock()
         self.busy: set[str] = set()
         self.log = None                 # log(event, **fields): the local player's follow.log
+        self.kept = None                # kept(vid): a song has just been saved (called on the saving thread)
         try:
             self.index = json.loads(self.index_p.read_text(encoding="utf-8"))
         except Exception:                                # noqa: BLE001
@@ -83,6 +84,8 @@ class Store:
             self.index[vid] = {"file": p.name, "len": round(float(length or 0), 2), "size": size,
                                "at": time.time()}
         self._note("heard-kept", vid=vid, size=size, took=round(time.monotonic() - t0, 2))
+        if self.kept is not None:
+            self.kept(vid)
         self.shed(cap, spare=vid)
 
     def shed(self, cap: int, spare: str = "") -> None:

@@ -355,13 +355,19 @@ SCRIPTED = re.compile("[\u3040-\u30ff\u2e80-\u2fdf\u3400-\u4dbf\u4e00-\u9fff"
                       "\u10a0-\u10ff\u1c90-\u1cbf\u3005\u3006]")
 
 
+# Word characters past Latin-1 that are not digits: where any letter
+# foreign() asks about is, found at C speed (braille art has none).
+_HIGH_WORD = re.compile(r"[^\W\d_\x00-\xff]")
+
+
 def foreign(text) -> bool:
     """Whether anything here is in a script a romanisation is for, judged by
     script (so Vietnamese, in Latin letters, is not)."""
     import unicodedata
 
-    for c in str(text or ""):
-        if ord(c) < 0x0100 or not c.isalpha():
+    for m in _HIGH_WORD.finditer(str(text or "")):
+        c = m.group()
+        if not c.isalpha():
             continue
         try:
             if not unicodedata.name(c).startswith("LATIN"):
@@ -2195,7 +2201,7 @@ def _timeline(body, split: str = "none", threshold: float = 0.7) -> list[dict]:
         )
         bg = item.get("Background")
         lead_start = out[here]["start"]
-        for g in bg if isinstance(bg, list) else ([bg] if isinstance(bg, dict) else []):
+        for nth, g in enumerate(bg if isinstance(bg, list) else ([bg] if isinstance(bg, dict) else [])):
             if not isinstance(g, dict):
                 continue
             gs, ge = bounds(g, g.get("StartTime"), g.get("EndTime"))
@@ -2222,6 +2228,8 @@ def _timeline(body, split: str = "none", threshold: float = 0.7) -> list[dict]:
                     "background": True,
                     "group": group,
                     "sung": last_sung(g),
+                    "bg_nth": nth,
+                    "written_ahead": bool(g.get("WrittenAhead")),
                 }
             )
     for ln in out:
@@ -2304,6 +2312,29 @@ LONE_ADLIB = 2.0
 LONE_SHARE = 0.75
 # Ad-libs this close end to start are one run, lifted together.
 ADLIB_CHAIN = 0.35
+
+
+def as_written(lines: list[dict]) -> list[dict]:
+    """The timeline with each line's ad-libs where its file wrote them: those
+    written before the lead above it, the rest under it, in file order. Undoes
+    the BG_LEAD lift; a source that gives no place keeps them all under."""
+    out, i, n = [], 0, len(lines)
+    while i < n:
+        g = lines[i].get("group")
+        j = i + 1
+        while g is not None and j < n and lines[j].get("group") == g:
+            j += 1
+        run = lines[i:j]
+        lead = [ln for ln in run if not ln.get("background")]
+        if g is None or len(lead) != 1 or len(run) == 1:
+            out.extend(run)
+        else:
+            bgs = sorted((ln for ln in run if ln.get("background")),
+                         key=lambda ln: ln.get("bg_nth", 0))
+            out.extend([ln for ln in bgs if ln.get("written_ahead")] + lead
+                       + [ln for ln in bgs if not ln.get("written_ahead")])
+        i = j
+    return out
 
 
 def lone_adlibs(lines: list[dict]) -> list[dict]:
@@ -2400,21 +2431,38 @@ def lone_adlibs(lines: list[dict]) -> list[dict]:
     return out
 
 
+# The last document focus_index walked (held, compared with `is`): its lead
+# lines and ad-lib openings, and where the walk stopped at which position.
+_FOCUS: dict = {}
+
+
 def focus_index(lines: list[dict], pos: float, lead: float = 0.0) -> int:
     """The line the view should sit on at `pos`: it moves down only when the
     line is done or outlasted; ad-libs carry it; `lead` steps early."""
-    real = [i for i, ln in enumerate(lines)
-            if not ln.get("background") and ln.get("start") is not None]
+    held = _FOCUS.get("lines")
+    if held is lines and _FOCUS["n"] == len(lines):
+        real, opened = _FOCUS["real"], _FOCUS["opened"]
+    else:
+        real = [i for i, ln in enumerate(lines)
+                if not ln.get("background") and ln.get("start") is not None]
+        opened = {}
+        for ln in lines:
+            g, s = ln.get("group"), ln.get("start")
+            if ln.get("background") and g is not None and s is not None:
+                opened[g] = min(s, opened.get(g, s))
+        _FOCUS.clear()
+        _FOCUS.update(lines=lines, n=len(lines), real=real, opened=opened)
     if not real:
         started = [i for i, ln in enumerate(lines)
                    if ln.get("start") is not None and ln["start"] <= pos]
         return started[-1] if started else (0 if lines else -1)
-    opened: dict = {}
-    for ln in lines:
-        g, s = ln.get("group"), ln.get("start")
-        if ln.get("background") and g is not None and s is not None:
-            opened[g] = min(s, opened.get(g, s))
+    # Every step the walk took at an earlier position it takes again at a
+    # later one (each test only turns true as pos grows), so it picks up
+    # where it stopped: a 3000-line file was walked from the top each frame.
     at = 0
+    hint = _FOCUS.get(lead)
+    if hint is not None and hint[0] <= pos:
+        at = hint[1]
     while at + 1 < len(real):
         here, then = lines[real[at]], lines[real[at + 1]]
         done = _finished(here, pos, then)
@@ -2426,6 +2474,7 @@ def focus_index(lines: list[dict], pos: float, lead: float = 0.0) -> int:
         elif not (done or _outlasts(here, then)):
             break
         at += 1
+    _FOCUS[lead] = (pos, at)
     return real[at]
 
 
@@ -2814,7 +2863,7 @@ def render_ttml(body, background: bool = True) -> str:
     timing = {"Syllable": "Word", "Line": "Line", "Static": "None"}.get(typ, "Line")
     dual = any(i.get("OppositeAligned") for i in items if isinstance(i, dict))
 
-    rows, translit = [], []
+    rows, translit, covers = [], [], []
     for n, item in enumerate(items, 1):
         if not isinstance(item, dict):
             continue
@@ -2826,8 +2875,9 @@ def render_ttml(body, background: bool = True) -> str:
         nxt = items[n] if n < len(items) else None
         nlead = (nxt or {}).get("Lead") if isinstance(nxt, dict) else None
         until = (nlead or nxt or {}).get("StartTime") if isinstance(nxt, dict) else None
-        times = "" if timing == "None" else _tattrs(_covering(
-            item, lead, bool(background) and timing == "Word", until))
+        cover = _covering(item, lead, bool(background) and timing == "Word", until)
+        covers.append(cover)
+        times = "" if timing == "None" else _tattrs(cover)
         inner = _spans(lead) if _worth_spans(lead) else escape(line_text(item))
         said = _line_roman(lead, item)
         if said:
@@ -2886,14 +2936,9 @@ def render_ttml(body, background: bool = True) -> str:
                  + "".join(translit) + "</transliteration></transliterations>")
     meta += "</iTunesMetadata>" + labels
 
-    starts = [t for t in (line_start(i) for i in items) if t is not None]
-    ends = [
-        e
-        for e in (
-            ((i.get("Lead") or i) if isinstance(i, dict) else {}).get("EndTime") for i in items
-        )
-        if isinstance(e, (int, float))
-    ]
+    # The div spans what its <p>s span, background vocals included.
+    starts = [c["StartTime"] for c in covers if isinstance(c.get("StartTime"), (int, float))]
+    ends = [c["EndTime"] for c in covers if isinstance(c.get("EndTime"), (int, float))]
     dur = doc.get("EndTime") if isinstance(doc.get("EndTime"), (int, float)) else (
         max(ends) if ends else None
     )

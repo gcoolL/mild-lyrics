@@ -1,6 +1,6 @@
 """Every lyric provider: Spicy Lyrics, asked first and alone by track id, then
 the chain (amll-ttml-db, blends, NetEase, Kugou, QQ, Kuwo, lrc.red, LRCLIB,
-Musixmatch). All converted to spicy_lyrics.timeline()'s shape."""
+Genius). All converted to spicy_lyrics.timeline()'s shape."""
 
 from __future__ import annotations
 
@@ -37,8 +37,9 @@ REVISION = 1
 # no longer make. Apart from REVISION so the duet flags are not asked again
 # with it. 2: credits read as lyric, and _fullest's letters-only shortness
 # (Beat It went to NetEase over BiniLyrics on both counts). 3: Kuwo's
-# "Role：Name" credit runs kept as lyric.
-PICK_REVISION = 3
+# "Role：Name" credit runs kept as lyric. 4: three-ways named for a donor that
+# lent nothing, and look-alike letters (2026-11-19 notes).
+PICK_REVISION = 4
 
 UA = "mild-lyrics/1.0 (+personal lyrics viewer)"
 # lrc.red's API terms want a link and a contact address (BiniLyrics is it).
@@ -452,8 +453,11 @@ def _secs_of(v: str) -> float | None:
     return nums[0] * 3600 + nums[1] * 60 + nums[2]
 
 
+_ASCII_LETTER = re.compile(r"[A-Za-z]")
+
+
 def _latin(s: str) -> bool:
-    return any(c.isascii() and c.isalpha() for c in s)
+    return _ASCII_LETTER.search(s) is not None
 
 
 _OPENS = "\u00ab\u201c\u00bf\u00a1([{"
@@ -770,6 +774,8 @@ def parse_ttml(xml: str | bytes) -> dict | None:
                 g = _group(sp, spaced, bg=True)
                 if ahead and not isinstance(g.get("StartTime"), (int, float)):
                     g["LeadIn"] = True
+                if ahead:
+                    g["WrittenAhead"] = True        # before the lead in the <p>: SL.as_written
                 if not g["Syllables"]:
                     g["Text"] = _unbracket("".join(
                         [sp.text or ""] + ["".join(x.itertext()) + (x.tail or "")
@@ -799,6 +805,7 @@ def parse_ttml(xml: str | bytes) -> dict | None:
         if not text.strip():
             for g in bg:
                 g.pop("LeadIn", None)
+                g.pop("WrittenAhead", None)
             if not bg:
                 continue
         cjk = cjk or bool(SL.CJK.search(text))
@@ -1156,10 +1163,17 @@ def spotify_id_known(tid: str) -> str | None:
         return _sp_ids.get(tid)
 
 
-def spotify_id_keep(tid: str, sid: str) -> None:
+def spotify_id_searched(tid: str) -> bool:
+    """Whether the kept id for this song came from (or was checked by) Spicy's search."""
+    return bool(spotify_id_known("s:" + tid))
+
+
+def spotify_id_keep(tid: str, sid: str, searched: bool = False) -> None:
     spotify_id_known(tid)
     with _sp_lock:
         _sp_ids[tid] = sid
+        if searched:
+            _sp_ids["s:" + tid] = 1
         try:
             SPOTIFY_IDS.parent.mkdir(parents=True, exist_ok=True)
             SPOTIFY_IDS.write_text(json.dumps(_sp_ids), encoding="utf-8")
@@ -1476,10 +1490,10 @@ def from_spicy(tid: str, meta: dict | None = None, local=None, **_kw):
         return None
 
 
-def spicy_best(tid: str, meta: dict | None = None):
+def spicy_best(tid: str, meta: dict | None = None, misses: list | None = None):
     """spicy_lyrics(tid), swapped for a twin pressing's better sync or the explicit
     pressing's unmasked one; raises as spicy_lyrics does for `tid` itself."""
-    return spicy_swap(tid, spicy_lyrics(tid), meta)
+    return spicy_swap(tid, spicy_lyrics(tid), meta, misses)
 
 
 def spicy_swappable(doc, meta: dict | None = None) -> bool:
@@ -1487,28 +1501,31 @@ def spicy_swappable(doc, meta: dict | None = None) -> bool:
     return _spicy_rank(doc) < 3 or ((meta or {}).get("explicit") is not False and masked_words(doc) > 0)
 
 
-def spicy_swap(tid: str, doc, meta: dict | None = None):
+def spicy_swap(tid: str, doc, meta: dict | None = None, misses: list | None = None):
     """Spicy's answer `doc` for `tid`, or the twin's or explicit pressing's in its place
-    (spicy_best's swaps); the same object when neither is better. Network unless cached."""
+    (spicy_best's swaps); the same object when neither is better. Network unless cached.
+    A pressing it could not ask about goes into `misses`: the answer may not be final."""
     if _spicy_rank(doc) < 3:
         best, best_rank = None, _spicy_rank(doc)
-        for twin in spicy_twins(tid, meta)[:TWIN_TRIES]:
+        for twin in spicy_twins(tid, meta, misses)[:TWIN_TRIES]:
             try:
                 other = spicy_lyrics(twin)
             except SpicyError:
+                if misses is not None:
+                    misses.append(twin)
                 break                                    # not asking the rest: the window is short
             if _spicy_rank(other) > best_rank:
                 best, best_rank = dict(other, _twin=twin), _spicy_rank(other)
                 if best_rank == 3:
                     break
         doc = best or doc
-    return _explicit_words(doc, (doc or {}).get("_twin") or tid, tid, meta)
+    return _explicit_words(doc, (doc or {}).get("_twin") or tid, tid, meta, misses)
 
 
 _EXPLICIT_DONOR: dict = {}
 
 
-def _explicit_words(doc, sid: str, tid: str, meta: dict | None):
+def _explicit_words(doc, sid: str, tid: str, meta: dict | None, misses: list | None = None):
     """A masked document for a pressing that is not the explicit one: the explicit
     pressing's own where it is as good and less masked, else that one kept as the
     first uncensor donor for `tid` ({} once swapped). Not where the player says its
@@ -1521,6 +1538,8 @@ def _explicit_words(doc, sid: str, tid: str, meta: dict | None):
         other = spicy_lyrics(ex) if ex else None
     except SpicyError:
         other = None
+        if misses is not None:
+            misses.append(ex)
     if not other:
         return doc
     if len(_EXPLICIT_DONOR) > 64:
@@ -1567,7 +1586,7 @@ def _twin_group(tid: str, rows: list) -> list[str]:
     return []
 
 
-def spicy_twins(tid: str, meta: dict | None = None) -> list[str]:
+def spicy_twins(tid: str, meta: dict | None = None, misses: list | None = None) -> list[str]:
     """Other Spotify pressings of `tid`'s recording, from how Spicy's search groups
     releases: a search this run made, else one asked by `meta`'s name (look-ahead,
     so lyrics keep their share). Kept a week on disk. Never raises."""
@@ -1595,6 +1614,8 @@ def spicy_twins(tid: str, meta: dict | None = None) -> list[str]:
             rows = spicy_search(str(m["title"]), str(m.get("artist") or ""), "",
                                 float(m.get("length") or 0), look_ahead=True)
         except SpicyError:
+            if misses is not None:
+                misses.append("search")
             return []                                    # not asked: not kept as "none"
         got = _twin_group(tid, rows)
     with _twins_lock:
@@ -2948,7 +2969,7 @@ BASE_WORDS = {"apple": "Apple Music", "bini": "Apple Music",
               "amll": "amll-ttml-db", "unison": "Unison",
               "kugou": "Kugou",
               "netease": "NetEase", "lrclib": "LRCLIB",
-              "mxm": "Musixmatch", "genius": "Genius"}
+              "genius": "Genius"}
 
 
 def _blended(tid: str, meta: dict, local, timing, whose: str, alone: str,
@@ -2968,9 +2989,16 @@ def _blended(tid: str, meta: dict, local, timing, whose: str, alone: str,
     lead, fill = in_order(base, (got["timed"], whose, alone),
                           (got.get("spare"), spare_name, spare_alone))
     out = _blend(base, words, lead[0], None, origin, lead[1], fill[0], fill[1])
-    if unblended(out):
+    if unblended(out) or (spare is not None and not _both_used(out, whose, spare_name)):
         out = None
     return stand_down(out, lead[0], base, lead[2])
+
+
+def _both_used(doc, *names) -> bool:
+    """Whether a three-way blend's words came from both donors; with one it is
+    the two-way blend under the wrong name."""
+    via = str(SL.payload(doc or {}).get("_via") or (doc or {}).get("_via") or "")
+    return all(n in via.split(" + ") for n in names)
 
 
 def unblended(doc) -> bool:
@@ -2983,9 +3011,9 @@ def unblended(doc) -> bool:
     return False
 
 
-BASE_FROM = ("bini", "lrclib", "mxm", "genius")
+BASE_FROM = ("bini", "lrclib", "genius")
 BASE_KEY = {"bini": "blend_base_apple", "lrclib": "blend_base_lrclib",
-            "mxm": "blend_base_mxm", "genius": "blend_base_genius"}
+            "genius": "blend_base_genius"}
 BASE_ON = set(BASE_FROM)
 BASE_SHUT: set = set()
 
@@ -3008,7 +3036,7 @@ def bases_key() -> str:
 
 def _bases(tid: str, meta: dict, local, above) -> list:
     """The documents a blend may take its lines from, best first (Apple,
-    LRCLIB, Musixmatch, Genius), from `above` or asked, stopping at a
+    LRCLIB, Genius), from `above` or asked, stopping at a
     line-timed one."""
     above = above or {}
     on, shut = set(BASE_ON), set(BASE_SHUT)
@@ -3017,7 +3045,7 @@ def _bases(tid: str, meta: dict, local, above) -> list:
     if local and "bini" in on and _words_from(local) == "Apple Music":
         picks.append((local, "Apple Music", "spicy"))
     fetchers = {"bini": from_apple, "lrclib": from_lrclib,
-                "mxm": from_musixmatch, "genius": from_genius}
+                "genius": from_genius}
     for name in BASE_FROM:
         if name not in on:
             continue
@@ -3030,8 +3058,6 @@ def _bases(tid: str, meta: dict, local, above) -> list:
             doc = (fetch(tid, meta) if name != "genius"
                    else fetch(tid, meta, above=above))
         doc = SL.payload(doc) if doc else None
-        if doc and name == "mxm":
-            doc = _line_only(doc)
         if not doc and name == "bini":
             model = above.get("lrcmodel")
             if model is None and name not in shut:
@@ -3042,33 +3068,6 @@ def _bases(tid: str, meta: dict, local, above) -> list:
     picks = [(d, w, o) for d, w, o in picks if d and quality(d) != "none"]
     picks.sort(key=lambda p: RANK.get(quality(p[0]), 0), reverse=True)
     return picks
-
-
-def _line_only(doc):
-    """A document with its word timing taken off, each line kept whole.
-
-    For Musixmatch, whose word sync the blends are not to use: its lines and
-    their starts are worth building on, its syllables are not.
-    """
-    if quality(doc) != "syllable":
-        return doc
-    out = []
-    for it in _items(doc):
-        text = SL.line_text(it)
-        start = SL.line_start(it)
-        if not text or start is None:
-            continue
-        syls = ((it.get("Lead") or {}).get("Syllables") or [])
-        ends = [y.get("EndTime") for y in syls if isinstance(y, dict)]
-        ends = [e for e in ends + [it.get("EndTime"), (it.get("Lead") or {})
-                                   .get("EndTime")]
-                if isinstance(e, (int, float))]
-        out.append({"Text": text, "StartTime": start,
-                    "EndTime": max(ends) if ends else start + 6.0})
-    if not out:
-        return None
-    rest = {k: v for k, v in doc.items() if k not in ("Type", "Content", "Lines")}
-    return {**rest, "Type": "Line", "Content": out}
 
 
 def _starts_only(doc):
@@ -3797,7 +3796,7 @@ def _blend(base: dict, words: str, qq: dict | None, ne: dict | None,
                 continue
             rest = {k: v for k, v in starts.items() if k != who}
             if not rest or abs(_agree(rest) - start) > 1e-6:
-                used.add(who)
+                used.add("spare" if who == "qq" and i in borrowed else who)
 
         asides = _peel_bracket(new, pool, start, _line_end(it), spoken)
         if q is not None:
@@ -3851,7 +3850,7 @@ def _blend(base: dict, words: str, qq: dict | None, ne: dict | None,
                 continue
             rest = [v for k, v in ends.items() if k != who]
             if not rest or abs((_last_end(rest) or end) - end) > 1e-6:
-                used.add(who)
+                used.add("spare" if who == "qq" and i in borrowed else who)
         if syls:
             end = max(end, syls[-1]["EndTime"]) if end is not None \
                 else syls[-1]["EndTime"]
@@ -4042,8 +4041,10 @@ def pick_for_song(tid: str, name: str) -> None:
 
 # --------------------------------------------------------------------------
 # --------------------------------------------------------------------------
-UNISON_BASE = "https://unison.boidu.dev"
-UNISON_CREDIT = f"Lyrics from Unison ({UNISON_BASE})"
+UNISON_BASE = "https://unison.betterlyrics.org"
+UNISON_SITE = UNISON_BASE
+UNISON_CREDIT = "Lyrics from Unison"
+UNISON_BY = " \u2022 submitted by "
 BINI_BASE = "https://lyrics-api.binimum.org"
 BINI_STORE = "https://lyrics-storage.binimum.org"
 BINI_HOSTS = ("binimum.org", "lrc.red")
@@ -4237,6 +4238,9 @@ def _unison_doc(rec: dict) -> dict | None:
     if doc is None:
         return None
     doc.update(_people_of(rec))
+    vid = str(rec.get("videoId") or "").strip()
+    if vid:
+        doc["_unison_song"] = f"{UNISON_SITE}/song/{urllib.parse.quote(vid, safe='')}"
     return doc
 
 
@@ -4248,7 +4252,8 @@ def _people_of(row: dict):
             if isinstance(who, dict) else str(who or "").strip())
     if not name:
         return {}
-    out = {"_maker": name}
+    out = {"_maker": name,
+           "_maker_url": f"{UNISON_SITE}/u/{urllib.parse.quote(name, safe='')}"}
     if isinstance(who, dict):
         uid = str(who.get("keyId") or "").strip()
         if uid:
@@ -4403,12 +4408,46 @@ def _native_names(meta: dict, title: str, artist: str) -> tuple[str, str] | None
 
 
 def _or_native(fn, tid: str, meta: dict):
-    """fn's answer, else its answer under native_names."""
+    """fn's answer, else its answer under native_names; look-alike letters
+    folded (_unlookalike)."""
     got = fn(tid, meta)
-    if got:
-        return got
-    named = native_names(meta)
-    return fn(tid, {**meta, "title": named[0], "artist": named[1]}) if named else None
+    if not got:
+        named = native_names(meta)
+        got = fn(tid, {**meta, "title": named[0], "artist": named[1]}) if named else None
+    return _unlookalike(got) if got else got
+
+
+LOOKALIKE = str.maketrans(
+    "ΑΒΕΖΗΙΚΜΝΟΡΤΥΧοαιАВЕКМНОРСТХаеорсухіјѕІЈЅ",
+    "ABEZHIKMNOPTYXoaiABEKMHOPCTXaeopcyxijsIJS")
+LOOKALIKE_LATIN = 0.8
+
+
+def _lookalike_line(text: str) -> bool:
+    """Whether a line is Latin with Greek/Cyrillic look-alikes salted in (the
+    Kugou/QQ/Kuwo copies of LEDGER's "Foreigner"), not Greek or Russian."""
+    letters = [c for c in text or "" if c.isalpha()]
+    odd = [c for c in letters if not c.isascii()]
+    if not odd or not letters:
+        return False
+    return (all(c.translate(LOOKALIKE) != c for c in odd)
+            and 1 - len(odd) / len(letters) >= LOOKALIKE_LATIN)
+
+
+def _unlookalike(doc):
+    """doc with look-alike letters put back to Latin, line by line, so its words
+    match other sources' and show as typed."""
+    for it in _items(SL.payload(doc) if isinstance(doc, dict) else {}) or []:
+        if not isinstance(it, dict) or not _lookalike_line(SL.line_text(it)):
+            continue
+        if isinstance(it.get("Text"), str):
+            it["Text"] = it["Text"].translate(LOOKALIKE)
+        groups = [it.get("Lead")] + list(it.get("Background") or [])
+        for g in groups:
+            for y in (g or {}).get("Syllables") or [] if isinstance(g, dict) else []:
+                if isinstance(y.get("Text"), str):
+                    y["Text"] = y["Text"].translate(LOOKALIKE)
+    return doc
 
 
 APPLE_TOKEN_FILE = _cache_root() / "apple-token.json"
@@ -5577,9 +5616,23 @@ def _qq_head(items: list[dict], name: str, artist: str,
     return out
 
 
+def _qq_plain(text: str, name: str, artist: str) -> dict | None:
+    """QQ's untimed copy (the words with no QRC stamps) as a Static document;
+    a line-timed one is not taken."""
+    doc = parse_lrc(text, text) if (text or "").strip() else None
+    if not doc or doc.get("Type") != "Static":
+        return None
+    doc["Lines"] = _furniture(_qq_head(doc["Lines"], name, artist), name, artist)
+    if not doc["Lines"] or _instrumental(doc["Lines"]):
+        return None
+    return doc
+
+
 def _qq_doc(parts: dict, name: str, artist: str) -> dict | None:
     """One download response's payloads as a lyrics document."""
     items, wrote = _qrc_items(parts.get("content") or "")
+    if not items:
+        return _qq_plain(parts.get("content") or "", name, artist)
     items = _furniture(_qq_head(items, name, artist, wrote), name, artist)
     if not items or _instrumental(items):
         return None
@@ -5601,20 +5654,21 @@ def _qq(tid: str, meta: dict) -> dict | None:
     """QQ Music, by way of QRC.
 
     Two requests deep -- find the recording, download the lyric filed against
-    it -- and the walk stops at the first copy that answers, since a release
-    QQ has no words for is not evidence about the next one.
+    it; the first word-timed copy wins, else the first untimed one.
     """
     title, artist = (meta.get("title") or "").strip(), (meta.get("artist") or "").strip()
     if not title:
         return None
     want = float(meta.get("length") or 0)
+    fallback = None
     for sid, name, singer in _qq_hits(title, artist, want)[:QQ_TRIES]:
         raw = _get(f"{QQ_DOWN}?version=15&miniversion=82&lrctype=4&musicid={sid}",
                    "text/xml")
         doc = _qq_doc(_qrc_parts(raw), name or title, singer or artist)
-        if doc:
+        if doc and doc["Type"] == "Syllable":
             return doc
-    return None
+        fallback = fallback or doc
+    return fallback
 
 
 # --------------------------------------------------------------------------
@@ -5771,357 +5825,6 @@ def _kuwo_doc(text: str, name: str, artist: str) -> dict | None:
 
 
 # --------------------------------------------------------------------------
-MXM_BASE ="https://apic-appmobile.musixmatch.com/ws/1.1/"
-MXM_APP = "mac-ios-v2.0"
-MXM_HEAD = {
-    "X-Cookie": "x-mxm-token-guid=",
-    "x-mxm-app-version": "10.1.1",
-    "X-User-Agent": "Musixmatch/2025120901 CFNetwork/3860.300.31 Darwin/25.2.0",
-    "Accept-Language": "en-US,en;q=0.9",
-    "Accept": "application/json",
-}
-MXM_TOKEN_FILE = _cache_root() / "musixmatch-token.json"
-MXM_COLD = 1800.0
-MXM_WROTE = re.compile(r"writer\(s\)\s*:\s*(.+)", re.I)
-MXM_STOP = 0.005
-MXM_GAP = 0.4
-MXM_HAS = ("has_richsync", "has_subtitles", "has_lyrics")
-MXM_SID = re.compile(r"[A-Za-z0-9]{22}")
-MXM_HEX = re.compile(r"[0-9a-f]{22}")
-
-
-def _mxm_get(path: str, **kw):
-    """One call at Musixmatch's door, as the parsed `message`, or None.
-
-    Everything here answers HTTP 200 and puts the real answer in the
-    envelope's own header, so the status that matters is the inner one and
-    the caller is the one that has to read it.
-    """
-    kw.setdefault("app_id", MXM_APP)
-    kw.setdefault("format", "json")
-    url = MXM_BASE + path + "?" + _qs(**kw)
-    if _hushed(url):
-        _blamed("asked to wait")
-        return None
-    req = urllib.request.Request(url, headers=MXM_HEAD)
-    wait = _patience(url)
-    with _gate(url):
-        try:
-            with urllib.request.urlopen(req, timeout=wait) as r:
-                got = json.loads(r.read())
-        except Exception as e:                           # noqa: BLE001
-            _hush_from(url, e)
-            if not isinstance(e, urllib.error.HTTPError) or e.code not in MISSED:
-                _blamed(_why(e, wait))
-            return None
-    msg = got.get("message") if isinstance(got, dict) else None
-    return msg if isinstance(msg, dict) else None
-
-
-def _mxm_code(msg) -> int:
-    return int(((msg or {}).get("header") or {}).get("status_code") or 0)
-
-
-def _mxm_token(force: bool = False) -> str:
-    """Musixmatch's app token, kept on disk until a call comes back
-    unauthorised (never Spicetify's shared one)."""
-    got = {}
-    try:
-        got = json.loads(MXM_TOKEN_FILE.read_text(encoding="utf-8"))
-    except Exception:                                    # noqa: BLE001
-        pass
-    held = str(got.get("token") or "")
-    if held and not force:
-        return held
-    if time.time() - float(got.get("cold") or 0) < MXM_COLD:
-        return "" if force else held
-    msg = _mxm_get("token.get")
-    tok = str(((msg or {}).get("body") or {}).get("user_token") or "")
-    try:
-        MXM_TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
-        MXM_TOKEN_FILE.write_text(
-            json.dumps({"token": tok, "at": time.time()} if tok
-                       else {"cold": time.time()}), encoding="utf-8")
-    except OSError:
-        pass
-    return tok
-
-
-def _mxm_ask(tid: str, meta: dict, token: str, common: int = 0):
-    """Everything Musixmatch has for one track in one macro request, richsync
-    asked for by name, matched by `track_spotify_id` with the name as
-    fallback."""
-    dur = float(meta.get("length") or 0)
-    if common:
-        return _mxm_get(
-            "macro.subtitles.get", usertoken=token,
-            namespace="lyrics_richsynched", subtitle_format="lrc",
-            optional_calls="track.richsync", richsync_compact_type="words",
-            commontrack_id=common, f_subtitle_length=int(round(dur)) or None)
-    return _mxm_get(
-        "macro.subtitles.get", usertoken=token,
-        namespace="lyrics_richsynched", subtitle_format="lrc",
-        optional_calls="track.richsync", richsync_compact_type="words",
-        track_spotify_id=tid or None,
-        q_track=(meta.get("title") or "").strip() or None,
-        q_artist=(meta.get("artist") or "").strip() or None,
-        q_album=(meta.get("album") or "").strip() or None,
-        q_duration=round(dur, 3) or None,
-        f_subtitle_length=int(round(dur)) or None)
-
-
-def _mxm_syllables(row: dict) -> list[dict]:
-    """One richsync line's words with the ends its space entries give;
-    zero-length words are left for _mxm_spans to repair."""
-    ts, te = float(row.get("ts") or 0.0), float(row.get("te") or 0.0)
-    out, gap = [], None
-    for w in row.get("l") or []:
-        text = str(w.get("c") or "")
-        at = ts + float(w.get("o") or 0.0)
-        if not text.strip():
-            gap = at if gap is None else gap
-            continue
-        if out:
-            out[-1]["EndTime"] = max(out[-1]["StartTime"],
-                                     gap if gap is not None else at)
-            out[-1]["IsPartOfWord"] = gap is None
-        out.append({"Text": text, "StartTime": at, "EndTime": at,
-                    "IsPartOfWord": False})
-        gap = None
-    if not out:
-        return []
-    out[-1]["EndTime"] = max(out[-1]["StartTime"], te)
-    for a, b in zip(out, out[1:]):
-        a["EndTime"] = min(max(a["EndTime"], a["StartTime"]), b["StartTime"])
-    return out
-
-
-def _mxm_spans(out: list) -> None:
-    """Musixmatch's word ends made visible: zero-length words get their line's
-    median length, and gaps under MXM_GAP are closed."""
-    every = sorted(y["EndTime"] - y["StartTime"] for it in out
-                   for y in (it["Lead"]["Syllables"] or [])
-                   if y["EndTime"] - y["StartTime"] > MXM_STOP)
-    if not every:
-        return
-    usual = every[len(every) // 2]
-    for i, it in enumerate(out):
-        syls = it["Lead"]["Syllables"] or []
-        mine = sorted(y["EndTime"] - y["StartTime"] for y in syls
-                      if y["EndTime"] - y["StartTime"] > MXM_STOP)
-        span = mine[len(mine) // 2] if mine else usual
-        for j, y in enumerate(syls):
-            if y["EndTime"] - y["StartTime"] > MXM_STOP:
-                continue
-            if j + 1 < len(syls):
-                room = syls[j + 1]["StartTime"]
-            elif i + 1 < len(out):
-                after = out[i + 1]["Lead"]["Syllables"] or []
-                room = after[0]["StartTime"] if after else out[i + 1]["StartTime"]
-            else:
-                room = it["EndTime"]
-            end = y["StartTime"] + span
-            if isinstance(room, (int, float)) and room > y["StartTime"]:
-                end = min(end, room)
-            y["EndTime"] = max(y["EndTime"], end)
-    flat = [y for it in out for y in (it["Lead"]["Syllables"] or [])]
-    for a, b in zip(flat, flat[1:]):
-        if 0.0 < b["StartTime"] - a["EndTime"] < MXM_GAP:
-            a["EndTime"] = b["StartTime"]
-    for it in out:
-        syls = it["Lead"]["Syllables"] or []
-        if not syls:
-            continue
-        last = syls[-1]["EndTime"]
-        it["Lead"]["EndTime"] = max(it["Lead"].get("EndTime") or last, last)
-        it["EndTime"] = max(it.get("EndTime") or last, last)
-
-
-def _mxm_rich(body: str) -> dict | None:
-    """richsync_body -> the document shape timeline() reads."""
-    try:
-        rows = json.loads(body)
-    except Exception:                                    # noqa: BLE001
-        return None
-    out = []
-    for row in rows if isinstance(rows, list) else []:
-        syls = _mxm_syllables(row) if isinstance(row, dict) else []
-        if not syls:
-            continue
-        at = syls[0]["StartTime"]
-        end = max(float(row.get("te") or at), syls[-1]["EndTime"])
-        out.append({"Text": str(row.get("x") or "").strip()
-                            or SL.syllables_text(syls),
-                    "StartTime": at, "EndTime": end,
-                    "Lead": {"Syllables": syls, "StartTime": at, "EndTime": end}})
-    _mxm_spans(out)
-    if not out or _instrumental(out):
-        return None
-    doc = {"Type": "Syllable", "Content": _destamp(out),
-           "HasTransliterations": any(SL.SCRIPTED.search(i["Text"]) for i in out)}
-    cut = sum(1 for i in out if len(i["Lead"]["Syllables"]) > 1)
-    return doc if cut > WORDED_SHARE * len(out) else _deword(doc)
-
-
-def _mxm_body(calls: dict, which: str) -> dict:
-    """One of the macro's answers, or {} where that call did not land.
-
-    Six calls come back in the one envelope and any of them can have failed on
-    its own -- userblob.get 404s on every track measured here -- so each is
-    read through its own status rather than the macro's.
-    """
-    got = (calls or {}).get(which) or {}
-    body = (got.get("message") or {}).get("body")
-    if _mxm_code(got.get("message")) != 200 or not isinstance(body, dict):
-        return {}
-    return body
-
-
-def _mxm_key(tid: str, meta: dict) -> tuple:
-    """The memo key one track's Musixmatch answer is filed under."""
-    return ("mxm", tid, _norm(meta.get("title") or ""),
-            _norm(meta.get("artist") or ""),
-            round(float(meta.get("length") or 0)))
-
-
-_MXM_EXPLICIT: dict = {}
-
-
-def from_musixmatch(tid: str, meta: dict, local=None) -> dict | None:
-    """Musixmatch, asked once per track however many callers want it."""
-    return _once(_mxm_key(tid, meta), lambda: _musixmatch(tid, meta))
-
-
-def mxm_explicit(tid: str, meta: dict) -> str:
-    """Musixmatch's flag for this recording: "explicit", "clean" or ""
-    (common); second to the player's own, memoised with from_musixmatch."""
-    key = _mxm_key(tid, meta)
-    if key not in _MXM_EXPLICIT:
-        from_musixmatch(tid, meta)
-    got = _MXM_EXPLICIT.get(key)
-    return "" if got is None else ("explicit" if got else "clean")
-
-
-def _musixmatch(tid: str, meta: dict) -> dict | None:
-    """Musixmatch's own door, ranked next to last: for songs nobody above has
-    word-timed."""
-    sid = tid if _mxm_sid(tid) else ""
-    token = _mxm_token()
-    msg = _mxm_ask(sid, meta, token) if token else None
-    if _mxm_code(msg) == 401:
-        token = _mxm_token(force=True)
-        msg = _mxm_ask(sid, meta, token) if token else None
-    calls = _mxm_calls(msg)
-    if calls:
-        track = _mxm_body(calls, "matcher.track.get").get("track") or {}
-        if track.get("track_id") and track.get("explicit") is not None:
-            with _ONCE_LOCK:
-                for gone in [k for k in _MXM_EXPLICIT if k not in _ONCE]:
-                    _MXM_EXPLICIT.pop(gone, None)
-                _MXM_EXPLICIT[_mxm_key(tid, meta)] = int(track["explicit"] or 0)
-    # A matched row with no words: a reissue's id, or the matcher's own empty
-    # copy of the song. See the 2026-10-24 Musixmatch section of
-    # docs/notes/mild-lyrics/lyric_sources.md.
-    if sid and token and _mxm_empty(calls):
-        calls = _mxm_calls(_mxm_ask("", meta, token)) or calls
-    if token and _mxm_empty(calls):
-        common = _mxm_search(meta, token)
-        if common:
-            calls = _mxm_calls(_mxm_ask("", meta, token, common)) or calls
-    return _mxm_doc(calls) if calls else None
-
-
-def _mxm_sid(tid: str) -> bool:
-    """Whether `tid` is a Spotify id, not a local song's sha1 key (lowercase hex)."""
-    return bool(MXM_SID.fullmatch(tid or "")) and not MXM_HEX.fullmatch(tid)
-
-
-def _mxm_calls(msg) -> dict | None:
-    body = (msg or {}).get("body")
-    return body.get("macro_calls") if isinstance(body, dict) else None
-
-
-def _mxm_empty(calls) -> bool:
-    """Whether the macro matched a track that has no words of any kind."""
-    track = _mxm_body(calls, "matcher.track.get").get("track") or {}
-    return bool(track.get("track_id")) and not any(track.get(k) for k in MXM_HAS)
-
-
-def _mxm_search(meta: dict, token: str) -> int:
-    """The commontrack_id of the catalogue's likeliest worded copy, or 0."""
-    title, artist = (meta.get("title") or "").strip(), (meta.get("artist") or "").strip()
-    if not title:
-        return 0
-    want = float(meta.get("length") or 0)
-    msg = _mxm_get("track.search", usertoken=token, q_track=title,
-                   q_artist=artist or None, page_size=10)
-    out = []
-    for row in ((msg or {}).get("body") or {}).get("track_list") or []:
-        t = (row or {}).get("track") or {}
-        if not t.get("commontrack_id") or t.get("instrumental") or t.get("restricted") \
-                or not any(t.get(k) for k in MXM_HAS):
-            continue
-        lead, any_of = _same_artist(str(t.get("artist_name") or ""), artist)
-        if not (_same_song(str(t.get("track_name") or ""), title)
-                and _near(t.get("track_length"), want) and (any_of or not artist)):
-            continue
-        out.append((0 if lead else 1, -int(t.get("has_richsync") or 0),
-                    -int(t.get("has_subtitles") or 0),
-                    abs(float(t.get("track_length") or 0) - want) if want > 0 else 0.0,
-                    int(t["commontrack_id"])))
-    return min(out)[-1] if out else 0
-
-
-def _mxm_doc(calls: dict) -> dict | None:
-    """The best of what one macro answer holds."""
-    track = _mxm_body(calls, "matcher.track.get").get("track") or {}
-    if not track.get("track_id") or track.get("instrumental") \
-            or track.get("restricted"):
-        return None
-    rich = _mxm_body(calls, "track.richsync.get").get("richsync") or {}
-    listed = _mxm_body(calls, "track.subtitles.get").get("subtitle_list") or []
-    sub = (listed[0] or {}).get("subtitle") or {} if listed else {}
-    words = _mxm_body(calls, "track.lyrics.get").get("lyrics") or {}
-    doc = None
-    if rich.get("richsync_body") and not rich.get("restricted"):
-        doc = _mxm_rich(rich["richsync_body"])
-    if doc is None or quality(doc) != "syllable":
-        lrc = "" if sub.get("restricted") else str(sub.get("subtitle_body") or "")
-        plain = "" if words.get("restricted") else str(words.get("lyrics_body") or "")
-        other = parse_lrc(lrc, plain)
-        rank = lambda d: RANK.get(quality(d), 0) if d else 0     # noqa: E731
-        if other is not None and rank(other) >= rank(doc):
-            doc = other
-    if doc is None:
-        return None
-    lang = (rich.get("richssync_language") or rich.get("richsync_language")
-            or sub.get("subtitle_language") or words.get("lyrics_language"))
-    if lang:
-        doc["Language"] = str(lang)
-    wrote = _mxm_writers(rich, sub, words)
-    if wrote:
-        doc["SongWriters"] = wrote
-    return doc
-
-
-def _mxm_writers(*bodies) -> list[str]:
-    """Songwriters from the copyright line Musixmatch returns."""
-    for body in bodies:
-        m = MXM_WROTE.search(str((body or {}).get("lyrics_copyright") or ""))
-        if not m:
-            continue
-        out, seen = [], set()
-        for name in re.split(r"\s*[/,、，&]\s*", m.group(1)):
-            name = name.strip().rstrip(".")
-            if name and len(name) > 1 and name.lower() not in seen:
-                seen.add(name.lower())
-                out.append(name)
-        if out:
-            return out
-    return []
-
-
-# --------------------------------------------------------------------------
 GENIUS_CONFIG = "gui.json"
 GENIUS_KEY = "genius_token"
 
@@ -6177,7 +5880,6 @@ SRC_PARTS = {"spicy": ["spicy"], "apple": ["bini"], "amll": ["amll"],
              "unison": ["unison"], "qq": ["qq"],
              "netease": ["netease"], "kugou": ["kugou"], "kuwo": ["kuwo"],
              "lrcmodel": ["lrcmodel"],
-             "mxm": ["mxm"],
              "lrclib": ["lrclib"],
              "genius": ["genius"]}
 BLENDS = {"blend": ("apple", "qq"), "kublend": ("apple", "kugou"),
@@ -6198,7 +5900,7 @@ WAS_SRC = {"bini": "apple", "blend": "apple",
 
 
 SOURCES = ["spicy", "apple", "amll", "unison", "netease",
-           "kugou", "qq", "kuwo", "lrcmodel", "lrclib", "mxm", "genius"]
+           "kugou", "qq", "kuwo", "lrcmodel", "lrclib", "genius"]
 
 # Settings ▸ Sources ▸ Syncs: each source's word-by-word ("@w"), line-by-line ("@l") and
 # unsynced ("@u") answers, switched on or off and ordered within their sync. Quality still
@@ -6206,8 +5908,8 @@ SOURCES = ["spicy", "apple", "amll", "unison", "netease",
 # timed alike. Blends are not in it (the Blends tab governs blends).
 SYNC_OF = {"syllable": "w", "line": "l", "static": "u"}
 SRC_SYNCS = {"spicy": "wlu", "apple": "wlu", "amll": "wl", "unison": "wlu", "netease": "wlu",
-             "kugou": "w", "qq": "w", "kuwo": "wu", "lrcmodel": "w", "lrclib": "lu",
-             "mxm": "wlu", "genius": "u"}
+             "kugou": "w", "qq": "wu", "kuwo": "wu", "lrcmodel": "w", "lrclib": "lu",
+             "genius": "u"}
 SYNC_OFF: set = set()
 SYNC_ORDER: list = []                 # [] = word entries, then line entries, in the sources' order
 
@@ -6322,17 +6024,6 @@ def carried(order: list) -> list:
     return out
 
 
-def lrclib_first(order: list) -> list:
-    """A saved order with Musixmatch moved behind LRCLIB, only where the two
-    are still side by side as the old default had them."""
-    out = list(order)
-    for i in range(len(out) - 1):
-        if out[i] == "mxm" and out[i + 1] == "lrclib":
-            out[i], out[i + 1] = out[i + 1], out[i]
-            break
-    return out
-
-
 # --------------------------------------------------------------------------
 UNNAMED = "an unnamed contributor"
 
@@ -6384,16 +6075,17 @@ def people(v) -> list[str]:
 
 
 def maker_slot(doc: dict):
-    """`_maker` with `_maker_id` and `_maker_avatar` put back together as one
-    person."""
+    """`_maker` with `_maker_id`, `_maker_url` and `_maker_avatar` put back
+    together as one person."""
     name = doc.get("_maker") if isinstance(doc, dict) else None
     if not isinstance(name, str) or not name.strip():
         return name
     uid = str(doc.get("_maker_id") or "").strip()
     face = str(doc.get("_maker_avatar") or "").strip()
-    if not uid and not face:
+    url = str(doc.get("_maker_url") or "").strip()
+    if not uid and not face and not url:
         return name
-    return {"name": name, "id": uid, "avatar": face}
+    return {"name": name, "id": uid, "avatar": face, "url": url}
 
 
 def credits_of(body) -> list[dict]:
@@ -6586,7 +6278,6 @@ PROVIDERS = [("spicy", from_spicy), ("amll", from_amll), ("blend", from_blend),
              ("lrcmodel", from_lrcred_model),
              ("qq", from_qq), ("kugou", from_kugou), ("kuwo", from_kuwo),
              ("netease", from_netease),
-             ("mxm", from_musixmatch),
              ("lrclib", from_lrclib),
              ("genius", from_genius)]
 from_amll.credits_people = True
@@ -6757,7 +6448,12 @@ def save_dropped(tid: str, doc: dict, name: str = "") -> bool:
         DROP_DIR.mkdir(parents=True, exist_ok=True)
         rec = {"rev": DROP_REV, "at": time.time(), "name": str(name),
                "doc": doc}
-        _drop_path(tid).write_text(json.dumps(rec), encoding="utf-8")
+        try:
+            # as UTF-8: braille art escaped was 61 MB for a 15 MB file
+            text = json.dumps(rec, ensure_ascii=False).encode("utf-8")
+        except UnicodeEncodeError:                     # a lone surrogate
+            text = json.dumps(rec).encode("ascii")
+        _drop_path(tid).write_bytes(text)
         return True
     except Exception:
         return False
@@ -7979,6 +7675,9 @@ def no_overlap(doc):
     return {**doc, key: out}
 
 
+OPENING_MARKS = set("«“‘„‚¿¡([{")
+
+
 def quiet_marks(doc):
     """Timing taken off a punctuation-only syllable, its text riding on a
     neighbour; masked words, spoken marks and marks-only lines excepted."""
@@ -7986,12 +7685,17 @@ def quiet_marks(doc):
         syls = (group or {}).get("Syllables") or []
         if len(syls) < 2 or all(_mark_only(y.get("Text")) for y in syls):
             return group
-        out = []
+        out, opening = [], ""
         for i, y in enumerate(syls):
             nxt = syls[i + 1] if i + 1 < len(syls) else None
             if (not _mark_only(y.get("Text")) or not out
                     or _spoken_mark(out[-1], y, nxt)):
-                out.append(dict(y))
+                out.append(dict(y, Text=opening + str(y.get("Text") or "")) if opening else dict(y))
+                opening = ""
+                continue
+            t = str(y.get("Text") or "").strip()
+            if t and all(c in OPENING_MARKS for c in t) and nxt is not None and not _mark_only(nxt.get("Text")):
+                opening += t                 # « “ ¿ ( open the next word, not close the last one
                 continue
             out[-1]["Text"] = str(out[-1].get("Text") or "") + str(y.get("Text") or "")
             out[-1]["IsPartOfWord"] = bool(y.get("IsPartOfWord"))
@@ -8461,7 +8165,7 @@ MASK = "*"
 UNMASK_EDGE = "\"'`“”‘’(){}[]<>,.!?;:…-–—"
 UNMASK_SHARE = 0.5
 UNMASK_REACH = 4
-UNMASK_FROM = ("mxm", "lrclib", "genius")
+UNMASK_FROM = ("lrclib", "genius")
 
 CLEAN_MARK = re.compile(
     r"[\(\[]\s*(?:clean|censored|edited)(?:\s+(?:version|edit))?\s*[\)\]]"
@@ -8488,12 +8192,6 @@ def clean_edit(doc, tid: str, meta: dict, enabled=None) -> str:
     said = (meta or {}).get("explicit")
     if said is not None:
         return "" if said else "Spotify says this cut is clean"
-    if (enabled is None or "mxm" in enabled) and tid not in _EXPLICIT_DONOR:
-        try:                                             # (an explicit pressing found: the id was a guess)
-            if mxm_explicit(tid, meta) == "clean":
-                return "Musixmatch says this cut is clean"
-        except Exception:                                # noqa: BLE001
-            pass
     return ""
 
 

@@ -381,3 +381,22 @@ all sit on one moment, or the romanisation would be lost). Typed and pasted
 edits keep the old rule and leave timed words alone, so a word joined back on
 purpose is not cut again on every edit. Recovered backups are never cut.
 Test: archive `test_hyphen_import.py`.
+
+## 2026-11-20 — re-splitting keeps the times; typing after Auto split
+
+Re-splitting a word that is already cut and timed (`syllabify` with
+`resplit`) used to merge it and share its whole span by letters, which threw
+away the hand times inside it. `ops._recut` now keeps every boundary that
+survives the new cut, with its start and end (gaps too). Only a new cut that
+falls inside an old syllable shares that syllable's own time by letters. A
+boundary the new cut drops is simply joined, the way `merge_syllables` does
+it. Words that were one piece are shared by letters as before (`_spread`).
+
+Setting `split_auto_after` ("…only after Auto split"): typed words are cut
+only in lines that Auto split has cut in the song open now.
+Syllabify counts only when it cut more than half the song's lines, and
+then as a split of the whole song.
+Splitting the whole song counts for lines added later too. The marks are
+the line uids, kept per window and dropped when another song is loaded, and
+never written to the file. With this setting on, it decides whether typed
+words are cut, whatever `split_auto` says.

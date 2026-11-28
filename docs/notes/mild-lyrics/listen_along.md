@@ -1,5 +1,60 @@
 # listen_along.py
 
+## 2026-11-28 — the suggestion is a corner card
+
+A listener's suggestion no longer comes up as the full-window dialogue: the
+sharer gets a small card in the bottom-right corner (`LyricsView.nudge_ask`),
+above the now-playing bar and clear of the settings drawer. Only its buttons
+take clicks; the rest of the window, keys included, works as usual while it
+waits. It does not wait behind an unrelated dialogue either. Suggestions still
+come one at a time, and ending the share takes the card and any waiting ones
+away.
+
+The listener hears back: “<song>” was accepted / was rejected, shown 5 s
+(`ANSWER_SHOWN`). The sharer sends `{"v": 1, "ans": {t, ok}}` sealed to the
+whole room, padded with JSON spaces past `STATE_MAX` so the Worker passes it
+on without keeping it as the state for the next joiner (older listeners parse
+it and drop it: no `tid`). The room carries no names, so each listener keeps
+the titles it suggested (`_asked`) and shows only answers to those. A song
+that could not be queued on the sharer's side also reads as rejected.
+
+## 2026-11-15 — listeners suggest songs
+
+Listen along ▸ Listeners can add songs (`home_guests`: off, ask, add; ask by
+default). A listener's song menu gets "Suggest to the sharer". The sharer is
+asked ("A listener suggests a song", one question at a time) or, on add, the
+song goes straight onto the queue. It lands on whichever queue is playing
+(`Home.queue_guest`): Mild Lyrics' own takes any song, Spotify's only one
+with a Spotify id. The room's queue then carries it to everyone as before.
+
+It needs the Worker to pass a listener's message to the sharer, which the
+deployed one refuses (it closes a listener that sends). So nothing is sent
+until the room says it can: the new Worker adds `ask: true` to its "you"
+message (`Link.asks`), and only then does the sharer put `g: 1` in its state,
+and only then does a listener see the menu row (`can_suggest`). Against the
+old Worker the feature is simply absent. **The Worker change is in
+`docs/discord-cover-worker/worker.js` and is not deployed.**
+
+A suggestion is `{"v": 1, "ask": {t, a, l, i?, s?}}`, sealed with the room's
+secret like a state, so the Worker cannot read it and another room's cannot
+be replayed. No name or address goes with it: the sharer sees "a listener".
+
+Limits. Worker: 400 bytes, one per listener per 5 s (sooner closes that
+listener with the flood code, as any listener message did before), 12 a
+minute per room (more are dropped). Listener: one per `ASK_GAP` (6 s).
+Sharer: `ASKS_A_MINUTE` (10), `ASKS_HELD` (8) waiting for an answer, lengths
+cut, ids kept only when they look like an ISRC or a Spotify id.
+
+In Mild Lyrics' own queue a listener's songs sit under their own heading,
+"ADDED BY A LISTENER" (the track carries `guest`). Spotify's queue has no
+place to keep that, so there they are not marked.
+
+Tested through a local `wrangler dev` with two fake views: asked by name, yes
+queues with its ids, no leaves the queue, add asks nothing, off removes the
+option on the listener, junk and another room's seal ignored, a listener
+sending twice in a row is closed while the sharer stays. The older listen
+along tests pass against the changed Worker.
+
 ## 2026-10-29 — the cover goes with the song
 
 Bug: a listener playing in Mild Lyrics' own player kept the previous song's
@@ -324,3 +379,15 @@ Probed 2026-11-06: YTM search by ISRC put Blinding Lights and Shape of You
 Tests: `test_isrc_local.py`; test_listen_along_mild/queue/resume/stuck
 and test_listen_along pass (queue's burst check flaked once, then passed
 twice).
+
+## 2026-11-17 — sharing to nobody binds nothing
+
+While sharing, every guard asked `role`, so a share with nobody listening
+still held speed at 1x, turned crossfade off, refused stations and stopped
+the lyric game pausing the song. `ListenAlong.binds()` is the one question
+now: listening, or sharing with at least one listener (`heard > 0`). Speed,
+crossfade (`can_blend`), stations and the game's waits use it. Joining is
+handled by `on_first`, which runs when the room's count first goes above
+zero: speed goes back to 1x, and a station on air stops with a toast (a
+station cannot be shared). Tests: test_radio_ui (sharing to nobody plays,
+the first listener stops it).

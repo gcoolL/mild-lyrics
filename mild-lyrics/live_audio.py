@@ -154,6 +154,7 @@ class Live(QObject):
         self._said = set()
         self.analyse = True             # False: the mixer tap only feeds `raw` (the music video)
         self.raw = None                 # raw(samples at SR, mono at their end), on the tap's thread
+        self.ear = None                 # the same, for recognise.Ear
 
     def want(self, what: str | None, app: str = "", player=None) -> None:
         """"mine" (with the QMediaPlayer), "mixer" (with the app's name), or None."""
@@ -336,12 +337,12 @@ class Live(QObject):
                 self.heard.emit("mono", rows, an.tempo)
 
     def _raw(self, x, t: float) -> None:
-        raw = self.raw
-        if raw is not None:
-            try:
-                raw(x, t)
-            except Exception as e:                          # noqa: BLE001
-                self._log(f"raw: {e!r}")
+        for raw in (self.raw, self.ear):
+            if raw is not None:
+                try:
+                    raw(x, t)
+                except Exception as e:                      # noqa: BLE001
+                    self._log(f"raw: {e!r}")
 
     def _loopback(self, stop: threading.Event) -> None:
         """_loopback_held on soundcard's one thread (SC_HOME), until it ends."""

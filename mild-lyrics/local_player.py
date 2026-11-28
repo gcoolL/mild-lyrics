@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import pathlib
 import random
@@ -34,6 +35,13 @@ APP = "Mild Lyrics"
 TAGS_VERSION = 3          # 3: the ISRC tag
 ISRC = re.compile(r"[A-Z]{2}[A-Z0-9]{3}\d{7}")
 SCAN_WORKERS = min(8, max(2, os.cpu_count() or 4))
+RATE_MIN, RATE_MAX = 0.5, 2.0
+BLEND_LOAD = 4.0          # s before the end (or the fade) the next song is loaded on the spare player
+BLEND_STEP = 30           # ms between a crossfade's volume steps
+SING_KEEP_AFTER = 2.0     # seconds into a stream before it is kept, while Sing is on
+LEVEL_TARGET = -14.0      # dB (Deezer's gain scale): louder songs are turned down to this
+LEVEL_MOST = -10.0        # dB: the most a song is turned down
+LEVEL_GLIDE = 3.0         # dB a second, when a song's loudness lands while it plays
 
 
 _mono = FCK.mono
@@ -293,6 +301,7 @@ class LocalPlayer(QObject):
     failed = pyqtSignal(str)
     near_end = pyqtSignal()       # a song has started: autoplay checks how much is queued after it
     ran_out = pyqtSignal()        # it has ended and there is nothing after it
+    sing_said = pyqtSignal(str)   # Sing has something to tell the listener
     _cmd = pyqtSignal(str, float)
 
     def __init__(self) -> None:
@@ -304,6 +313,9 @@ class LocalPlayer(QObject):
         self.active = False
         self.shuffle = False
         self.repeat = "off"
+        self.past: list[dict] = []          # earlier queues, newest first (see _remember)
+        self._past_dirty = False
+        self.remember = True                # off while the queue is somebody else's (listening along)
         self.volume = 0.8           # the bar: mixer percent, cubic in amplitude (mixer_volume)
         self.mixer = MV.StreamVolume()
         self.mixer.heard.connect(self._mixer_moved)
@@ -314,6 +326,33 @@ class LocalPlayer(QObject):
         self.ident = None           # local_identify.Identifier: which released song a file is
         self.store = None           # heard_store.Store: streamed songs kept once heard (the home page holds it)
         self.keep_cap = None        # () -> bytes the store may hold
+        self.level = None           # (track) -> its loudness in dB or None: evens out volume (the home page holds it)
+        self._cut = 0.0             # dB this song is turned down by (0 or less)
+        self._cut_at = _mono()      # when the cut was last looked at
+        self._fade = 1.0            # the sleep timer's fade-out, over the volume
+        self.rate = 1.0             # playback speed, pitch kept; not saved
+        self.fade_s = 0.0           # crossfade seconds between songs; 0 is none
+        self.fade_smart = False     # the seconds are picked per pair of songs (smart_fade), fade_s until known
+        self.edges = None           # (file) -> a song's ends or None: smart_fade.Edges.get (the home page holds it)
+        self.gapless = False        # the next song loaded ahead, started the moment this one ends
+        self.can_blend = None       # () -> bool: neither, e.g. in a listen-along room
+        self._spare = None          # (player, output): the other pair, made at the first blend
+        self._blend: dict | None = None     # the next song on the spare: t, src, t0 (fading since), n, swapped
+        self.last_fade: dict | None = None  # the last song change with crossfade on: n (0 = none), why, at
+        self._fade_kind, self._fade_skip = "", 0.0
+        self.cast = None            # (device, cast.Lan) while playing on a speaker or TV
+        self._local_pair = None     # ...and this computer's own player and output, kept for after
+        self.sing = None            # sing.Separator: finds songs' vocals (the home page holds it)
+        self.sing_on = False
+        self.sing_pct = 0           # the vocal left in, percent of the slider
+        self._sing_pair = None      # (sing.SingPlayer, sing.SingOut), made the first time
+        self._whole_pair = None     # the plain pair, while the Sing pair plays
+        self._sing_spare = None     # a second Sing pair: the next song fades in on it, made at the first such fade
+        self._blend_tick = QTimer(self)
+        self._blend_tick.setInterval(BLEND_STEP)
+        self._blend_tick.timeout.connect(self._blend_step)
+        self.stop_after = False     # the sleep timer: stop when this song ends
+        self.slept = False          # ...and it did (sleep_timer reads and clears it)
         self._kept_for = None       # the song last offered to the store
         self._cued = False          # restored after a restart: nothing loaded until play
         self._floor = 0.0           # where the words last held: the output delay never takes them back past it
@@ -334,6 +373,7 @@ class LocalPlayer(QObject):
         self._stalled_at: float | None = None  # playing but not moving since then
         self.log = None                        # log(event, **fields): the window's follow.log
         self.ended = False
+        self._stop_asked = 0.0                 # when this code last stopped the player itself
         self.can_grow = None                   # () -> bool: something (autoplay) will add songs after the last
         self.wants_next = False                # Next on the last song: play on, move on when songs land
         self._lock = threading.Lock()
@@ -351,39 +391,84 @@ class LocalPlayer(QObject):
             from PyQt6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
         except Exception:                                # noqa: BLE001
             return False
-        self.player = QMediaPlayer(self)
-        self.out = QAudioOutput(self)
+        self.player, self.out = self._pair()
         self.devices = QMediaDevices(self)      # held: its signal goes with it
         self.devices.audioOutputsChanged.connect(self._outputs_changed)
         self._apply_volume()
         self.mixer.start()
-        self.player.setAudioOutput(self.out)
-        self.player.mediaStatusChanged.connect(self._status)
-        self.player.playbackStateChanged.connect(lambda _s: self._sample())
-        self.player.positionChanged.connect(lambda _p: self._sample())
-        self.player.errorOccurred.connect(self._error)
         SR.LOG[0] = self._note
         return True
+
+    def _pair(self) -> tuple:
+        """A player and its output. Its signals count only while it is the one playing the song:
+        the spare's are a blend's (an error drops the blend), the faded-out one's are nobody's."""
+        from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
+        pl, out = QMediaPlayer(self), QAudioOutput(self)
+        pl.setAudioOutput(out)
+        pl.setPlaybackRate(self.rate)
+        pl.mediaStatusChanged.connect(lambda st, pl=pl: pl is self.player and self._status(st))
+        pl.playbackStateChanged.connect(lambda _s, pl=pl: pl is self.player and self._sample())
+        pl.positionChanged.connect(lambda _p, pl=pl: pl is self.player and self._sample())
+        pl.errorOccurred.connect(lambda err, why, pl=pl: self._error(err, why) if pl is self.player
+                                 else self._blend_drop("the next song would not load"))
+        return pl, out
 
     def _outputs_changed(self) -> None:
         """Onto the system's default output when it changes: Qt keeps the device it opened, so
         a headset or HDMI switch left the song playing, clock and all, where nobody hears it."""
         from PyQt6.QtMultimedia import QMediaDevices
         new = QMediaDevices.defaultAudioOutput()
-        if self.out is None or new.isNull() or self.out.device() == new:
+        if self.out is None or new.isNull() or self.cast is not None or self.out.device() == new:
             return
         self._note("local-output", playing=self.playing())
         self.out.setDevice(new)
+        for pair in (self._spare, self._whole_pair, self._sing_pair, self._sing_spare):
+            if pair is not None and pair[1] is not self.out:
+                pair[1].setDevice(new)
+
+    def _stop(self) -> None:
+        self._stop_asked = _mono()
+        self.player.stop()
+
+    def _unasked_stop(self, t, src, pos: float) -> None:
+        """Qt stopped mid-stream on its own, no error or end of media (2026-11-20, 0:03.8 for
+        5 minutes): fetched anew from where it was heard, as a stream cut short is."""
+        from PyQt6.QtMultimedia import QMediaPlayer
+        S = QMediaPlayer.MediaStatus
+        pl = self.player
+        if (pl is None or t is not self.current or pl.source() != src or self.cast is not None
+                or pl.playbackState() != QMediaPlayer.PlaybackState.StoppedState
+                or self.ended or self._cued or _mono() - self._stop_asked < 1.0
+                or pl.mediaStatus() in (S.EndOfMedia, S.NoMedia, S.LoadingMedia)):
+            return
+        length = pl.duration() / 1000.0
+        self._note("local-stopped", pos=round(pos, 3), heard=round(self._heard, 3),
+                   st=pl.mediaStatus().name, stream=bool(t.get("stream")))
+        if not t.get("stream") or src.isLocalFile() or (length and pos >= length - 5):
+            return                              # a file (a kept one too), or the song's end: nothing to fetch
+        with self._lock:
+            self._resume_at = self._heard
+        self._error(None, "the stream stopped by itself")
 
     def _error(self, _err, why: str) -> None:
         """A stream that will not play: its URL has gone stale (or dropped). A fresh link is
         fetched while what Qt already buffered plays on; _switch moves onto it from there."""
+        self._blend_drop("error")
         t = self.current
         if self._refetch is None:
             self._note("local-error", why=why, pos=round(self._heard, 3))
         kept = self.heard_path()
         if kept and self.store is not None:
             self.store.drop(self.store.vid_of_path(kept))    # a kept file that will not play: a link instead
+        then = t.get("then") if t is not None and t.get("lan") else None
+        if isinstance(then, dict) and then.get("stream") and self.resolver is not None:
+            # A handed song's link from the other device is gone: the song streams from here on.
+            self._note("local-lan-lost", why=why, pos=round(self._heard, 3))
+            self._resume_at = self._heard
+            t.clear()
+            t.update(then)
+            self._load()
+            return
         if t is None or not t.get("stream") or self.resolver is None:
             self.failed.emit(why or "it would not play")
             return
@@ -473,6 +558,7 @@ class LocalPlayer(QObject):
     def play(self, tracks: list[dict], i: int = 0) -> bool:
         if not tracks or not self._make():
             return False
+        self._remember(tracks)
         self.queue = list(tracks)
         self._paused_at = None
         self._resume_at = None
@@ -480,6 +566,7 @@ class LocalPlayer(QObject):
         self.last_step = 0
         self._cued = False
         self.ended = False
+        self._blend_drop("a new queue")
         self.idx = max(0, min(i, len(tracks) - 1))
         if self.shuffle:
             first = self.queue.pop(self.idx)
@@ -489,6 +576,83 @@ class LocalPlayer(QObject):
         self.active = True
         self._load()
         return True
+
+    # ------------------------------------------------------------ earlier queues
+    PAST_KEPT = 8        # earlier queues remembered
+    PAST_SONGS = 300     # ...and the songs of each that are
+
+    @staticmethod
+    def _song_id(t: dict) -> str:
+        return str(t.get("path") or t.get("stream") or t.get("title") or "")
+
+    def _as_past(self) -> dict | None:
+        """The queue now as one to come back to: its chosen songs, where in them, where in the song."""
+        st = self.state()
+        q = st.get("queue") or []
+        if not 0 <= st.get("idx", -1) < len(q):
+            return None
+        chosen = [n for n, t in enumerate(q) if n <= st["idx"] or not t.get("_auto")]
+        if len(chosen) < 2:
+            return None
+        lo = max(0, st["idx"] - self.PAST_SONGS // 2)
+        keep = [n for n in chosen if n >= lo][:self.PAST_SONGS]
+        return {"queue": [q[n] for n in keep], "idx": keep.index(st["idx"]) if st["idx"] in keep else 0,
+                "pos": st["pos"], "len": st["len"], "at": time.time()}
+
+    def _remember(self, coming: list[dict] | None = None) -> None:
+        """Called before the queue is replaced: the old one goes on `past`, unless `coming` is the
+        same songs (another song of the same list was picked)."""
+        if not self.remember or len(self.queue) < 2:
+            return
+        if coming is not None:
+            mine = {self._song_id(t) for t in self.queue if not t.get("_auto")}
+            if {self._song_id(t) for t in coming} == mine:
+                return
+        old = self._as_past()
+        if old is None:
+            return
+        ids = [self._song_id(t) for t in old["queue"]]
+        self.past = [o for o in self.past if [self._song_id(t) for t in o["queue"]] != ids]
+        self.past.insert(0, old)
+        del self.past[self.PAST_KEPT:]
+        self._past_dirty = True
+
+    def back_to(self, k: int) -> bool:
+        """Earlier queue `k` plays on from where it was left; the queue now takes its place in `past`."""
+        if not 0 <= k < len(self.past) or not self._make():
+            return False
+        old = self.past.pop(k)
+        self._past_dirty = True
+        self._remember()
+        q = [t for t in old.get("queue") or [] if isinstance(t, dict) and (t.get("path") or t.get("stream"))]
+        if not q:
+            return False
+        self.queue = q
+        self.idx = max(0, min(int(old.get("idx") or 0), len(q) - 1))
+        self._paused_at = None
+        self._by_skip = False
+        self.last_step = 0
+        self._cued = False
+        self.ended = False
+        self._blend_drop("an earlier queue")
+        pos = float(old.get("pos") or 0.0)
+        length = float(old.get("len") or 0.0)
+        at = pos if pos > 3 and not (length and pos > length - 3) else None
+        self.active = True
+        self._load()
+        self._resume_at = at
+        self.changed.emit()
+        return True
+
+    def forget_past(self, k: int) -> None:
+        if 0 <= k < len(self.past):
+            del self.past[k]
+            self._past_dirty = True
+            self.changed.emit()
+
+    @staticmethod
+    def _past_path(path):
+        return path.with_name(path.stem + "-earlier.json")
 
     # ------------------------------------------------------------ across a restart
     KEEP_OUT = ("_retries", "_retried", "_failed_at", "_ord")
@@ -517,11 +681,26 @@ class LocalPlayer(QObject):
             tmp.replace(path)
         except OSError:
             pass
+        if self._past_dirty:                # its own file: written when it changes, not every save
+            try:
+                text = json.dumps({"v": 1, "past": self.past})
+                tmp = self._past_path(path).with_suffix(".tmp")
+                tmp.write_text(text, encoding="utf-8")
+                tmp.replace(self._past_path(path))
+                self._past_dirty = False
+            except (OSError, TypeError, ValueError):
+                pass
 
     def restore(self, path) -> bool:
         """The queue as it was when the app last closed, paused where it was; its songs are
         resolved after WARM_AFTER, so Play starts at once. Another player already playing
         keeps the window (HAND_BACK)."""
+        try:
+            got = json.loads(self._past_path(path).read_text(encoding="utf-8")).get("past") or []
+            self.past = [o for o in got if isinstance(o, dict) and isinstance(o.get("queue"), list)
+                         and len(o["queue"]) >= 2][:self.PAST_KEPT]
+        except (OSError, ValueError, AttributeError):
+            pass
         try:
             st = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -643,7 +822,8 @@ class LocalPlayer(QObject):
             self.idx += 1
             self._load()
 
-    def _load(self) -> None:
+    def _load(self, already: QUrl | None = None) -> None:
+        """The current song, loaded and started; `already`: it plays from there (a blend), books only."""
         t = self.current
         if t is None or self.player is None:
             return
@@ -658,6 +838,7 @@ class LocalPlayer(QObject):
             self._heard, self._resume_at, self._seek = 0.0, None, None
             with self._lock:
                 self._snap = (0.0, self._changed_at, False, 0.0)
+            self._level_song(glide=False)
         self.loading = None
         if t.get("stream") and self.resolver is None and self.ensure is not None:
             self.ensure()
@@ -666,8 +847,8 @@ class LocalPlayer(QObject):
             got = pick if kept else (self.resolver.known(t) if self.resolver else None)
             if got is not None:
                 self.resolver.look_spotify(t, now=True)      # from a kept link: its id is still looked for (or checked)
-            if got is None:
-                self.player.stop()
+            if got is None and already is None:
+                self._stop()
                 if self.resolver is None:
                     self.failed.emit("streaming is not set up")
                     return
@@ -676,20 +857,436 @@ class LocalPlayer(QObject):
                 self._sample()
                 self.changed.emit()
                 return
-            self._take(t, got)
-            self._resume_src = QUrl.fromLocalFile(kept) if kept else QUrl(SR.wrap(got["url"]))
+            if got is not None:
+                self._take(t, got)
+            self._resume_src = already or (QUrl.fromLocalFile(kept) if kept else QUrl(SR.wrap(got["url"])))
+        elif t.get("lan"):
+            # A paired device's own file, served from it on this network (connect.py).
+            self._resume_src = QUrl(t["path"])
         else:
             self._resume_src = QUrl.fromLocalFile(t["path"])
             if self.ident is None and self.ensure is not None:
                 self.ensure()               # the home page holds the identifier too
             if self.ident is not None:
                 self.ident.want(t, now=True)
-        self.player.setSource(self._resume_src)
-        self.player.play()
+        if already is None:
+            self._sing_pick(self._resume_src)
+            self.player.setSource(self._resume_src)
+            self.player.play()
         self._tick.start()
         self._sample()
         self.changed.emit()
         self._prefetch()
+        self._sing_want(say=True)
+
+    # ------------------------------------------------------------ sing
+    def _sing_src(self, t: dict | None) -> str:
+        """The file `t` plays from on this computer (its own, or the kept one), or ""."""
+        if not t:
+            return ""
+        if not t.get("stream"):
+            return t.get("path") or ""
+        return self._heard_file(t, touch=False)[0] or ""
+
+    def _sing_fits(self, local: bool) -> bool:
+        """Can the Sing player play the song: a file here, at 1x, on this computer."""
+        return bool(local and self.sing_on and self.sing is not None and self.cast is None and self.rate == 1.0)
+
+    def _sing_pick(self, src: QUrl) -> None:
+        """A song is about to load: onto the Sing player when it can play `src`, else off it."""
+        import sing as SG
+        want = self._sing_fits(src.isLocalFile())
+        if want == (self._sing_pair is not None and self.player is self._sing_pair[0]):
+            return
+        try:
+            self._stop()
+        except Exception:                                   # noqa: BLE001
+            pass
+        if want:
+            self._sing_make()
+            self._whole_pair = (self.player, self.out)
+            self.player, self.out = self._sing_pair
+        else:
+            self._sing_pair[0].setSource(QUrl())            # its samples let go
+            (self.player, self.out), self._whole_pair = self._whole_pair, None
+            self.player.setPlaybackRate(self.rate)
+        self._apply_volume()
+
+    def _sing_new(self) -> tuple:
+        """A Sing player and its output; like _pair, its signals count only while it plays the song."""
+        import sing as SG
+        sp = SG.SingPlayer(self.sing.voice, parent=self)
+        sp.hint = self.sing.hint
+        sp.mediaStatusChanged.connect(lambda st, pl=sp: pl is self.player and self._status(st))
+        sp.playbackStateChanged.connect(lambda _s, pl=sp: pl is self.player and self._sample())
+        sp.positionChanged.connect(lambda _p, pl=sp: pl is self.player and self._sample())
+        sp.errorOccurred.connect(lambda err, why, pl=sp: self._error(err, why) if pl is self.player
+                                 else self._blend_drop("the next song would not load"))
+        return sp, sp.out
+
+    def _sing_make(self, spare: bool = False):
+        """The Sing player (`spare`: the second one, for a fade between two sung songs), made the
+        first time, at the set level."""
+        import sing as SG
+        if self._sing_pair is None:
+            self._sing_pair = self._sing_new()
+        if spare and self._sing_spare is None:
+            self._sing_spare = self._sing_new()
+        sp = (self._sing_spare if spare else self._sing_pair)[0]
+        sp.keep = SG.gain(self.sing_pct / 100.0)
+        return sp
+
+    def _is_sing(self, pl) -> bool:
+        return any(p is not None and p[0] is pl for p in (self._sing_pair, self._sing_spare))
+
+    def set_sing(self, on: bool, pct: int) -> None:
+        """Settings ▸ Home ▸ Sing and its vocal level. The level moves as it plays; turning Sing
+        on or off reloads the song where it is, onto the Sing player or off it."""
+        import sing as SG
+        on, pct = bool(on) and self.sing is not None, max(0, min(100, int(pct)))
+        was = self.sing_pct
+        flipped, self.sing_on, self.sing_pct = on != self.sing_on, on, pct
+        for p in (self._sing_pair, self._sing_spare):
+            if p is not None:
+                p[0].keep = SG.gain(pct / 100.0)
+        if on and not flipped and pct != was:
+            # heard: the Sing player is the one sounding; active: this machine plays at all
+            self._note("local-sing-level", pct=pct, was=was, active=bool(self.active),
+                       heard=self._sing_pair is not None and self.player is self._sing_pair[0])
+        if flipped:
+            self._note("local-sing", on=on, pct=pct, active=bool(self.active))
+            self._blend_drop("sing")
+            self._sing_apply()
+            self._sing_want(say=True)
+
+    def _sing_apply(self, warm: bool = True) -> None:
+        """The song playing, reloaded where it is when it should be on the other player. Onto the
+        Sing player it is decoded first while the plain one plays on, so the sound does not stop."""
+        if self.player is None or self._cued or self.current is None or self.loading is not None:
+            return
+        src = self._sing_src(self.current)
+        want = self._sing_fits(bool(src))
+        if want == (self._sing_pair is not None and self.player is self._sing_pair[0]):
+            return
+        if want and warm:
+            t = self.current
+            self._sing_make().warm(src, lambda: self.current is t and self._sing_apply(warm=False))
+            return
+        self._swap_player((self.player, self.out), "sing")
+
+    SING_AHEAD_WAIT = 3000   # ms after the next link resolves before it is saved (fresh links 403 at first)
+
+    def _sing_ahead(self) -> None:
+        """Sing on: the next stream saved now from its resolved link, so its vocal is split
+        before it plays and it starts on the Sing player."""
+        if not self.sing_on or self.store is None or self.resolver is None or not 0 <= self.idx + 1 < len(self.queue):
+            return
+        t = self.queue[self.idx + 1]
+        if not t.get("stream") or self._heard_file(t, touch=False)[0]:
+            return
+        cap = self.keep_cap() if self.keep_cap is not None else HS.cap_of(HS.DEFAULT)
+        got = self.resolver.known(t)
+        if cap > 0 and got and got.get("url") and got.get("yt"):
+            self._note("local-sing-ahead", song=t.get("title", "")[:40])
+            self.store.keep(got["yt"], got["url"], got.get("len") or 0.0, cap)
+
+    def _sing_want(self, say: bool = False) -> None:
+        """This song's vocal, and the next one's, asked for. `say`: tell the listener what it waits on."""
+        if not self.sing_on or self.sing is None:
+            return
+        import sing as SG
+        src = self._sing_src(self.current)
+        if src:
+            self.sing.want(src, first=True, frame=int(self._snap[0] * SG.SR))
+        elif say and self.current is not None and not self._cued:
+            self.sing_said.emit("Sing: " + ("streamed songs need Keep heard songs on"
+                                            if self.keep_cap is not None and self.keep_cap() <= 0 else
+                                            "fetching this song…"))
+        if src and self.rate != 1.0 and say:
+            self.sing_said.emit("Sing waits for 1x speed")
+        if 0 <= self.idx + 1 < len(self.queue):
+            nxt = self._sing_src(self.queue[self.idx + 1])
+            if nxt:
+                self.sing.want(nxt)
+            else:
+                self._sing_ahead()
+
+    def sing_ready(self, _src: str) -> None:
+        """A song's vocal is whole: the next one's turn."""
+        self._sing_want()
+
+    def sing_failed(self, src: str, why: str) -> None:
+        if self.sing_on and src == self._sing_src(self.current):
+            self.sing_said.emit(f"Sing: {why}")
+
+    def sing_close(self) -> None:
+        for p in (self._sing_pair, self._sing_spare):
+            if p is not None:
+                p[0].close()
+
+    # ------------------------------------------------------------ casting
+    def _swap_player(self, pair, why: str) -> None:
+        """Onto another player and output, at the place and in the state this one is in."""
+        with self._lock:
+            pos, at, on, _length = self._snap
+        pos = self._resume_at if self._resume_at is not None else pos + ((_mono() - at) * self.rate if on else 0.0)
+        self._blend_drop(why)
+        try:
+            self._stop()
+        except Exception:                                   # noqa: BLE001
+            pass
+        self.player, self.out = pair
+        self._seek = None
+        self._apply_volume()
+        if self.current is not None and not self._cued:
+            with self._lock:
+                self._resume_at = max(0.0, pos)             # once it has loaded: carry on from here
+            self._load()
+            with self._lock:
+                self._resume_at = max(0.0, pos)
+            if not on:
+                QTimer.singleShot(0, self.pause)
+        self.changed.emit()
+
+    def cast_to(self, device) -> bool:
+        """Play on `device` (cast.Dlna or cast.Chromecast) instead of this computer."""
+        import cast as CA
+        if not self._make():
+            return False
+        self.cast_stop(quiet=True)
+        try:
+            lan = CA.Lan(CA.lan_ip(device.host))
+        except OSError as e:
+            self.failed.emit(f"could not serve the song to {device.name}: {e}")
+            return False
+        CA._log[0] = self._note
+        self.set_rate(1.0)
+        cp = CA.CastPlayer(device, lan, parent=self, meta=lambda: (
+            (self.current or {}).get("title", ""), (self.current or {}).get("artist", ""),
+            (self.current or {}).get("art", "")))
+        cp.mediaStatusChanged.connect(lambda st, pl=cp: pl is self.player and self._status(st))
+        cp.playbackStateChanged.connect(lambda _s, pl=cp: pl is self.player and self._sample())
+        cp.positionChanged.connect(lambda _p, pl=cp: pl is self.player and self._sample())
+        cp.errorOccurred.connect(lambda _e, why, pl=cp: pl is self.player and self._cast_lost(why))
+        self._local_pair, self.cast = (self.player, self.out), (device, lan)
+        self._note("local-cast", kind=device.kind, exact=device.exact)
+        self._swap_player((cp, CA.CastOut(cp)), "casting")
+        return True
+
+    def cast_stop(self, quiet: bool = False) -> None:
+        """Back onto this computer, where the device was in the song."""
+        if self.cast is None:
+            return
+        (device, lan), cp = self.cast, self.player
+        pair, self._local_pair, self.cast = self._local_pair, None, None
+        self._note("local-cast-end")
+        self._swap_player(pair, "casting ended")
+        cp.close()
+        lan.close()
+        threading.Thread(target=device.close, daemon=True).start()
+        cp.deleteLater()
+        if quiet:
+            self.pause()
+
+    def _cast_lost(self, why: str) -> None:
+        """The device stopped answering: the song carries on here, paused, and says why."""
+        name = self.cast[0].name if self.cast else "the device"
+        self.cast_stop(quiet=True)
+        self.failed.emit(f"lost {name}: {why}")
+
+    # ------------------------------------------------------------ crossfade and gapless
+    def _next_src(self):
+        """(next track, where it plays from) when that is known this moment, else None."""
+        if (self.cast is not None or self.idx + 1 >= len(self.queue) or self.repeat == "one"
+                or self.stop_after or self._cued
+                or self._refetch is not None or self._resume_at is not None or self._seek is not None
+                or (self.can_blend is not None and not self.can_blend())):
+            return None
+        t = self.queue[self.idx + 1]
+        if not t.get("stream"):
+            if not t.get("path"):
+                return None
+            return t, QUrl(t["path"]) if t.get("lan") else QUrl.fromLocalFile(t["path"])
+        kept, _pick = self._heard_file(t, touch=False)
+        if kept:
+            return t, QUrl.fromLocalFile(kept)
+        got = self.resolver.known(t) if self.resolver is not None else None
+        return (t, QUrl(SR.wrap(got["url"]))) if got else None
+
+    def _cut_of(self, t: dict) -> float:
+        g = self.level(t) if self.level is not None else None
+        return 0.0 if g is None else min(0.0, max(LEVEL_MOST, LEVEL_TARGET - g))
+
+    def _file_of(self, t: dict | None) -> str:
+        """The file on disk a song plays from, or "": its own, or the kept copy of a stream."""
+        if not t:
+            return ""
+        if not t.get("stream"):
+            return t.get("path") or ""
+        return self._heard_file(t, touch=False)[0] or ""
+
+    def _fade_for(self) -> tuple[float, float]:
+        """(seconds the coming crossfade lasts, seconds of this song's end left out of it)."""
+        self._fade_kind, self._fade_skip = "", 0.0
+        if not (self.fade_smart and self.fade_s > 0 and self.edges is not None) \
+                or self.idx + 1 >= len(self.queue):
+            return self.fade_s, 0.0
+        import smart_fade as SF
+        a, b = self._file_of(self.current), self._file_of(self.queue[self.idx + 1])
+        if not a or not b:
+            self._fade_kind = "not on disk"
+            return self.fade_s, 0.0
+        ea, eb = self.edges(a), self.edges(b)
+        self._fade_kind, self._fade_skip = SF.kind(ea, eb), SF.lead_in(eb)
+        return SF.pick(ea, eb, self.fade_s)
+
+    def fading(self) -> tuple[float, float, str] | None:
+        """(seconds long, done 0..1, why) while a crossfade runs, else None."""
+        b = self._blend
+        if b is None or b["t0"] is None or not b["n"]:
+            return None
+        return b["n"], max(0.0, min(1.0, (_mono() - b["t0"]) / b["n"])), self._fade_kind
+
+    def no_fade_why(self) -> str:
+        """Why the next song would not be crossfaded into, "" when it would."""
+        if self.cast is not None:
+            return "casting"
+        if self.idx + 1 >= len(self.queue):
+            return "nothing next"
+        if self.repeat == "one":
+            return "repeat one"
+        if self.stop_after:
+            return "stop after this song"
+        if self.can_blend is not None and not self.can_blend():
+            return "listen along"
+        t = self.queue[self.idx + 1]
+        if t.get("stream") and not self._heard_file(t, touch=False)[0] and not (
+                self.resolver is not None and self.resolver.known(t)):
+            return "next song not found in time"
+        return ""
+
+    def _blend_watch(self, left: float) -> None:
+        """`left` wall seconds of this song remain: load the next on the spare, then start the fade."""
+        b = self._blend
+        if b is None or b["t0"] is None:
+            fade, trim = self._fade_for()
+            left -= trim / self.rate            # the silence after the song is not waited out
+        else:
+            fade = b["n"]
+        if b is None:
+            if not (fade > 0 or self.gapless) or left > fade + BLEND_LOAD:
+                return
+            nxt = self._next_src()
+            if nxt is None:
+                return
+            pl, out = self._blend_pair(nxt[1])
+            out.setVolume(0.0)
+            pl.setPlaybackRate(self.rate)
+            pl.setSource(nxt[1])
+            pl.pause()                       # loads, and waits at 0:00
+            b = self._blend = {"t": nxt[0], "src": nxt[1], "t0": None, "n": 0.0, "swapped": False, "skip": 0.0,
+                             "come": (pl, out), "gone": None}
+            self._note("local-blend-load", left=round(left, 2), song=nxt[0].get("title", "")[:40])
+        if b["t0"] is None and self.fade_s > 0 and left <= fade:
+            if self.idx + 1 >= len(self.queue) or self.queue[self.idx + 1] is not b["t"] or self._next_src() is None:
+                self._blend_drop("the queue changed")
+                return
+            b["t0"], b["n"] = _mono(), max(0.5, min(fade, left))
+            b["skip"] = getattr(self, "_fade_skip", 0.0) if self.fade_smart else 0.0
+            if b["skip"] > 0:                    # its leading silence is not faded into (smart_fade.lead_in)
+                b["come"][0].setPosition(int(b["skip"] * 1000))
+            b["come"][0].play()
+            self._blend_tick.start()
+            self.last_fade = {"n": round(b["n"], 1), "why": self._fade_kind, "at": _mono(),
+                              "title": str(b["t"].get("title") or "")[:60], "skip": b["skip"]}
+            self._note("local-fade", over=round(b["n"], 2), **({"smart": self._fade_kind} if self.fade_smart else {}),
+                       **({"skip": b["skip"]} if b["skip"] else {}))
+            self.changed.emit()
+
+    def _base(self, cut: float) -> float:
+        return (1.0 if self._gain_one else MV.gain(self.volume)) * 10 ** (cut / 20.0) * self._fade
+
+    def _blend_step(self) -> None:
+        """A crossfade's volumes, equal power; the song changes hands half way."""
+        b = self._blend
+        if b is None or b["t0"] is None:
+            self._blend_tick.stop()
+            return
+        k = max(0.0, min(1.0, (_mono() - b["t0"]) / b["n"]))
+        if k >= 0.5 and not b["swapped"]:
+            if not self._blend_swap():
+                return
+        out_gone, out_come = (b["gone"][1], self.out) if b["swapped"] else (self.out, b["come"][1])
+        cut_gone, cut_come = (b["cut_was"], self._cut) if b["swapped"] else (self._cut, self._cut_of(b["t"]))
+        out_gone.setVolume(self._base(cut_gone) * math.cos(k * math.pi / 2))
+        out_come.setVolume(self._base(cut_come) * math.sin(k * math.pi / 2))
+        if k >= 1.0:
+            self._blend = None
+            self._blend_tick.stop()
+            b["gone"][0].stop()
+            b["gone"][0].setSource(QUrl())
+            self._apply_gain()
+
+    def _blend_pair(self, src: QUrl) -> tuple:
+        """The pair the next song fades in on: a Sing player when Sing can play it (the second
+        one if the first is playing), else the plain spare. Two different songs need not be in
+        step, so two Sing players at once is fine; two copies of one song is what is not."""
+        if self._sing_fits(src is not None and src.isLocalFile()):
+            spare = self.player is (self._sing_pair or (None,))[0]
+            self._sing_make(spare=spare)
+            return self._sing_spare if spare else self._sing_pair
+        if self._spare is None:
+            self._spare = self._pair()
+        return self._spare
+
+    def _blend_hand(self, old: tuple) -> None:
+        """After a blend's hand-over, the pairs named for what they are again: `_spare` a plain
+        pair not playing, `_sing_pair` the Sing one playing (or to play), `_whole_pair` the plain
+        one to go back to while it does."""
+        was, now = self._is_sing(old[0]), self._is_sing(self.player)
+        if not was and not now:
+            self._spare = old
+        elif not was:
+            self._whole_pair = old
+        elif now:
+            self._sing_pair, self._sing_spare = self._sing_spare, self._sing_pair
+        else:
+            self._spare, self._whole_pair = self._whole_pair, None
+
+    def _blend_swap(self, start: bool = False) -> bool:
+        """The spare becomes the player and the queue moves on; `start`: it was waiting (gapless)."""
+        b = self._blend
+        if self.idx + 1 >= len(self.queue) or self.queue[self.idx + 1] is not b["t"]:
+            self._blend_drop("the queue changed")
+            return False
+        b["swapped"], b["cut_was"] = True, self._cut
+        b["gone"] = (self.player, self.out)
+        self.player, self.out = b["come"]
+        self._blend_hand(b["gone"])
+        self._by_skip, self.last_step, self._resume_at = False, 1, None
+        self.idx += 1
+        if start:
+            self._blend = None
+            b["gone"][0].stop()
+            b["gone"][0].setSource(QUrl())
+            self._cut = self._cut_of(b["t"])
+            self._apply_gain()               # it waited at volume 0
+            self.player.play()
+        self._load(already=b["src"])
+        return True
+
+    def _blend_drop(self, why: str = "") -> None:
+        """No blend after all: the spare is silenced, the song playing is at its own volume."""
+        b, self._blend = self._blend, None
+        if b is None:
+            return
+        self._blend_tick.stop()
+        idle = b["gone"] if b["swapped"] else b["come"]
+        if idle[0] is not self.player:
+            idle[0].stop()
+            idle[0].setSource(QUrl())
+        self._note("local-blend-drop", why=why, fading=b["t0"] is not None, swapped=b["swapped"])
+        self._apply_gain()
 
     @staticmethod
     def _take(t: dict, got: dict) -> None:
@@ -720,14 +1317,21 @@ class LocalPlayer(QObject):
     STALL = 0.6         # playing but not moving for this long: the clock waits instead of running on
     SEEK_WAIT = 3.0      # longest a seek holds the clock before the position is trusted again
     END_STUCK = 1.5      # at the end and not moving for this long: the song is over
+    STOP_WAIT = 1500     # ms a stop nobody asked for must last before the stream is fetched anew
 
     def _prefetch(self) -> None:
         """Resolve the next few streams while this one plays, so skipping does not wait."""
         self.near_end.emit()          # every song: autoplay keeps the queue topped up
+        if self.level is not None:
+            for t in self.queue[self.idx + 1:self.idx + 3]:
+                self.level(t)         # asked for ahead, so the next song starts at its level
         self._prefetch_quiet()
 
     def on_resolved(self, key: str, info) -> None:
         t = self.current
+        if (self.sing_on and info and info.get("url") and 0 <= self.idx + 1 < len(self.queue)
+                and key == self.resolver.key(self.queue[self.idx + 1])):
+            QTimer.singleShot(self.SING_AHEAD_WAIT, self._sing_ahead)
         if t is not None and key == self._refetch:
             self._refetch = None
             if info and info.get("url"):
@@ -775,6 +1379,9 @@ class LocalPlayer(QObject):
                     self._resume_at = self._heard   # stopped: hold the place, not Qt's
                 self._error(None, "the stream ended early")
                 return
+            if self.fade_s > 0 and self._blend is None:
+                self.last_fade = {"n": 0.0, "why": self.no_fade_why() or "next song not loaded in time",
+                                  "at": _mono(), "title": ""}
             self.step(1, ended=True)
 
     def step(self, d: int, ended: bool = False) -> None:
@@ -799,10 +1406,27 @@ class LocalPlayer(QObject):
             self._load()
             return
         self._resume_at = None
+        if ended and self.stop_after:
+            # Sleep at the song's end: the next one waits cued, as a restored queue does.
+            self.stop_after, self.slept = False, True
+            self._blend_drop("sleep")
+            self._stop()
+            if self.idx + 1 < len(self.queue):
+                self.idx, self._cued = self.idx + 1, True
+                with self._lock:
+                    self._snap = (0.0, _mono(), False, 0.0)
+            self._note("local-sleep", at=self.idx, of=len(self.queue))
+            self._sample()
+            self.changed.emit()
+            return
         if ended and self.repeat == "one":
             self.player.setPosition(0)
             self.player.play()
             return
+        if ended and self._blend is not None and self._blend["t0"] is None:
+            if self._blend_swap(start=True):     # gapless: the next song was loaded and waiting
+                return
+        self._blend_drop("a step")
         if d < 0 and self._snap[0] > 3.0:
             self.player.setPosition(0)
             return
@@ -814,7 +1438,7 @@ class LocalPlayer(QObject):
                 self.ran_out.emit()
                 return
             if self.repeat != "all":
-                self.player.stop()
+                self._stop()
                 self.ended = True
                 self._sample()
                 self.changed.emit()
@@ -824,6 +1448,15 @@ class LocalPlayer(QObject):
         self.idx = max(0, n)
         self._load()
 
+    def jump(self, i: int) -> bool:
+        """Queue row `i` plays now, as a click on it in Home does."""
+        if not self.active or not 0 <= i < len(self.queue) or i == self.idx:
+            return False
+        self.last_step = 1 if i > self.idx else -1
+        self.idx, self.ended = i, False
+        self._load()
+        return True
+
     def toggle(self) -> None:
         if self._cued:
             self.start_cued()
@@ -832,6 +1465,7 @@ class LocalPlayer(QObject):
             return
         from PyQt6.QtMultimedia import QMediaPlayer
         if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self._blend_drop("paused")
             self.player.pause()
         else:
             self.player.play()
@@ -839,6 +1473,7 @@ class LocalPlayer(QObject):
         self._sample()
 
     def pause(self) -> None:
+        self._blend_drop("paused")
         if self.player is not None:
             self.player.pause()
             self._sample()
@@ -856,8 +1491,65 @@ class LocalPlayer(QObject):
         """Into the mixer where there is one (the desktop's per-app volume shows it), else as
         Qt's gain on the mixer's cubic scale -- straight amplitude puts all the quiet under 10%."""
         self.mixer.set(self.volume)
+        self._apply_gain()
+
+    def _apply_gain(self) -> None:
+        if self.cast is not None:
+            # The device's own volume is the bar; the desktop mixer has no say over it.
+            self.out.setVolume(self.volume * 10 ** (self._cut / 20.0) * self._fade)
+            return
+        if self._blend is not None and self._blend["t0"] is not None:
+            return                           # mid-crossfade: _blend_step sets both outputs
         if self.out is not None:
-            self.out.setVolume(1.0 if self._gain_one else MV.gain(self.volume))
+            self.out.setVolume((1.0 if self._gain_one else MV.gain(self.volume))
+                               * 10 ** (self._cut / 20.0) * self._fade)
+
+    def set_rate(self, rate: float) -> None:
+        """Playback speed, RATE_MIN..RATE_MAX. The snapshot is re-anchored first, so the words do not jump."""
+        rate = 1.0 if self.cast is not None else max(RATE_MIN, min(RATE_MAX, round(float(rate), 2)))
+        if rate == self.rate:
+            return
+        self._sample()
+        self._blend_drop("the speed changed")
+        self.rate = rate
+        if self.player is not None:
+            self.player.setPlaybackRate(rate)
+        self._note("local-rate", rate=rate)
+        self._sing_apply()
+        self.changed.emit()
+
+    def _out_lag(self) -> float:
+        """Song seconds Qt's position is ahead of the sound: the output's delay, and the stretcher's off 1x."""
+        if self.cast is not None:
+            return 0.0                       # the device says where its own sound is
+        d = OD.delay()
+        if d and self.player is not None:
+            src = self.player.source()
+            d = OD.for_source(src.toLocalFile() or src.path(), d)
+        return d * self.rate + OD.stretch(self.rate) if d or self.rate != 1.0 else 0.0
+
+    def set_fade(self, k: float) -> None:
+        if k != self._fade:
+            self._fade = k
+            self._apply_gain()
+
+    def _cut_want(self) -> float:
+        """dB the current song should be turned down by: 0 when off or its loudness is not known."""
+        t = self.current
+        g = self.level(t) if self.level is not None and t is not None else None
+        return 0.0 if g is None else min(0.0, max(LEVEL_MOST, LEVEL_TARGET - g))
+
+    def _level_song(self, glide: bool) -> None:
+        """The cut for this song: at once on a new song, glided to when it changes mid-song."""
+        now = _mono()
+        if glide and now - self._cut_at < 0.2:
+            return
+        want, most = self._cut_want(), LEVEL_GLIDE * min(0.5, now - self._cut_at)   # a pause is not a glide
+        self._cut_at = now
+        if want == self._cut:
+            return
+        self._cut = max(self._cut - most, min(self._cut + most, want)) if glide else want
+        self._apply_gain()
 
     def _mixer_holds(self) -> None:
         if not self._gain_one:
@@ -886,6 +1578,7 @@ class LocalPlayer(QObject):
                     self._resume_at = to
                     self._snap = (to, now, self._snap[2], self._snap[3])
                 return
+            self._blend_drop("a seek")
             self._seek = [to, now, None]
             with self._lock:
                 self._snap = (to, now, self._snap[2], self._snap[3])
@@ -899,12 +1592,16 @@ class LocalPlayer(QObject):
             self.step(-1)
         elif what == "volume":
             self.set_volume(arg)
+        elif what == "sing-want":      # a stream has just been kept: it can be sung over now
+            self._sing_apply()
+            self._sing_want()
 
     def _sample(self) -> None:
         if self.player is None:
             return
         from PyQt6.QtMultimedia import QMediaPlayer
         on = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        was_on = self._snap[2]
         if on:
             self._paused_at = None
         elif self._snap[2] and self._paused_at is None:
@@ -923,8 +1620,13 @@ class LocalPlayer(QObject):
                     self._seek[2] = pos        # the old place, then where the seek landed
                 pos = to                       # refilling: the words wait at the line
         if on:
+            if length > 0 and (self._blend is not None or self.fade_s > 0 or self.gapless):
+                self._blend_watch((length - pos) / self.rate)
+            self._level_song(glide=True)
             self._heard = pos
-            if pos >= HS.HEARD_AFTER and self.store is not None and self._kept_for is not self.current:
+            # (Sing needs the file: with it on, a stream is kept as soon as it plays)
+            if pos >= (SING_KEEP_AFTER if self.sing_on else HS.HEARD_AFTER) and self.store is not None \
+                    and self._kept_for is not self.current:
                 self._keep_heard()
         if abs(pos - self._snap[0]) > 0.001 or not on:
             if self._stalled_at is not None:
@@ -940,6 +1642,9 @@ class LocalPlayer(QObject):
             self._snap = (pos, now, on, length)
         if not on and self.player.playbackState() == QMediaPlayer.PlaybackState.StoppedState:
             self._tick.stop()
+            if was_on and self.current is not None and _mono() - self._stop_asked > 1.0:
+                t, src, at = self.current, self.player.source(), pos
+                QTimer.singleShot(self.STOP_WAIT, lambda: self._unasked_stop(t, src, at))
         elif on and length and pos >= length - 1.0 and now - self._moved_at > self.END_STUCK:
             # at the end and not moving, but never said EndOfMedia: it has finished
             self._moved_at = now
@@ -959,14 +1664,14 @@ class LocalPlayer(QObject):
         elif on and self._seek is not None:
             pos, at, held = self._seek[0], now, True     # sought: words wait for the audio there
         elif on and now - self._moved_at < self.STALL:
-            pos, at = pos + (now - at), now
+            pos, at = pos + (now - at) * self.rate, now
         elif on:
             at, held = now, True            # stalled (buffering): hold where the audio is
         if held:
             self._floor = pos
-        elif on and OD.delay():
+        elif on and self._out_lag():
             # Qt's position is ahead of the sound by the output's delay; not back before a hold's end
-            q = pos - OD.delay()
+            q = pos - self._out_lag()
             pos = max(q, self._floor) if self._floor <= pos else max(0.0, q)
         if t.get("stream"):
             sid = self.resolver.spotify_of(t) if self.resolver else t.get("spotify", "")
@@ -974,14 +1679,14 @@ class LocalPlayer(QObject):
             tid = sid or (None if self.loading else _key(t.get("title", ""), t.get("artist", "")))
             # An id found mid-song reloads its lyrics: welcome where the name key had no Spotify id
             # (Spicy was never asked), not where the window had found its own (2026-10-30).
-            held = self._tid_held
-            if held is None or held[0] is not t:
+            kept = self._tid_held             # not `held`: that is the audio hold this reading sends
+            if kept is None or kept[0] is not t:
                 if tid:
                     self._tid_held = (t, tid)
-            elif tid and tid != held[1]:
+            elif tid and tid != kept[1]:
                 import lyric_sources as LS
-                if LS.spotify_id_known(held[1]) not in (None, "", tid):
-                    tid = held[1]
+                if LS.spotify_id_known(kept[1]) not in (None, "", tid):
+                    tid = kept[1]
             if self.loading:
                 pos, on, length = (self._resume_at or 0.0), False, (t.get("ms") or 0) / 1000.0
         else:
@@ -990,7 +1695,7 @@ class LocalPlayer(QObject):
             if self.ident is not None and self.ident.pending(t) and now - self._changed_at < self.IDENT_WAIT:
                 tid = None
         return {"tid": tid,
-                "status": "Playing" if on else "Paused", "pos": pos, "at": at, "held": held,
+                "status": "Playing" if on else "Paused", "pos": pos, "at": at, "held": held, "rate": self.rate,
                 "volume": self.volume, "source": "local", "who": APP,
                 "meta": {"title": t.get("title", ""), "artist": t.get("artist", ""),
                          "artists": [a.get("name", "") for a in t.get("artists") or [] if isinstance(a, dict)],
@@ -1019,6 +1724,11 @@ class LocalOverlay:
         self.pinned: str | None = None      # "mild", "spotify", a session's name, or None
         self.pin_name = ""
         self.pin_lost = ""                  # set when a pinned player went away (for a toast)
+        self.radio = None                   # radio.RadioPlayer once the window has one: in front of both
+
+    def on_air(self) -> bool:
+        """A radio station is what the window follows."""
+        return self.radio is not None and self.radio.active
 
     def _session(self):
         """The part that lists every player (bus / media transport / now-playing), if any."""
@@ -1058,20 +1768,43 @@ class LocalOverlay:
     def mine(self) -> bool:
         return self.local.active and self.local.current is not None
 
+    def remote_name(self) -> str:
+        """"Mild Lyrics on <device>" while Mild Connect's playing device is followed, else ""."""
+        return (self.pin_name or "Mild Connect") if self._remote() is not None else ""
+
     @property
     def name(self) -> str:
-        return APP if self.mine() else getattr(self.inner, "name", "")
+        if self._remote() is not None:
+            return self.remote_name()
+        return APP if self.mine() or self.on_air() else getattr(self.inner, "name", "")
 
     @property
     def app(self) -> str:
-        # as its sound is named in the mixer (PULSE_PROP application.name), for audio_sink
-        return "mild lyrics" if self.mine() else getattr(self.inner, "app", "spotify")
+        # as its sound is named in the mixer (PULSE_PROP application.name), for audio_sink;
+        # another device's sound is in no mixer here, so its name matches none
+        if self._remote() is not None:
+            return self.remote_name().lower()
+        return "mild lyrics" if self.mine() or self.on_air() else getattr(self.inner, "app", "spotify")
 
     @property
     def HAS_VOLUME(self) -> bool:                       # noqa: N802
-        return True if self.mine() else bool(getattr(self.inner, "HAS_VOLUME", False))
+        if self._remote() is not None:
+            return True                                 # Connect carries the device's volume
+        return True if self.mine() or self.on_air() else bool(getattr(self.inner, "HAS_VOLUME", False))
+
+    def _remote(self):
+        """Mild Connect's playing device, while it is the one pinned: read and steered here, in front of
+        everything, so it is followed whatever else this machine can read (no bus, no Spotify)."""
+        r = getattr(self, "remote", None)
+        return r if r is not None and self.pinned == getattr(r, "WHO", "") else None
 
     def read(self, want_volume: bool) -> dict:
+        r = self._remote()
+        if r is not None:
+            got = r.transport_reading(want_volume)
+            if got is not None:
+                return got
+            self.pin_lost, self.pinned = self.pin_name or "the other device", None
         if self.pinned not in (None, "mild", "spotify"):
             sess = self._session()
             if sess is not None and sess.pinned is None:
@@ -1079,6 +1812,17 @@ class LocalOverlay:
                 self.pin_lost, self.pinned = self.pin_name or "the pinned player", None
                 if hasattr(self.inner, "pin_side"):
                     self.inner.pin_side = None
+        if self.on_air():
+            if not self.radio.playing and self.radio.paused_for() > self.HAND_BACK:
+                # the station is paused and something plays elsewhere (the own player too): follow that
+                try:
+                    got = self.local.reading() if self.mine() else self.inner.read(want_volume)
+                except Exception:                            # noqa: BLE001
+                    got = None
+                if got is not None and got.get("status") == "Playing":
+                    self.radio.active = False       # only the flag: this is the clock's thread
+                    return got
+            return self.radio.reading()
         if self.mine():
             if (self.pinned != "mild" and not self.local.playing()
                     and self.local.paused_for() > self.HAND_BACK):
@@ -1096,22 +1840,35 @@ class LocalOverlay:
     @property
     def holds_seeks(self) -> bool:
         """Its readings say "held" until a seek is heard: the clock waits from the seek on."""
-        return self.mine()
+        return self.mine() and not self.on_air()
 
     def seek(self, seconds: float) -> None:
+        if self._remote() is not None:
+            self.remote.command("seek", seconds)
+            return
+        if self.on_air():
+            return                              # a live stream has no other place
         if self.mine():
             self.local.tell("seek", seconds)
         else:
             self.inner.seek(seconds)
 
     def set_volume(self, v: float) -> None:
-        if self.mine():
+        if self._remote() is not None:
+            self.remote.command("volume", v)
+        elif self.on_air():
+            self.radio.set_volume(v)
+        elif self.mine():
             self.local.tell("volume", v)
         else:
             self.inner.set_volume(v)
 
     def command(self, name: str) -> None:
-        if self.mine():
+        if self._remote() is not None:
+            self.remote.command(name)
+        elif self.on_air():
+            self.radio.command(name)            # PlayPause; the window says a station has no next
+        elif self.mine():
             self.local.tell(name)
         else:
             self.inner.command(name)

@@ -4,6 +4,7 @@ invented."""
 from __future__ import annotations
 
 import bisect
+import copy
 import pathlib
 import sys
 
@@ -111,10 +112,48 @@ def cut_syllable(doc: Doc, idx: int, voice: int, k: int,
     return f"cut {'|'.join(pieces)}"
 
 
+def keep_times(g: Group, at: int, was: list[Syl]) -> None:
+    """Give the pieces from `at` back the times `was` (the word before it was
+    re-cut) had at every seam the two share; new seams keep their share."""
+    got = _recut([y.text for y in g.syls[at:]], was, was[-1]) if was else None
+    if not got:
+        return
+    cut = [y.text for y in got]
+    for m in range(1, len(g.syls) - at + 1):
+        if [y.text for y in g.syls[at:at + m]] == cut:
+            for y, r in zip(g.syls[at:at + m], got):
+                y.start, y.end = r.start, r.end
+            return
+
+
+def _bare_key(texts: list[str]) -> tuple | None:
+    """A word's cut without case or surrounding punctuation, to compare by."""
+    from . import syllables as SY
+    bits = SY.bare_pieces("".join(texts), list(texts))
+    return tuple(b.lower() for b in bits) if bits else None
+
+
+def copies_cut_as(doc: Doc, pieces: list[str], skip=()) -> list[tuple]:
+    """Every copy of a word cut into these pieces (ignoring case and
+    punctuation), as (line, voice, first syllable), leaving out `skip`."""
+    key = _bare_key(pieces)
+    if key is None:
+        return []
+    out = []
+    for i, ln in enumerate(doc.lines):
+        for v, g in enumerate(ln.groups()):
+            for run in g.words():
+                if (i, v, run[0]) not in skip and _bare_key(
+                        [g.syls[k].text for k in run]) == key:
+                    out.append((i, v, run[0]))
+    return out
+
+
 def split_everywhere(doc: Doc, word: str, pieces: list[str],
-                     skip: tuple | None = None) -> int:
+                     skip: tuple | None = None, only=None) -> int:
     """Spell every other copy of this word the same way, ignoring case and
-    surrounding punctuation; re-cuts copies already split. Returns how many."""
+    surrounding punctuation; re-cuts copies already split. `only`: just these
+    (line, voice, first syllable) copies. Returns how many."""
     want = "".join(pieces)
     if not want or not word:
         return 0
@@ -130,28 +169,35 @@ def split_everywhere(doc: Doc, word: str, pieces: list[str],
                 run = g.words()[w]
                 if skip is not None and (i, v, run[0]) == skip:
                     continue
+                if only is not None and (i, v, run[0]) not in only:
+                    continue
                 here = g.word_text(run)
                 head, core, tail = SL.peel(here)
-                if core.lower() != key:
-                    continue
-                if len(run) > 1:
-                    merge_syllables(doc, i, v, run[0], run[-1])
-                    run = [run[0]]
-                s = g.syls[run[0]]
-                if len(s.text) != len(here) or len(core) != sum(lens):
+                if core.lower() != key or len(core) != sum(lens):
                     continue
                 at, made = len(head), []
                 for n in lens:
-                    made.append(s.text[at:at + n])
+                    made.append(here[at:at + n])
                     at += n
                 made[0] = head + made[0]
                 made[-1] = made[-1] + tail
-                if "".join(made) != s.text or not all(made):
+                if "".join(made) != here or not all(made):
+                    continue
+                was = [copy.copy(g.syls[k]) for k in run]
+                if [y.text for y in was] == made:
+                    continue                # already cut so: times stay
+                if len(run) > 1:
+                    merge_syllables(doc, i, v, run[0], run[-1])
+                s = g.syls[run[0]]
+                if s.text != here:
+                    g.syls[run[0]:run[0] + 1] = was
                     continue
                 got = _spread(made, s)
                 got[-1].part = s.part
                 g.syls[run[0]:run[0] + 1] = got
                 _deal_roman(doc, i, v, run[0], len(got), s.roman)
+                if len(was) > 1:
+                    keep_times(g, run[0], was)
                 done += 1
     return done
 
@@ -175,17 +221,19 @@ def syllabify(doc: Doc, idx: int, voice: int, words: list[int] | None = None,
         if len(run) > 1 and not resplit:
             done += _join_ruby(doc, idx, voice, g, run)
             continue
+        was = None
         if len(run) > 1:
             if SY.is_accepted(g.word_text(run), [g.syls[i].text for i in run],
                               lang):
                 continue
+            was = [g.syls[i] for i in run]
             merge_syllables(doc, idx, voice, run[0], run[-1])
             run = [run[0]]
         s = g.syls[run[0]]
         pieces = SY.split(s.text, method, lang, unit, ja)
         if len(pieces) < 2:
             continue
-        made = _spread(pieces, s)
+        made = (_recut(pieces, was, s) if was else None) or _spread(pieces, s)
         g.syls[run[0]:run[0] + 1] = made
         _deal_roman(doc, idx, voice, run[0], len(made), s.roman)
         done += 1
@@ -263,6 +311,46 @@ def _join_ruby(doc: Doc, idx: int, voice: int, g: Group, run: list) -> int:
         if len(hit) > 1 and merge_syllables(doc, idx, voice, hit[0], hit[-1]):
             joined += 1
     return joined
+
+
+def _recut(pieces: list[str], was: list[Syl], s: Syl) -> list[Syl] | None:
+    """A timed word cut again: every boundary it already had keeps its
+    times, and only a new cut inside an old syllable shares that syllable's
+    time by letters. None when the pieces do not spell the old syllables."""
+    if "".join(pieces) != "".join(y.text for y in was):
+        return None
+    edges, at = [], 0                     # (from, to, syllable) in letters
+    for y in was:
+        edges.append((at, at + len(y.text), y))
+        at += len(y.text)
+
+    def when(p: int, opening: bool):
+        """The time at letter p, as a piece's start or as its end."""
+        for a, b, y in edges:
+            if not (a <= p < b if opening else a < p <= b):
+                continue
+            if not y.timed:
+                return None
+            if p == (a if opening else b):
+                return y.start if opening or y.end is None else y.end
+            if y.end is not None and y.end > y.start:
+                return y.start + (y.end - y.start) * (p - a) / (b - a)
+            return y.start
+        return None
+
+    out, at = [], 0
+    for i, p in enumerate(pieces):
+        a, b = when(at, True), when(at + len(p), False)
+        if a is None:
+            b = None
+        elif b is None or b < a:
+            b = a
+        at += len(p)
+        text, part = p, (True if i < len(pieces) - 1 else s.part)
+        if p != p.rstrip() and p.strip():
+            text, part = p.rstrip(), False
+        out.append(Syl(text, a, b, part))
+    return [y for y in out if y.text] or None
 
 
 def _spread(pieces: list[str], s: Syl) -> list[Syl]:
@@ -1333,6 +1421,92 @@ def _nearest(marks: list[float], t: float, floor: float | None = None):
                                      or abs(marks[c] - t) < abs(best - t)):
             best = marks[c]
     return best
+
+
+SNAP_GAP = 0.06         # a snapped tap keeps this far from its neighbours
+SNAP_WEAK = 0.5         # cost of a mark with no strength, in reaches
+SNAP_CONTEST = 0.15     # a runner-up this close in cost: leave the tap alone
+SNAP_SAME = 0.015       # nearer than this, the tap already is on it
+SNAP_SURE_REACH = 1.75  # reach at full confidence, times the set reach
+SNAP_JOIN = 0.03        # two candidates this close are one place
+
+
+def snap_tap(pos: float, kind: str, starts, strength=None, ends=(),
+             lo: float | None = None, hi: float | None = None,
+             reach: float = 0.05, hiss=None, least: float = 0.0,
+             notes=None, reach_sure: float | None = None, place=None,
+             open_next: bool = False) -> tuple[float, str]:
+    """A tapped time and how it moved: "" (left), "attack", "hiss",
+    "contested" or "kept clear" (held at `lo`). `lo`/`hi` bound the result,
+    unless the tap is over SNAP_GAP past one (lines meant to overlap);
+    `hiss(t, lo)` finds the hiss into an attack; starts under `least` are never
+    taken; reach grows to `reach_sure` at full strength; `place(t, is_hiss)`
+    fine-tunes the pick; `open_next`: a late tap leaves the next attack alone."""
+    import bisect
+    if lo is not None and pos < lo - SNAP_GAP:
+        lo = None                  # well before its neighbour: an overlap
+    if hi is not None and pos > hi + SNAP_GAP:
+        hi = None
+    if lo is not None and pos < lo:
+        return float(lo), "kept clear"
+    strength = strength or {}
+    if notes is None:
+        notes = {t for t, v in strength.items() if v <= 0.25 + 1e-9}
+    notes = set(notes)
+    pts = sorted(set(starts or ()) | (set(ends or ()) if kind == "end"
+                                      else set()))
+    back = 0.25 if hiss is not None else 0.0
+    top = max(reach, reach_sure or reach)
+    a = bisect.bisect_left(pts, pos - top)
+    b = bisect.bisect_right(pts, pos + top + back)
+    cands = []                               # (cost, target, is_hiss, mark)
+    for m in pts[a:b]:
+        target, d, via = m, abs(m - pos), False
+        if hiss is not None:
+            h = hiss(m, lo)
+            if h is not None and h < m:
+                target, via = h, True
+                d = min(d, abs(h - pos))
+        sure = float(strength.get(m, 0.5 if kind != "end" else 1.0))
+        far = reach
+        if top > reach and m in strength:
+            far += (top - reach) * min(1.0, max(0.0, (sure - least)
+                                                / max(1e-9, 1.0 - least)))
+        if d > far:
+            continue
+        if (lo is not None and target < lo) or (hi is not None and target > hi):
+            continue
+        if sure < least and not via:         # a found hiss is its own evidence
+            continue
+        weak = 1.0 - sure
+        cands.append((d / far + SNAP_WEAK * weak, target, via, m))
+    if any(c[3] not in notes for c in cands):
+        cands = [c for c in cands if c[3] not in notes]
+    if open_next and kind == "start" and lo is not None:
+        # a sure attack passed over between lo and the tap: the tap is late,
+        # and an attack after it is the next (untimed) syllable's
+        i, j = bisect.bisect_left(pts, lo), bisect.bisect_left(pts, pos - SNAP_SAME)
+        if any(strength.get(m, 0.5) >= max(least, 1e-9) and m not in notes
+               for m in pts[i:j]):
+            cands = [c for c in cands if c[1] <= pos]
+    if not cands:
+        return pos, ""
+    cands.sort()
+    best = cands[0]
+    rival = next((c for c in cands[1:]
+                  if abs(c[1] - best[1]) > SNAP_JOIN), None)
+    if rival is not None and rival[0] - best[0] < SNAP_CONTEST:
+        return pos, "contested"
+    got = float(best[1])
+    if place is not None:
+        got = float(place(got, best[2]))
+        if lo is not None:
+            got = max(got, lo)
+        if hi is not None:
+            got = min(got, hi)
+    if abs(got - pos) < SNAP_SAME:
+        return pos, ""
+    return max(0.0, got), ("hiss" if best[2] else "attack")
 
 
 def vocal_bias(doc: Doc, indices, starts: list[float],
@@ -3217,3 +3391,177 @@ def take_times(pool: list, line, prefer: int | None = None) -> None:
                 out.append(s)
         g.syls = out
     line.start, line.end = line.span()
+
+
+# ------------------------------------------------------------ find / replace
+_APOS = "'’‘`"
+
+
+def fold_map(text: str) -> tuple[str, list[int]]:
+    """`text` as the find bar compares it (case, accents and punctuation set
+    aside), and for each folded character where it came from."""
+    import unicodedata
+    out, at = [], []
+    for i, ch in enumerate(text):
+        for c in unicodedata.normalize("NFKD", ch.casefold()):
+            if unicodedata.combining(c) or c in _APOS:
+                continue
+            c = c if c.isalnum() else " "
+            if c == " " and (not out or out[-1] == " "):
+                continue
+            out.append(c)
+            at.append(i)
+    if out and out[-1] == " ":
+        out.pop()
+        at.pop()
+    return "".join(out), at
+
+
+def fold(text: str) -> str:
+    return fold_map(text)[0]
+
+
+def find_spans(text: str, query: str) -> list[tuple[int, int]]:
+    """Where `query` is in `text`, folded, as (from, to) in `text` itself.
+    Punctuation the query starts or ends with is taken where the text has it;
+    a query of punctuation alone is matched as written."""
+    import unicodedata
+    folded, at = fold_map(text)
+    want = fold(query)
+    raw = query.strip()
+    if not want:
+        # Nothing but punctuation: found as written, since the fold drops it.
+        out, p = [], text.find(raw) if raw else -1
+        while p >= 0:
+            out.append((p, p + len(raw)))
+            p = text.find(raw, p + len(raw))
+        return out
+    inner = [n for n, c in enumerate(raw) if c.isalnum()]
+    head, tail = (raw[:inner[0]], raw[inner[-1] + 1:]) if inner else ("", "")
+    out, p = [], folded.find(want)
+    while p >= 0:
+        a, b = at[p], at[p + len(want) - 1] + 1
+        while b < len(text) and unicodedata.combining(text[b]):
+            b += 1
+        if tail and text.startswith(tail, b):
+            b += len(tail)
+        if head and text.endswith(head, 0, a):
+            a -= len(head)
+        if not out or a >= out[-1][1]:
+            out.append((a, b))
+        p = folded.find(want, p + len(want))
+    return out
+
+
+def row_has(g: Group, query: str) -> bool:
+    """Whether the row's text holds `query`, as replace_in would find it."""
+    return bool(find_spans(_flat_group(g)[0], query))
+
+
+def _flat_group(g: Group) -> tuple[str, list[tuple[int, int]]]:
+    """The group written out, and each syllable's (from, to) in it."""
+    flat, where = "", []
+    for k, s in enumerate(g.syls):
+        t = s.text if s.part else s.text.rstrip()
+        where.append((len(flat), len(flat) + len(t)))
+        flat += t
+        if not s.part and k < len(g.syls) - 1:
+            flat += " "
+    return flat, where
+
+
+def _reword(old: list[Syl], new: str) -> list[Syl]:
+    """A word respelled over its own syllables: cut where it was when it is
+    still much the same word, else one syllable over the word's whole time."""
+    import difflib
+    was = "".join(s.text for s in old)
+    if was == new:
+        return old
+    alike = difflib.SequenceMatcher(None, was.casefold(), new.casefold(),
+                                    autojunk=False).ratio() >= 0.6
+    pieces = _share([s.text for s in old], new) if alike else None
+    if pieces:
+        for s, p in zip(old, pieces):
+            if s.text != p:
+                s.text, s.roman = p, ""
+        return old
+    starts = [s.start for s in old if s.start is not None]
+    ends = [s.end if s.end is not None else s.start for s in old
+            if s.start is not None]
+    return [Syl(new, min(starts) if starts else None,
+                max(ends) if ends else None)]
+
+
+def _replace_span(g: Group, a: int, b: int, new: str) -> None:
+    """Characters a..b of the written-out group become `new`.
+
+    Words outside the span are not touched. The same number of words keeps
+    each word's times; otherwise only words still spelled as before do."""
+    import difflib
+    from .model import _clean_line, words_in
+    flat, where = _flat_group(g)
+    runs = [r for r in g.words()
+            if where[r[0]][0] < b and where[r[-1]][1] > a]
+    if not runs:
+        return
+    lo, hi = where[runs[0][0]][0], where[runs[-1][-1]][1]
+    words = words_in(_clean_line(flat[lo:a] + new + flat[b:hi]))
+    olds = [[g.syls[k] for k in r] for r in runs]
+    if len(words) == len(olds):
+        made = [_reword(o, w) for o, w in zip(olds, words)]
+    else:
+        made = []
+        was = [_norm_word("".join(s.text for s in o)) for o in olds]
+        now = [_norm_word(w) for w in words]
+        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(
+                None, was, now, autojunk=False).get_opcodes():
+            if tag == "equal":
+                made += [_reword(olds[i1 + n], words[j1 + n])
+                         for n in range(i2 - i1)]
+            else:
+                made += [[Syl(w)] for w in words[j1:j2]]
+    for syls in made:
+        for s in syls[:-1]:
+            s.part = True
+        syls[-1].part = False
+    g.syls[runs[0][0]:runs[-1][-1] + 1] = [s for syls in made for s in syls]
+
+
+def replace_in(doc: Doc, idx: int, voice: int, query: str, new: str) -> int:
+    """Replace every `query` in one row's text with `new`; how many were.
+    A row left with no words goes the way delete_syllables takes it."""
+    g = _at(doc, idx, voice)
+    if not g:
+        return 0
+    spans = find_spans(_flat_group(g)[0], query)
+    for a, b in reversed(spans):
+        _replace_span(g, a, b, new)
+    if not spans:
+        return 0
+    _tidy(g)
+    ln = doc.lines[idx]
+    if not g.syls:
+        if voice and voice - 1 < len(ln.bg):
+            del ln.bg[voice - 1]
+        elif ln.bg:
+            ln.lead = ln.bg.pop(0)
+        else:
+            del doc.lines[idx]
+            return len(spans)
+    if ln.start is not None:
+        lo, hi = ln.span()
+        if lo is not None:
+            ln.start, ln.end = lo, hi
+    return len(spans)
+
+
+def replace_all(doc: Doc, rows, query: str, new: str) -> tuple[int, list]:
+    """replace_in over `rows` of (line, voice), last first so a removed row
+    moves nobody else: (how many replaced, the rows changed)."""
+    done, changed = 0, []
+    for i, v in sorted(set(rows), reverse=True):
+        n = replace_in(doc, i, v, query, new)
+        if n:
+            done += n
+            changed.append((i, v))
+    return done, changed[::-1]

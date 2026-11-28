@@ -1,5 +1,13 @@
 # `mild-lyrics/gpu_canvas.py`
 
+## 2026-11-28 — "auto" picks the GPU on Windows
+
+`AUTO_ON` (TESTED + "windows") decides auto; TESTED itself is unchanged, so Windows still gives up on a
+swap that freezes (STALL_S) and frame-ahead stays "on"-only there. A laptop (Iris Xe, 125%) drew on the
+CPU at 1.65 cores with mesh + amll + blur, most of it Qt's pool filtering full-window pictures
+(lyrics_gui.md, same date). GPU "on" had already run there at 50+ fps in October. Memory minimal still
+forces the CPU (`gpu_wanted`), and the row shows "auto · GPU" or "auto · CPU" as before.
+
 ## 2026-10-16 — Windows: no wait for vsync, and a swap that freezes gives up
 
 **Reported** from somebody else's Windows PC with GPU drawing "on": slow, or

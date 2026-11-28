@@ -41,3 +41,13 @@ On the real window offscreen (scratch config and cache, no network), Superhero's
 Not done: a video whose lyrics only come unsynced (Genius) gets nothing, though its uploaded subtitles could line-time it.
 
 Tests: tests/test_yt_captions.py (14).
+
+## 2026-11-23: by sound first, for an upload of another length
+
+This Is America's video (`VYOjWnS4cMY`, 245.0s) played in Mild Lyrics with lyrics on the 225.8s album clock. It has no captions in hand, so nothing moved them. A typed offset of 4.15s fixed the intro but not the silence in the middle.
+
+Now, when Mild Lyrics plays a chosen upload whose length is off Apple's `card_ms` by more than `DURATION_SLACK`, `yt_retime` resolves the album cut by name and Apple's length. That is one prefetch-lane ask, waited for up to `RELEASE_WAIT`. Then `MV.audio_map` finds the upload's sound in it, and `YC.shifted` moves each line by its stretch. The upload's own sound is the heard file or its playing link, so it needs no lookup of its own. The map is kept in `youtube-captions/<vid>.audio.json` under the album length. Captions are the fallback.
+
+Measured on that video: album 0–160.6s at +4.14s (intro), 160.8–223.7s at +19.98s (a 15.8s silence).
+
+Hand offsets on moved lyrics are kept under `#<upload>~moved`. One typed against the unmoved lyrics would otherwise be added on top of the map.

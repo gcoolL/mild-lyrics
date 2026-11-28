@@ -120,10 +120,13 @@ class NetCheck(QObject):
 def norm(s: str) -> str:
     s = unicodedata.normalize("NFKD", s or "").lower()
     s = re.sub(r"[\u0300-\u036f]", "", s)              # "vämpp" is "vampp", not "va mpp"
+    whole = s
     s = re.sub(r"[\(\[].*?[\)\]]", " ", s)
     s = re.sub(r"\b(feat|ft)\.?\b.*", " ", s)
     s = re.sub(r"['’‘ʼ`]", "", s)                     # "isn't" is "isnt", not "isn t"
-    return re.sub(r"[^\w]+", " ", s).strip()
+    out = re.sub(r"[^\w]+", " ", s).strip()
+    # A name that is all brackets ("[aether]") keeps them: emptied, every such name was one song
+    return out or re.sub(r"[^\w]+", " ", re.sub(r"['’‘ʼ`]", "", whole)).strip()
 
 
 # ================================================================ Deezer
@@ -139,7 +142,8 @@ def _dz_track(t: dict, album: dict | None = None) -> dict | None:
             "album": al.get("title", ""), "album_uri": f"deezer:album:{al['id']}" if al.get("id") else "",
             "art": al.get("cover_xl") or al.get("cover_big") or "", "ms": int(t.get("duration") or 0) * 1000,
             "plays": int(t.get("rank") or 0), "isrc": t.get("isrc") or "", "kind": "track",
-            "clean": t.get("explicit_content_lyrics") == 3}     # Deezer's 3: the edited (clean) cut
+            "clean": t.get("explicit_content_lyrics") == 3,     # Deezer's 3: the edited (clean) cut
+            "disc": int(t.get("disk_number") or 0), "no": int(t.get("track_position") or 0)}
 
 
 def _dz_album(a: dict, artist: dict | None = None) -> dict:
@@ -464,13 +468,34 @@ def _song_title_key(title: str) -> str:
     return re.sub(r"[\W_]+", "", t.casefold())
 
 
+def _dz_album_tracks(i: str) -> list[dict]:
+    """Every song of an album, with its disc and its number on it. The album object's own list
+    stops at 25 (a 57-song deluxe edition showed under half) and says nothing of discs."""
+    out, url = [], f"{DZ}/album/{i}/tracks?limit=200"
+    while url and len(out) < 1000:
+        got = _get(url)
+        out += got.get("data") or []
+        url = got.get("next") if str(got.get("next") or "").startswith(DZ) else ""
+    return out
+
+
 def dz_album(uri: str) -> dict:
-    a = _get(f"{DZ}/album/{_id(uri)}")
+    i = _id(uri)
+    with CF.ThreadPoolExecutor(2) as ex:
+        ft = ex.submit(_laned(_dz_album_tracks), i)
+        a = _get(f"{DZ}/album/{i}")
+        try:
+            rows = ft.result() or []
+        except Exception:                                    # noqa: BLE001
+            rows = []
+    rows = rows or ((a.get("tracks") or {}).get("data") or [])
     out = _dz_album(a)
     ar = a.get("artist") or {}
+    tracks = [x for x in (_dz_track(t, a) for t in rows) if x]
+    tracks = [t for _n, t in sorted(enumerate(tracks), key=lambda e: (max(1, e[1]["disc"]), e[1]["no"] or e[0]))]
     out.update(type=(a.get("record_type") or "album").lower(), label=a.get("label", ""),
                artists=[{"name": ar.get("name", ""), "uri": f"deezer:artist:{ar['id']}" if ar.get("id") else ""}],
-               tracks=[x for x in (_dz_track(t, a) for t in ((a.get("tracks") or {}).get("data") or [])) if x])
+               tracks=tracks)
     return out
 
 
@@ -960,8 +985,9 @@ def _embed(kind: str, sid: str) -> dict:
 
 def sp_album(uri: str) -> dict:
     """A Spotify album from its public embed page, for while Spotify is away; it carries
-    a pre-release's moment, and its unannounced tracks as locked "Track 3" rows."""
+    a pre-release's moment, and its tracks not out yet (unannounced "Track 3" rows too) as locked."""
     e = _embed("album", uri.rsplit(":", 1)[-1])
+    pre = bool(e.get("isPreRelease"))
     imgs = [i for i in (e.get("visualIdentity") or {}).get("image") or [] if i.get("url")]
     art = max(imgs, key=lambda i: i.get("maxWidth") or 0)["url"] if imgs else ""
     by = (e.get("subtitle") or "").replace("\xa0", " ")
@@ -969,7 +995,7 @@ def sp_album(uri: str) -> dict:
     tracks = [{"uri": t["uri"], "uid": "", "name": t.get("title", ""), "sub": t.get("subtitle", "") or by,
                "artists": [{"name": n.strip(), "uri": ""} for n in (t.get("subtitle") or by).split(",") if n.strip()],
                "album": e.get("name", ""), "album_uri": e.get("uri", uri), "art": art,
-               "ms": int(t.get("duration") or 0), "locked": not t.get("isPlayable") and not t.get("duration")}
+               "ms": int(t.get("duration") or 0), "locked": not t.get("isPlayable") and (pre or not t.get("duration"))}
               for t in e.get("trackList") or [] if (t.get("uri") or "").startswith("spotify:track:")]
     return {"uri": e.get("uri", uri), "name": e.get("name", ""), "year": when[:4], "type": e.get("type", "album"),
             "label": "", "art": art, "release": when if e.get("isPreRelease") else "",
@@ -1203,6 +1229,11 @@ def _ytdl(opts: dict):
     import yt_dlp
     import music_video as MV
     base = {"quiet": True, "no_warnings": True, "skip_download": True, "noplaylist": True}
+    try:
+        import ytdlp_fresh
+        base["js_runtimes"] = ytdlp_fresh.js_runtimes()      # not deno alone (yt-dlp's default)
+    except Exception:                                        # noqa: BLE001
+        pass
     if time.time() < MV.V4_ONLY[0]:
         base["source_address"] = "0.0.0.0"              # IPv4: YouTube flagged the IPv6 address
     return yt_dlp.YoutubeDL({**base, **opts})
@@ -1274,7 +1305,7 @@ def _audio(video: str) -> tuple[str, float, float]:
         import pasted_links                  # yt-dlp no longer reads Bandcamp's pages (2026-10)
         return pasted_links.bandcamp_audio(url)
     import music_video as MV
-    if yt_blocked():
+    if yt_blocked() and "soundcloud.com/" not in url:
         raise YouTubeBlocked("YouTube asked to confirm we are not a bot")
     v4 = time.time() < MV.V4_ONLY[0]
     try:
@@ -1295,7 +1326,19 @@ def _audio(video: str) -> tuple[str, float, float]:
         YC.LINKS[info["id"]] = YC.links_of(info)      # its captions, for the lyrics on its clock
     stream = info.get("url") or ""
     exp = re.search(r"[?&]expire=(\d+)", stream)
-    return stream, float(info.get("duration") or 0), float(exp.group(1)) if exp else time.time() + 3600
+    return stream, float(info.get("duration") or 0), float(exp.group(1)) if exp else _policy_end(stream)
+
+
+def _policy_end(url: str) -> float:
+    """When a CloudFront-signed link (SoundCloud's HLS) stops opening: its Policy's
+    DateLessThan, ~5 min after it was made, not its 2-hour expires=."""
+    m = re.search(r"[?&]Policy=([^&]+)", url)
+    try:
+        p = m.group(1).replace("-", "+").replace("_", "=").replace("~", "/")
+        st = json.loads(base64.b64decode(p + "=="))["Statement"][0]
+        return float(st["Condition"]["DateLessThan"]["AWS:EpochTime"])
+    except Exception:                                    # noqa: BLE001
+        return time.time() + 3600
 
 
 def save_stream(url: str, folder: pathlib.Path, name: str) -> str:
@@ -1347,9 +1390,11 @@ NOT_THEIRS = re.compile(r"\b(tribute|karaoke|in the style of|originally performe
                         r"cover(?:s|ed)?|lullaby|lullabies|piano versions?|string quartet|8[- ]?bit)\b", re.I)
 # what may follow a release's name: "Song - 2011 Remaster" is the song, "Song 2" is not
 TAG_TAIL = re.compile(r"\s+[-–—~～/|]\s.*$")
-PICK_V = 7                  # saved uploads picked before an earlier rule are picked again (v2 took a tribute act,
+PICK_V = 8                  # saved uploads picked before an earlier rule are picked again (v2 took a tribute act,
                             # v3 a clean copy over the explicit one, v4 live uploads at heard lengths, v5 an a cappella cut,
-                            # v6 the clean copy where the explicit one was off the first page)
+                            # v6 the clean copy where the explicit one was off the first page, v7 any upload of the
+                            # right length: SoundCloud's "eggman" for STARSET's unreleased "e n 1 g m a")
+TWIN_V = 1                  # saved uploads checked once against same-named twins with other guests (twin_cut)
 # Uploads that are not the recording, for audio: unlike the music video's NOT_IT, "audio" and
 # "lyrics" uploads stay (they carry the studio track). A word the asked title has is allowed.
 NOT_RECORDING = ("live", "acoustic", "cover", "remix", "instrumental", "karaoke", "nightcore", "demo",
@@ -1663,6 +1708,47 @@ def isrc_release(isrc: str) -> str:
     return ""
 
 
+def twin_cut(title: str, artist: str, length: float, vid: str, toward_only: bool = False) -> str:
+    """The upload of the cut whose guests match the ask, where same-named twins differ only in a guest.
+
+    YouTube Music credits JID on both Enemy releases; Deezer's credits and ISRCs tell them apart.
+    toward_only: switch only to a guest the ask names (a row's own pick, never away from its guest)."""
+    who = norm(artist.split(",")[0])
+    asked = (_credits(artist) | _feat_credits(title)) - {who}
+    if toward_only and not asked:
+        return vid
+    try:
+        q = urllib.parse.quote(dz_query(artist.split(",")[0] + " " + title))
+        rows = _get(f"{DZ}/search?q={q}&limit=25").get("data") or []
+        rows = [r for r in rows if norm(r.get("title", "")) == norm(title)
+                and _credited(who, (r.get("artist") or {}).get("name", ""))
+                and (not length or abs(float(r.get("duration") or 0) - length) <= 2.0)][:TWIN_READS]
+        if len(rows) < 2:
+            return vid
+        with CF.ThreadPoolExecutor(4) as ex:
+            full = [f for f in ex.map(lambda r: _get(f"{DZ}/track/{r['id']}"), rows) if isinstance(f, dict)]
+    except Exception:                                          # noqa: BLE001
+        return vid
+    sets = [({norm(c.get("name", "")) for c in f.get("contributors") or []} - {who}, f.get("isrc", "")) for f in full]
+    if not sets:
+        return vid
+    # the names that alone set two twins apart: Riot's copy credits JID without Arcane or League of Legends
+    gaps = [a ^ b for i, (a, _x) in enumerate(sets) for b, _y in sets[i + 1:] if a ^ b]
+    if not gaps:
+        return vid
+    least = min(map(len, gaps))
+    differ = set().union(*(g for g in gaps if len(g) == least))
+    want = asked & differ
+    if toward_only and not want:
+        return vid
+    for s, isrc in sets:
+        if isrc and s & differ == want:
+            got = isrc_release(isrc)
+            if got:
+                return got
+    return vid
+
+
 def not_recording(title: str):
     """A pattern for uploads that are not the recording `title` names (see NOT_RECORDING)."""
     asked = title.casefold()
@@ -1670,37 +1756,51 @@ def not_recording(title: str):
     return re.compile(rf"\b({'|'.join(words)})\b", re.I)
 
 
+def _letters(s: str) -> str:
+    """An upload's title as letters and digits only, brackets kept: "STARSET - [aether]" is "starsetaether"."""
+    s = unicodedata.normalize("NFKD", s or "").casefold()
+    return "".join(ch for ch in s if ch.isalnum() and not unicodedata.combining(ch))
+
+
 def _candidates(title: str, artist: str, length: float = 0, album: str = "", clean: bool = False,
-                also: float = 0, isrc: str = "") -> list[str]:
+                also: float = 0, isrc: str = "", wide: bool = False) -> list[str]:
     """Uploads of this recording, best first.
 
     local_align.find is the editor's own search -- YouTube by plays and as
     Topic releases, and SoundCloud, judged by length and against live and
     remix cuts. YouTube Music's own release (release_of) comes first: it is
     the master the streaming services carry, and found in half a second. With an ISRC,
-    that very pressing before it (isrc_release)."""
-    exact = isrc_release(isrc) if isrc else ""
-    got = release_of(title, artist, length, album, clean, also)
+    that very pressing before it (isrc_release). wide: the search past them, for when they
+    will not play."""
+    exact = isrc_release(isrc) if isrc and not wide else ""
+    got = [] if wide else release_of(title, artist, length, album, clean, also)
+    if not exact and len(got) > 1:           # same-named twins: the guests decide (see twin_cut)
+        best = twin_cut(title, artist, length, got[0])
+        got = [best] + [v for v in got if v != best]
     if exact or got:
         return [exact] * bool(exact) + [v for v in got if v != exact]
     try:
         import local_align as LA
         a = artist.split(",")[0].strip()
-        found = [u for u, _d in LA.find(f"{a} {title}", length, artist=a, title=title, refuse=not_recording(title))]
+        found = [u for u, _d in LA.find(f"{a} {title}", length, artist=a, title=title, refuse=not_recording(title),
+                                        named=True)]
         if found:
             return found[:5]
     except Exception:                                        # noqa: BLE001
         pass
     q = f"{artist.split(',')[0]} {title}"
     out = []
+    want, who = "".join(norm(title).split()), "".join(norm(artist.split(",")[0]).split())
+    # an upload that names the song, by the artist (in its title or as its channel)
+    names = lambda e: (not want or want in _letters(e.get("title", ""))) and (not who or who in _letters(
+        f"{e.get('title', '')} {e.get('channel') or ''} {e.get('uploader') or ''}"))
     try:
         with _ytdl({"extract_flat": "in_playlist", "playlistend": 4}) as y:
             got = y.extract_info("https://music.youtube.com/search?q=" + urllib.parse.quote_plus(q) + "#songs",
                                  download=False)
         refuse = not_recording(title)
         for e in (got.get("entries") or [])[:4]:
-            if e.get("id") and norm(e.get("title", "")).startswith(norm(title)[:12]) \
-                    and not refuse.search(e.get("title") or ""):
+            if e.get("id") and names(e) and not refuse.search(e.get("title") or ""):
                 out.append(e["id"])
     except ImportError:
         pass
@@ -1710,10 +1810,15 @@ def _candidates(title: str, artist: str, length: float = 0, album: str = "", cle
         with _ytdl({"extract_flat": "in_playlist"}) as y:
             got = y.extract_info(f"ytsearch5:{q} audio", download=False)
         out += [e["id"] for e in (got.get("entries") or []) if e.get("id") and e["id"] not in out
-                and not not_recording(title).search(e.get("title") or "")]
+                and names(e) and not not_recording(title).search(e.get("title") or "")]
     except Exception:                                        # noqa: BLE001
         pass
     return out
+
+
+def _vid(c: str) -> str:
+    """An upload's id, from a bare id or a watch link."""
+    return c.split("v=", 1)[1].split("&", 1)[0] if "v=" in c else c
 
 
 class _Passed(Exception):
@@ -1775,7 +1880,9 @@ class Resolver(QObject):
             return None                      # another guest's cut: _resolve checks it (the kept link skipped that)
         if self._other_pressing(t, self.ids.get(k) or {}):
             return None
-        return got if got and got["expires"] - time.time() > 300 else None
+        # a Policy link (SoundCloud) need only open: its segments last hours, the playlist ~5 min
+        need = 30 if got and "Policy=" in got["url"] else 300
+        return got if got and got["expires"] - time.time() > need else None
 
     @staticmethod
     def _other_pressing(t: dict, saved: dict) -> bool:
@@ -1793,7 +1900,11 @@ class Resolver(QObject):
         return saved.get("spotify", "") if not own or own == saved.get("sp_was") else own
 
     def yt_of(self, t: dict) -> str:
-        return t.get("yt") or (self.ids.get(self.key(t)) or {}).get("yt", "")
+        saved = self.ids.get(self.key(t)) or {}
+        tw = saved.get("twin") or {}
+        if t.get("yt") and not t.get("video") and tw.get("v") == TWIN_V and tw.get("of") == t["yt"]:
+            return tw.get("to") or t["yt"]
+        return t.get("yt") or saved.get("yt", "")
 
     def pick_of(self, t: dict) -> dict | None:
         """The upload a song would play with no search, live link or not: {"yt", "spotify",
@@ -1802,6 +1913,9 @@ class Resolver(QObject):
         vid = t.get("yt") or saved.get("yt", "")
         if not vid or (not t.get("yt") and (saved.get("v", 0) < PICK_V or saved.get("hand"))):
             return None
+        tw = saved.get("twin") or {}
+        if t.get("yt") and not t.get("video") and tw.get("v") == TWIN_V and tw.get("of") == vid:
+            vid = tw.get("to") or vid        # the guest's cut of a same-named twin (see twin_cut)
         meta = saved.get("meta") or {}
         if self._stray_guest(meta):
             return None
@@ -2084,12 +2198,38 @@ class Resolver(QObject):
             tried = []                       # the asked length and Apple's disagree: the release decides
         if tried and self._other_pressing(t, saved):
             tried = []                       # picked by name: the ISRC's own release may be another
+        spare = saved.get("yt") if saved.get("spare") and not t.get("yt") else ""
+        if spare:
+            tried = []                       # a stand-in for a release that would not play: it goes first again
+        # A same-named twin with another guest (YouTube Music credits JID on both Enemy cuts): a row's
+        # upload moves only toward a guest it names; a kept pick is checked once, ahead of its turn.
+        tw = saved.get("twin") or {}
+        if tried and not t.get("video"):     # (a pasted link plays as pasted)
+            if tw.get("of") == tried[0] and tw.get("v") == TWIN_V:
+                tried = [tw.get("to") or tried[0]]
+            elif t.get("yt") or not urgent:
+                to = twin_cut(title, artist, want_len, tried[0], toward_only=bool(t.get("yt")))
+                saved["twin"], tried = {"of": tried[0], "to": to, "v": TWIN_V}, [to]
+            if t.get("yt") and tried[0] != t["yt"]:
+                t = dict(t, yt=tried[0])
         def uploads():
             yield from tried                 # the upload picked before: no search unless it fails
             found = _candidates(title, artist, want_len, t.get("album", ""), bool(t.get("clean")), also=alt_len,
                                 isrc=str(t.get("isrc") or "") if t.get("pressing") else "")
             step("search")
-            yield from [c for c in found if c not in tried][:5]
+            seen = {_vid(c) for c in tried}
+            for c in [_vid(c) for c in found if _vid(c) not in seen][:5]:
+                seen.add(c)
+                yield c
+            # The release would not play (an old yt-dlp failed YouTube's player check: Just Like
+            # Fire, 2026-11-28): any other copy, kept as a spare
+            wide_on[0] = True
+            if spare and spare not in seen:
+                seen.add(spare)
+                yield spare
+            yield from [_vid(c) for c in _candidates(title, artist, want_len, also=alt_len, wide=True)
+                        if _vid(c) not in seen][:5]
+        wide_on = [False]
         blocked = False
         tries = 0
         for vid in uploads():
@@ -2106,6 +2246,9 @@ class Resolver(QObject):
             if not want_len or abs(length - want_len) <= DURATION_SLACK or vid == t.get("yt") \
                     or (alt_len and abs(length - alt_len) <= DURATION_SLACK):
                 saved["yt"], saved["v"], saved["hand"] = vid, PICK_V, vid == t.get("yt")
+                saved["spare"] = wide_on[0]
+                if (saved.get("twin") or {}).get("to") != vid:
+                    saved["twin"] = {"of": vid, "to": vid, "v": TWIN_V}   # found by search: twin_cut ran there
                 break
             url = None
         step("audio", check=False)           # a link already found is kept, skipped past or not
@@ -2120,6 +2263,9 @@ class Resolver(QObject):
             if saved.get("yt"):
                 mine["yt"], mine["v"] = saved["yt"], saved.get("v", 0)
                 mine["hand"] = bool(saved.get("hand"))
+                mine["spare"] = bool(saved.get("spare"))
+                if saved.get("twin"):
+                    mine["twin"] = saved["twin"]
                 if url and t.get("isrc") and t.get("pressing"):
                     mine["isrc"] = str(t["isrc"])      # picked with it in hand: not picked again for it
             if url and meta:                 # {} may be Apple unreachable: asked again next time

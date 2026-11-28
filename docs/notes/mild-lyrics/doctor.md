@@ -156,8 +156,8 @@ Docstrings shortened in `mild-lyrics/doctor.py` on 2026-10-25. The full text of 
 >
 > They are not the same kind of thing. The Genius token is typed in by a
 > person and is theirs, and a Spicy Lyrics secret key is its application's;
-> the Apple and Musixmatch ones are lifted from a web player's own bundle
-> and belong to nobody. All of them are worth naming before a copy of this
+> the Apple one is lifted from a web player's own bundle
+> and belongs to nobody. All of them are worth naming before a copy of this
 > goes to somebody else.
 
 ### `make_mac_apps`

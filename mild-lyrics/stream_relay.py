@@ -63,7 +63,7 @@ def open_new(url: str, headers: dict, timeout: float = 20):
                 raise
             time.sleep(0.25)
             continue
-        if time.monotonic() - t0 > 0.1:
+        if a is not None and time.monotonic() - t0 > 0.1:     # a=None (SoundCloud): round() raised, relay 502'd
             _note("relay-wait", age=round(a, 2), waited=round(time.monotonic() - t0, 2))
         return r
 
@@ -146,6 +146,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 try:
                     self.wfile.write(chunk)
                 except OSError:
+                    _note("relay-dropped", at=pos, of=None if end is None else end + 1)
                     return False                        # Qt let go: a seek, a stop, another song
                 pos += len(chunk)
                 continue

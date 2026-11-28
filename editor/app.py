@@ -160,6 +160,7 @@ class Editor(QMainWindow):
         self.args = args
         self.doc = M.Doc()
         self._song_gen = 0          # moves whenever a different song is loaded
+        self._auto_split_mark = (0, False, set())   # (song, whole, line uids)
         self.path: pathlib.Path | None = None
         self.dirty = False
         self._undo: list = []
@@ -216,12 +217,14 @@ class Editor(QMainWindow):
 
         if args.open:
             self.open_lyric(args.open)
-        ask = {"title": getattr(args, "title", ""), "artist": getattr(args, "artist", "")}
+        ask = {"title": getattr(args, "title", "").strip(),
+               "artist": getattr(args, "artist", "").strip()}
+        # The caller's names win over the file's: Mild Lyrics knows which song it is playing.
         for k, v in (("Title", ask["title"]), ("Artist", ask["artist"])):
-            if v and not self.doc.meta.get(k):
+            if v:
                 self.doc.meta[k] = v
         if args.audio:
-            self.open_audio(args.audio)
+            self.open_audio(args.audio, named=ask if ask["title"] else None)
         elif getattr(args, "fetch", False) and ask["title"]:
             QTimer.singleShot(0, lambda: self.fetch_audio(ask=ask))   # "Time in the editor" from the player
 
@@ -428,7 +431,8 @@ class Editor(QMainWindow):
     ACT_KEYS = {"Split": "split_line", "Merge": "merge_lines",
                 "Duplicate": "duplicate", "Main / duet": "flip_agent",
                 "Start": "sync_start", "Commit": "sync_next",
-                "End": "sync_end", "Play the row": "drag_replay",
+                "End": "sync_end", "Snap taps": "snap_taps",
+                "Play the row": "drag_replay",
                 "Skip it": "drag_skip"}
     DANGER = {"Delete", "Clear", "Clear the row", "Clear romanisation"}
 
@@ -452,6 +456,8 @@ class Editor(QMainWindow):
                   "Spectrogram": lambda: bool(self.wave.show_spec
                                               and not self.wave.show_vocal),
                   "Marks": lambda: bool(self.wave.show_marks),
+                  "Snap taps": lambda: bool(
+                      K.config().get("tap_attack_snap", False)),
                   "Show romanisation": lambda: bool(
                       settings.roman("roman_show"))}.get(label)
         first = tip.split("\n\n")[0]
@@ -954,6 +960,8 @@ class Editor(QMainWindow):
                 ("Spectrogram", self.b_spectrogram, "Show the full mix's "
                  "spectrogram. Vocal view is better for finding word starts."),
                 ("Marks", self.b_vocal_marks, "Show or hide the marks."),
+                ("Snap taps", self.b_snap_taps, "Land F, G and H on the "
+                 "nearest attack in the separated vocal."),
                 ("Vocal report…", self.vocal_report, "Which marks are "
                  "unreliable, and which words are far from any singing."),
                 ("Use own vocal…", self.b_vocal_own, "Use an isolated vocal "
@@ -1198,6 +1206,7 @@ class Editor(QMainWindow):
             "Undo": self.undo,
             "Redo": self.redo,
             "Find lyrics": self.find_open,
+            "Replace in lyrics": lambda: self.find_open(replace=True),
         }
         for keyseq, what in K.FIXED:
             fn = does.get(what)
@@ -1217,35 +1226,55 @@ class Editor(QMainWindow):
         counted "3 of 9", and Enter steps to the next one in document order.
         """
         self.find_box = QFrame()
-        row = QHBoxLayout(self.find_box)
-        row.setContentsMargins(6, 4, 6, 4)
+        rows = QVBoxLayout(self.find_box)
+        rows.setContentsMargins(6, 4, 6, 4)
+        rows.setSpacing(4)
+        row = QHBoxLayout()
         self.find_edit = QLineEdit()
         self.find_edit.setPlaceholderText("Find in lyrics or their reading")
         self.find_count = QLabel("")
         self.find_count.setProperty("hint", "1")
-        prev, nxt, close = (QPushButton(t) for t in ("↑", "↓", "✕"))
+        prev, nxt, swap, close = (QPushButton(t) for t in ("↑", "↓", "Replace…", "✕"))
         prev.setToolTip("Previous match (Shift+Enter)")
         nxt.setToolTip("Next match (Enter)")
+        swap.setToolTip("Replace what is found (Ctrl+H)")
+        swap.setCheckable(True)
         close.setToolTip("Close (Esc)")
-        for w in (self.find_edit, self.find_count, prev, nxt, close):
+        for w in (self.find_edit, self.find_count, prev, nxt, swap, close):
             row.addWidget(w, 1 if w is self.find_edit else 0)
+        rows.addLayout(row)
         prev.clicked.connect(lambda: self.find_step(-1))
         nxt.clicked.connect(lambda: self.find_step(1))
         close.clicked.connect(self.find_close)
         self.find_edit.textChanged.connect(lambda _t: self.find_run())
         self.find_edit.installEventFilter(self)
         self.find_hits: list = []
+        # The second row: what the found words become, a word or a whole line.
+        self.replace_row = QWidget()
+        row = QHBoxLayout(self.replace_row)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.replace_edit = QLineEdit()
+        self.replace_edit.setPlaceholderText(
+            "Replace with (empty removes the words)")
+        one, every = QPushButton("Replace"), QPushButton("Replace all")
+        one.setToolTip("Replace in the row shown, and go to the next (Enter)")
+        every.setToolTip("Replace in every row that has it")
+        for w in (self.replace_edit, one, every):
+            row.addWidget(w, 1 if w is self.replace_edit else 0)
+        rows.addWidget(self.replace_row)
+        one.clicked.connect(self.replace_one)
+        every.clicked.connect(self.replace_every)
+        self.replace_edit.installEventFilter(self)
+        self.replace_swap = swap
+        swap.toggled.connect(self._replace_shown)
+        self.replace_row.setVisible(False)
         self.find_box.setVisible(False)
         lay.addWidget(self.find_box)
 
     @staticmethod
     def _fold(text: str) -> str:
         """Case, accents and punctuation set aside, so `don't` finds `Dont`."""
-        import unicodedata
-        t = unicodedata.normalize("NFKD", text.casefold())
-        t = "".join(c for c in t if not unicodedata.combining(c)
-                    and c not in "'’‘`")
-        return " ".join("".join(c if c.isalnum() else " " for c in t).split())
+        return ops.fold(text)
 
     def _read_has(self, g, bare: str) -> bool:
         """Whether the row's romanisation says `bare` (folded, spaces out):
@@ -1253,10 +1282,72 @@ class Editor(QMainWindow):
         said = {g.roman, g.roman_text_of_syls()}
         return any(bare in self._fold(r).replace(" ", "") for r in said if r)
 
-    def find_open(self) -> None:
+    def find_open(self, replace: bool = False) -> None:
         self.find_box.setVisible(True)
+        if replace:
+            self.replace_swap.setChecked(True)
         self.find_edit.setFocus()
         self.find_edit.selectAll()
+        self.find_run(jump=False)
+
+    def _replace_shown(self, on: bool) -> None:
+        self.replace_row.setVisible(on)
+        if on and self.find_edit.text():
+            self.replace_edit.setFocus()
+            self.replace_edit.selectAll()
+        elif not on:
+            self.find_edit.setFocus()
+
+    def _replace(self, rows) -> list:
+        """Replace in these rows as one undo step; the rows that changed."""
+        want, new = self.find_edit.text(), self.replace_edit.text()
+        if not want.strip():
+            self.say("type what to find first")
+            return []
+        self.list.commit_edit()
+        self.push_undo()
+        was = len(self.doc.lines)
+        done, changed = ops.replace_all(self.doc, rows, want, new)
+        if not done:
+            self.do(None)
+            self.say("nothing to replace: it is only in the reading"
+                     if rows else "no matches")
+            return []
+        if settings.roman("roman_auto") and len(self.doc.lines) == was:
+            ops.fill_roman(self.doc, settings.roman("roman_detail"),
+                           settings.roman("roman_particles"),
+                           sorted({i for i, _v in changed}))
+        n = len(changed)
+        self.do(f"replaced {done} in {n} row{'s' if n != 1 else ''}"
+                if done > 1 else "replaced 1")
+        return changed
+
+    def replace_one(self) -> None:
+        """The row shown: every match in it, then on to the next row."""
+        if not self.find_hits:
+            self.find_run()
+        cur = self.list.found
+        if cur not in self.find_hits:
+            if self.find_hits:
+                self.find_step(1)
+            else:
+                self.say("no matches")
+            return
+        was = len(self.doc.lines)
+        changed = self._replace([cur])
+        self.find_run(jump=False)
+        if not self.find_hits:
+            return
+        # A row that went took its place in the list with it.
+        stay = not changed or len(self.doc.lines) == was
+        at = next((n for n, h in enumerate(self.find_hits)
+                   if (h > cur if stay else h >= cur)), 0)
+        self._find_go(at)
+
+    def replace_every(self) -> None:
+        if not self.find_hits:
+            self.find_run(jump=False)
+        self._replace(list(self.find_hits))
         self.find_run(jump=False)
 
     def find_close(self) -> None:
@@ -1268,7 +1359,8 @@ class Editor(QMainWindow):
 
     def find_run(self, jump: bool = True) -> None:
         """Re-scan every row (leads and backing voices alike)."""
-        want = self._fold(self.find_edit.text())
+        typed = self.find_edit.text()
+        want = self._fold(typed)
         hits = []
         if want:
             bare = want.replace(" ", "")
@@ -1276,6 +1368,11 @@ class Editor(QMainWindow):
                 for v, g in enumerate(ln.groups()):
                     if want in self._fold(g.text()) or self._read_has(g, bare):
                         hits.append((i, v))
+        elif typed.strip():
+            # Punctuation alone (’ or ...): the fold has nothing, so as written.
+            hits = [(i, v) for i, ln in enumerate(self.list.doc.lines)
+                    for v, g in enumerate(ln.groups()) if ops.row_has(g, typed)]
+            want = typed.strip()
         self.find_hits = hits
         self.list.finds = set(hits)
         self.list.found = None
@@ -1324,6 +1421,14 @@ class Editor(QMainWindow):
                 self.find_step(-1 if ev.modifiers()
                                & Qt.KeyboardModifier.ShiftModifier else 1)
                 return True
+        if obj is getattr(self, "replace_edit", None) and ev.type() == ev.Type.KeyPress:
+            k = ev.key()
+            if k == Qt.Key.Key_Escape:
+                self.find_close()
+                return True
+            if k in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                self.replace_one()
+                return True
         return super().eventFilter(obj, ev)
 
     # ----------------------------------------------------------------- keys
@@ -1333,6 +1438,7 @@ class Editor(QMainWindow):
             "sync_next": lambda: self.fire("sync_next"),
             "sync_next_alt": lambda: self.fire("sync_next"),
             "sync_end": lambda: self.fire("sync_end"),
+            "snap_taps": self.b_snap_taps,
             "prev_word": lambda: self.list.step(-1),
             "next_word": lambda: self.list.step(1),
             "prev_word_play": lambda: self.step_play(-1),
@@ -1565,29 +1671,146 @@ class Editor(QMainWindow):
                 and bool(K.config().get("commit_starts_line", False))):
             action = "sync_start"
         started = None
+        raw = pos
+        snapped = ""
         if action == "sync_start":
+            pos, snapped = self._tap_snap(pos, "start", (line, voice, k))
             ops.set_time(self.doc, line, voice, k, pos, max(pos, s.end or pos))
             said = f"{s.text} starts at {_fmt(pos)}"
             started = (line, voice, k)
         else:
+            # Commit ends this syllable where the next one starts: snapped as
+            # that one's start, so its own letters decide the hiss look-back.
+            moved = self.list.step(1)
+            nxt_at = (tuple(self.list.cursor)
+                      if action == "sync_next" and moved else None)
+            pos, snapped = self._tap_snap(
+                pos, "end" if action == "sync_end" else "start",
+                nxt_at, after=s.start, voice=voice)
             ops.set_time(self.doc, line, voice, k, None, pos)
             said = f"{s.text} ends at {_fmt(pos)}"
-            moved = self.list.step(1)
-            if action == "sync_next" and moved:
-                i2, v2, k2 = self.list.cursor
+            if nxt_at is not None:
+                i2, v2, k2 = nxt_at
                 nxt = self.doc.group(i2, v2).syls[k2]
                 ops.set_time(self.doc, i2, v2, k2, pos,
                              max(pos, nxt.end or pos))
                 said += f", {nxt.text} starts"
                 started = (i2, v2, k2)
-            elif action == "sync_end":
-                pass
+        if snapped == "kept clear":
+            said += (f" (kept {ops.SNAP_GAP * 1000:.0f} ms after the one "
+                     f"before, {(pos - raw) * 1000:+.0f} ms)")
+        elif pos != raw:
+            said += (f" (on the {'hiss' if snapped == 'hiss' else 'vocal'}, "
+                     f"{(pos - raw) * 1000:+.0f} ms)")
+        elif snapped == "contested":
+            said += " (left: two attacks in reach)"
         self._tap_started = None
         if started is not None:
             i3, v3, k3 = started
             self._tap_started = (self.doc.lines[i3].uid, v3, k3)
             said = self._repeat_after_tap(*started) or said
         self.do(said, structural=False)
+
+    def _tap_snap(self, pos: float, kind: str, at: tuple | None = None,
+                  after: float | None = None,
+                  voice: int | None = None) -> tuple[float, str]:
+        """A tapped time for the syllable `at` (line, voice, k), moved onto a
+        vocal attack by ops.snap_tap with the setting and vocal view on, and
+        how; otherwise (pos, ""). Only attacks over the confidence floor."""
+        cfg = K.config()
+        vocal = getattr(self.wave, "vocal", None)
+        if voice is None:
+            voice = at[1] if at is not None else 0
+        if vocal is None or not bool(cfg.get("tap_attack_snap", False)):
+            return pos, ""
+        if voice and not bool(cfg.get("tap_attack_adlibs", False)):
+            return pos, ""
+        reach = float(cfg.get("tap_attack_reach", 40.0)) / 1000.0
+        try:
+            marks = vocal.marks()
+            if vocal.onset is not None and len(vocal.onset):
+                strength = vocal.confidence()
+                least = float(cfg.get("tap_attack_sure", 60.0)) / 100.0
+                notes = marks.get("notes") or ()
+            else:
+                strength, least, notes = vocal.strengths(), 0.0, None
+        except Exception:                                    # noqa: BLE001
+            return pos, ""
+        lo, hi = self._snap_bounds(at) if kind == "start" else (None, None)
+        if after is not None:
+            lo = max(lo or 0.0, after + ops.SNAP_GAP)
+        from . import syllables as SY
+        hiss = None
+        if kind == "start" and at is not None:
+            g = self.doc.group(at[0], at[1])
+            s = g.syls[at[2]] if g is not None and at[2] < len(g.syls) else None
+            if s is not None and SY.hiss_led(s.text, s.roman,
+                                                     self._snap_lang()):
+                hiss = vocal.hiss_start
+        src = self._refine_src(vocal)
+        place = ((lambda t, via: vocalmap.refine(src, t, hiss=via, side=pos))
+                 if src else None)
+        try:
+            return ops.snap_tap(pos, kind, marks.get("starts") or (),
+                                strength, marks.get("ends") or (), lo, hi,
+                                reach, hiss, least, notes,
+                                reach * ops.SNAP_SURE_REACH, place,
+                                kind == "start" and self._next_open(at))
+        except Exception:                                    # noqa: BLE001
+            return pos, ""
+
+    def _next_open(self, at: tuple | None) -> bool:
+        """Whether the syllable after `at` (in its voice, or the next line's
+        first for a lead's last) is still untimed."""
+        if at is None:
+            return False
+        line, voice, k = at
+        g = self.doc.group(line, voice)
+        if g is not None and k + 1 < len(g.syls):
+            return not g.syls[k + 1].timed
+        if voice == 0 and line + 1 < len(self.doc.lines):
+            nxt = self.doc.lines[line + 1].lead.syls
+            return bool(nxt) and not nxt[0].timed
+        return False
+
+    def _refine_src(self, vocal) -> str:
+        """The audio a snapped time is refined on: the kept stem for a vocal
+        view, the song itself for a mixture one; "" when neither is here."""
+        try:
+            path = self.player.audio_path()
+            if not path:
+                return ""
+            if getattr(vocal, "stems", True):
+                stem = vocalmap.stem_path(path)
+                return str(stem) if stem.exists() else ""
+            return str(path)
+        except Exception:                                    # noqa: BLE001
+            return ""
+
+    def _snap_bounds(self, at: tuple | None):
+        """(lo, hi) for a start of syllable `at`: SNAP_GAP after the timed
+        syllable before it in its voice, and before the timed one after."""
+        if at is None:
+            return None, None
+        line, voice, k = at
+        g = self.doc.group(line, voice)
+        if g is None:
+            return None, None
+        prev = next((s.start for s in reversed(g.syls[:k]) if s.timed), None)
+        if prev is None and k == 0 and voice == 0 and line > 0:
+            prev = next((s.start for s in reversed(
+                self.doc.lines[line - 1].lead.syls) if s.timed), None)
+        nxt = next((s.start for s in g.syls[k + 1:] if s.timed), None)
+        return (None if prev is None else prev + ops.SNAP_GAP,
+                None if nxt is None else nxt - ops.SNAP_GAP)
+
+    def _snap_lang(self) -> str:
+        """The document's language for hiss_led, worked out once per doc."""
+        got = getattr(self, "_snap_lang_of", None)
+        if got is None or got[0] is not self.doc:
+            got = (self.doc, self._lang())
+            self._snap_lang_of = got
+        return got[1]
 
     def _repeat_after_tap(self, line: int, voice: int, k: int) -> str | None:
         """A tap that opened a line sung earlier: time the rest from there,
@@ -2102,7 +2325,9 @@ class Editor(QMainWindow):
                 self.load_envelope(got)
         self.collab.song_changed()
 
-    def open_audio(self, path: str) -> None:
+    def open_audio(self, path: str, named: dict | None = None) -> None:
+        """Open a song file; `named` (title, artist) for a fetched copy, whose
+        filename is only a storage key."""
         if not path:
             path, _ = QFileDialog.getOpenFileName(self, "Open audio", "", AUDIO)
         if not path:
@@ -2116,6 +2341,8 @@ class Editor(QMainWindow):
         if not self.player.open(path):
             self.say(f"could not open {path}")
             return
+        if named and named.get("title"):
+            self.player.name_as(named["title"], named.get("artist") or "")
         self.load_envelope(path)
         self._track_changed()
         if bool(K.config().get("vocal_on", False)) and self.wave.vocal is None:
@@ -2152,7 +2379,7 @@ class Editor(QMainWindow):
                 if then is not None:
                     then("")
                 return
-            self.open_audio(path)
+            self.open_audio(path, named=meta)
             # Which upload it is, for multiplayer to hand the others.
             self.audio_url = sources.source_of(meta["title"], meta["artist"],
                                                tid)
@@ -3636,12 +3863,48 @@ class Editor(QMainWindow):
         method, lang, _again = self.split_settings()
         return {"method": method, "lang": lang, "unit": self.split_unit()}
 
-    def auto_split_args(self):
-        """What to cut a typed word with, or None when the setting is off."""
-        if not K.config().get("split_auto", False):
+    def auto_split_args(self, line: int | None = None):
+        """What to cut a typed word with, or None when the setting is off --
+        or, with "only after Auto split", when that has not cut this line."""
+        got = K.config()
+        if got.get("split_auto_after", False):
+            if not self._auto_split_used(line):
+                return None
+        elif not got.get("split_auto", False):
             return None
         method, lang, _again = self.split_settings()
         return {"method": method, "lang": lang, "unit": self.split_unit()}
+
+    def _auto_split_used(self, line: int | None) -> bool:
+        """Whether Auto split has cut this line (any line, with None) in the
+        song open now: the whole song counts for lines added later too."""
+        gen, whole, uids = self._auto_split_mark
+        if gen != self._song_gen:
+            return False
+        if whole:
+            return True
+        if line is None:
+            return bool(uids)
+        return (0 <= line < len(self.doc.lines)
+                and self.doc.lines[line].uid in uids)
+
+    def _mark_syllabify(self, lines: set) -> None:
+        """Syllabify counts as Auto split of the whole song only when it cut
+        most of the lines."""
+        n = len(self.doc.lines)
+        if n and sum(1 for i in lines if 0 <= i < n) * 2 > n:
+            self._mark_auto_split(None)
+
+    def _mark_auto_split(self, lines) -> None:
+        gen, whole, uids = self._auto_split_mark
+        if gen != self._song_gen:
+            whole, uids = False, set()
+        if lines is None:
+            whole = True
+        else:
+            uids = uids | {self.doc.lines[i].uid for i in lines
+                           if 0 <= i < len(self.doc.lines)}
+        self._auto_split_mark = (self._song_gen, whole, uids)
 
     @staticmethod
     def split_unit() -> str:
@@ -3676,7 +3939,7 @@ class Editor(QMainWindow):
         return SY.DEFAULT_LANG
 
     def b_syllabify(self, lines=None, method=None, lang=None,
-                    resplit=None, unit=None) -> None:
+                    resplit=None, unit=None, dialogue=False) -> None:
         want_m, want_l, want_r = self.split_settings()
         method = method or want_m
         lang = lang or want_l
@@ -3694,6 +3957,8 @@ class Editor(QMainWindow):
                 if ops.syllabify(self.doc, i, v, words, method=method,
                                  lang=lang, resplit=resplit, unit=unit):
                     done += 1
+            self._mark_syllabify({i for (i, _v) in
+                                  ops._by_group(self.doc, picked)})
             self.do(f"cut the selected words in {done} voice(s)"
                     if done else None)
             return
@@ -3713,6 +3978,11 @@ class Editor(QMainWindow):
                 if ops.syllabify(self.doc, i, v, method=method, lang=lang,
                                  resplit=resplit, unit=unit):
                     done += 1
+        if dialogue:
+            self._mark_auto_split(None if len(sel) == len(self.doc.lines)
+                                  else sel)
+        else:
+            self._mark_syllabify(set(sel))
         self.do(f"split {done} voice(s) across {len(sel)} line(s)"
                 if done else None)
 
@@ -3983,7 +4253,7 @@ class Editor(QMainWindow):
         K.remember(split_method=chosen(), split_lang=langs.code(),
                    split_resplit=again.isChecked(), split_unit=unit())
         self.b_syllabify(scope(), chosen(), langs.code(),
-                         again.isChecked(), unit())
+                         again.isChecked(), unit(), dialogue=True)
 
     def remember_word(self, line: int, voice: int, syl: int) -> None:
         """Keep how this word was split for the next song; a word taken back
@@ -4102,11 +4372,11 @@ class Editor(QMainWindow):
         picked = self._picked_words()
         if picked:
             self.push_undo()
-            self.do(ops.merge_words(self.doc, picked))
+            self.do(self.list.merge_words(picked))
             return
         i, v, k = self.list.cursor
         self.push_undo()
-        self.do(ops.merge_syllables(self.doc, i, v, k, k + 1))
+        self.do(self.list.merge_syllable(i, v, k))
         self.remember_word(i, v, k)
 
     def b_flip_agent(self) -> None:
@@ -4631,6 +4901,15 @@ class Editor(QMainWindow):
         self.say(f"reading your vocal — {pathlib.Path(own).name}…" if own
                  else "separating the vocal…")
         self.run(job, got)
+
+    def b_snap_taps(self) -> None:
+        """Snap taps to vocal attacks, on or off (V by default)."""
+        on = not bool(K.config().get("tap_attack_snap", False))
+        K.remember(tap_attack_snap=on)
+        said = "taps snap to vocal attacks" if on else "taps land where pressed"
+        if on and self.wave.vocal is None:
+            said += " — once the vocal view is on"
+        self.say(said)
 
     def b_vocal_marks(self) -> None:
         if self.wave.vocal is None:

@@ -23,6 +23,9 @@ SMOOTH_SPAN = 6       # ...choosing among this many songs ahead at most
 AGREE_MIN = 5         # a song radio with fewer rows by the anchor artist's Deezer radio's artists is another audience's
 AGREE_ROWS = 20       # ...judged only when both lists are this long (12-25 of 49 on seven anchors, Trolls' cut 1; 2026-10-27)
 STRAY_W = 0.25        # such a radio's weight in fusion
+SRC_HALF = 0.5        # a list's weight per skip of its songs beyond those heard through (2026-11-08)
+SRC_SOUR = 2          # ...its heard songs no longer seed at this many net skips
+SRC_OUT = 3           # ...and the list is left out at this many
 
 
 def stray(radio: list[dict], artist_radio: list[dict]) -> bool:
@@ -74,13 +77,19 @@ def keys(t: dict) -> set[str]:
     return out
 
 
+def src_net(tally: dict, src: str) -> int:
+    """Skips of a list's songs beyond those heard through; `tally` is {src: [skips, heard]}."""
+    skips, heard = tally.get(src) or (0, 0)
+    return max(0, skips - heard)
+
+
 def fuse(lists: list[list[dict]], weights: list[float] | None = None, k: float = RRF_K,
-         drop=None) -> list[dict]:
+         drop=None, names: list[str] | None = None) -> list[dict]:
     """Reciprocal rank fusion: a song scores w / (k + rank) in each list it is in, so songs
-    several sources agree on lead. Matched by title|artist; the first copy is kept, with `_fused`
-    and the smallest `_hop` of its copies. Songs `drop(t)` leaves out are not ranked, so what a
-    list still has to give keeps its top ranks."""
-    first, score, hop = {}, {}, {}
+    several sources agree on lead. Matched by title|artist; the first copy is kept, with `_fused`,
+    the smallest `_hop` of its copies and, given `names`, `_src`: the list it scored most in.
+    Songs `drop(t)` leaves out are not ranked, so what a list still has to give keeps its top ranks."""
+    first, score, hop, src = {}, {}, {}, {}
     for n, lst in enumerate(lists):
         w = weights[n] if weights else 1.0
         seen, rank = set(), 0
@@ -91,10 +100,13 @@ def fuse(lists: list[list[dict]], weights: list[float] | None = None, k: float =
             seen.add(key)
             first.setdefault(key, t)
             score[key] = score.get(key, 0.0) + w / (k + rank)
+            if names and (key not in src or w / (k + rank) > src[key][1]):
+                src[key] = (names[n], w / (k + rank))
             rank += 1
             if "_hop" in t:
                 hop[key] = min(hop.get(key, t["_hop"]), t["_hop"])
-    return [dict(first[x], _fused=score[x], **({"_hop": hop[x]} if x in hop else {}))
+    return [dict(first[x], _fused=score[x], **({"_hop": hop[x]} if x in hop else {}),
+                 **({"_src": src[x][0]} if x in src else {}))
             for x in sorted(score, key=lambda x: -score[x])]
 
 

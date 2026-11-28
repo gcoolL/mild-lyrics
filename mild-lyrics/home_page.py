@@ -6,26 +6,34 @@ from __future__ import annotations
 import colorsys
 import hashlib
 import pathlib
+import os
 import re
 import threading
 import time
 
-from PyQt6.QtCore import QObject, QPointF, QRectF, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QLinearGradient, QPainter,
+from PyQt6.QtCore import QObject, QPoint, QPointF, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QGuiApplication, QLinearGradient, QPainter,
                          QPainterPath, QPen, QPixmap, QRadialGradient)
 from PyQt6.QtWidgets import QApplication, QWidget
 
 import heard_store as HS
+import seek_wave as SW
+import sing as SG
+import desktop_strip as DS
 import home_data as HD
 import home_icons as IC
 import autoplay as AP
 import library as LIB
 import local_identify as LI
 import local_player as LP
+import memory_mode as MM
 import noconsole
 import pasted_links as PLK
 import play_log as PLG
 import stream_source as SS
+import credits as CR
+import radio as RDO
+import overlay_page as OP
 from home_pages import NO_DIRS, Pages, credit_names
 
 W_ = QFont.Weight
@@ -43,7 +51,8 @@ BASE = QColor(27, 20, 32)
 DEFAULTS = {
     "home_np": "toolbar", "home_wash": True, "home_shelf_picks": True,
     "home_shelf_made": True, "home_shelf_soon": True, "home_shelf_recent": True, "home_shelf_charts": True,
-    "home_shelf_wbw": True, "home_prefer_wbw": True, "home_drop_skips": True,
+    "home_shelf_then": True, "home_shelf_faded": True,
+    "home_shelf_wbw": True, "home_credits": True, "home_prefer_wbw": True, "home_drop_skips": True,
     "home_unplayed": True, "home_look": 30, "home_mode": "history",
     "home_local_dirs": "", "home_identify": False, "home_onboarded": False, "home_key_told": False,
     "home_hidden": "", "home_recent_q": "", "home_mini_top": True,
@@ -52,19 +61,36 @@ DEFAULTS = {
     "home_sorts": "",                   # "local=artist;playlist=-ms": each list's header sort (Home.by_sort)
     "home_offline": "auto",             # Home.offline: auto follows the connection check
     "home_keep": HS.DEFAULT,            # heard_store's cap: streamed songs kept once heard
+    "home_level": False,                # LocalPlayer.level: loud songs turned down to one level
+    "home_seek_wave": True,             # the seek bar as the song's waveform (seek_wave), for songs on disk
+    "home_guests": "ask",               # listen along: off, ask or add a listener's suggested song
+    "home_fade": "off", "home_gapless": False,     # LocalPlayer.fade_s / .gapless
+    "home_sing": False, "home_sing_vocal": 0,      # sing: the vocal turned down to this percent
+    "home_overlay": False,              # overlay_page: the sung line as a local web page
+    "home_overlay_look": "window", "home_overlay_lines": "line + next", "home_overlay_at": "bottom",
+    "home_overlay_size": 1.0, "home_overlay_card": True,
+    "home_pitch_ease": "normal",        # pitch_score.EASE: how near the note counts as on it
+    "home_strip": False, "home_strip_size": "medium", "home_strip_at": "bottom",    # desktop_strip
+    "home_strip_xy": "", "home_strip_lock": False,  # where it was dragged to; clicks pass through it all
+    "home_mini_box": "",                # "x,y,w,h": where the mini player was last moved and sized to
 }
 KEEP = HS.SIZES
+FADES = ["off", "smart", "2 s", "4 s", "6 s", "8 s", "12 s"]
 PLAY_IN = ["auto", "Spotify", "Mild Lyrics"]
 OFFLINE = ["auto", "on", "off"]
 MAIN_PLAYERS = ["Spotify", "Mild Lyrics", "Another player"]   # which banner the home page may show
 CHARTS = ["Global", "Viral 50", "Your country"]
 NP_MODES = ["toolbar", "card", "bar"]
 MODES = [("history", "Your listening"), ("song", "This song"), ("fresh", "Something new")]
-TOP_NAV = [("home", "Home", "home"), ("queue", "Queue", "queue"), ("charts", "Charts", "chart")]
+TOP_NAV = [("home", "Home", "home"), ("queue", "Queue", "queue"), ("charts", "Charts", "chart"),
+           ("stations", "Radio", "radio")]
 LIB_NAV = [("recent", "Recently played", "clock"), ("songs", "Songs", "music"),
            ("artists", "Artists", "user"), ("albums", "Albums", "disc"),
            ("playlists", "Playlists", "list"), ("lyrics", "Saved lyrics", "mic"),
            ("local", "On this computer", "folder"), ("stats", "Your stats", "pie")]
+# The sidebar's buttons that can be hidden (Home stays), and the playlists under them: home_side_<key>.
+SIDE_KEYS = [k for k, _l, _i in TOP_NAV + LIB_NAV if k != "home"] + ["playlists_list"]
+DEFAULTS.update({f"home_side_{k}": True for k in SIDE_KEYS})
 KIND_LABEL = {"w": "Word-by-word", "l": "Line", "r": "Romanised", "n": "No lyrics"}
 
 
@@ -91,6 +117,30 @@ def clean(values: dict) -> dict:
         out["home_repeat"] = "off"
     if out["home_play_in"] not in PLAY_IN:
         out["home_play_in"] = "auto"
+    if out["home_guests"] not in ("off", "ask", "add"):
+        out["home_guests"] = "ask"
+    if out["home_fade"] not in FADES:
+        out["home_fade"] = "off"
+    try:
+        out["home_sing_vocal"] = max(0, min(100, int(round(float(out["home_sing_vocal"])))))
+    except (TypeError, ValueError):
+        out["home_sing_vocal"] = 0
+    if out["home_strip_size"] not in DS.SIZES:
+        out["home_strip_size"] = "medium"
+    if out["home_strip_at"] not in DS.PLACES:
+        out["home_strip_at"] = "bottom"
+    if DS.parse_xy(out["home_strip_xy"]) is None:
+        out["home_strip_xy"] = ""
+    for k, ok in (("home_overlay_look", OP.LOOKS), ("home_overlay_lines", OP.LINES),
+                  ("home_overlay_at", OP.PLACES)):
+        if out[k] not in ok:
+            out[k] = DEFAULTS[k]
+    if out["home_pitch_ease"] not in ("easy", "normal", "strict"):
+        out["home_pitch_ease"] = "normal"
+    try:
+        out["home_overlay_size"] = max(0.4, min(3.0, float(out["home_overlay_size"])))
+    except (TypeError, ValueError):
+        out["home_overlay_size"] = 1.0
     if out["home_offline"] not in OFFLINE:
         out["home_offline"] = "auto"
     if out["home_keep"] not in KEEP:
@@ -105,6 +155,11 @@ def clean(values: dict) -> dict:
 def _kept(t: dict) -> bool:
     """A queued song autoplay never drops, replaces or reorders: queued by hand, or played already."""
     return not t.get("_auto") or bool(t.get("_reached"))
+
+
+def out_now(rows: list) -> list:
+    """Rows without a pre-release's songs that are not out yet."""
+    return [r for r in rows or [] if not r.get("locked")]
 
 
 def tid_of(uri: str) -> str:
@@ -153,6 +208,8 @@ class Home(Pages):
         SS.UPCOMING_FILE = v.cache_dir() / "home" / "upcoming.json"
         self.faces.done.connect(v.update)
         self.kinds = HD.Kinds(v.sources_dir(), v.cache_dir() / "kinds.json", v.quality_of)
+        self.stations = RDO.Favourites(None if v.args.no_persist else v.config_dir() / "stations.json")
+        self.credits_kept = CR.Kept(None if v.args.no_persist else v.cache_dir() / "home" / "credits.json")
         self.kinds.done.connect(v.update)
         QTimer.singleShot(8000, self.kinds.scan)
         v.fetcher.ahead_ready.connect(lambda *_: self.kinds.scan())    # fetch-ahead wrote a record
@@ -173,17 +230,33 @@ class Home(Pages):
         self.player.store = HS.Store(v.cache_dir() / "heard")
         self.player.store.log = self.player._note
         self.player.keep_cap = lambda: HS.cap_of(self.v.home_keep)
+        self.player.store.kept = lambda _vid: self.player.tell("sing-want")
+        if SG.QObject is not None:
+            self.player.sing = SG.Separator(v.cache_dir() / "sing")
+            self.player.sing.log = self.player._note
+            self.player.sing.allowed = lambda: MM.pick(self.v.memory) != "minimal"
+            self.player.sing.ready.connect(self.player.sing_ready)
+            self.player.sing.failed.connect(self.player.sing_failed)
+            self.player.sing_said.connect(v.toast)
+            QApplication.instance().aboutToQuit.connect(self.player.sing.close)
+            QApplication.instance().aboutToQuit.connect(self.player.sing_close)
+            QTimer.singleShot(0, self.set_sing)
         self.resolver.ready.connect(self.player.on_resolved)
         self.resolver.ready.connect(lambda *_a: v.update())
+        self.resolver.ready.connect(lambda *_a: self.auto_want and QTimer.singleShot(0, self.autoplay_fill))
         self.resolver.found_spotify.connect(lambda _k: v.update())
         self.resolver.found_spotify.connect(lambda _k: v.ahead_soon())
         self.player.failed.connect(lambda why: self.say(f"Could not play it: {why}"))
         self.player.near_end.connect(self.autoplay_fill)
         self.player.near_end.connect(self.auto_smooth)
         self.loud = SS.Loudness(v.cache_dir() / "loudness.json")
+        self.edges = None                       # smart_fade.Edges, made when smart crossfade is first chosen
         self._smooth_soon = QTimer(singleShot=True, interval=400)
         self._smooth_soon.timeout.connect(self.auto_smooth)
         self.loud.done.connect(self._smooth_soon.start)
+        self.player.level = lambda t: self.loud.get(t) if self.v.home_level else None
+        self.player.can_blend = lambda: not self.v.listen.binds()   # a room has one clock
+        self.set_blend()
         self.player.ran_out.connect(self.autoplay_ran_out)
         self.player.can_grow = lambda: bool(self.v.home_autoplay) and self.v.listen.role != "hear"
         self.auto_want = False
@@ -193,6 +266,8 @@ class Home(Pages):
         self.skipped_artists: dict[str, int] = {}
         self.auto_skips = 0                     # autoplay's songs skipped in a row
         self.auto_counted: set[str] = set()     # songs whose skip already counted under this anchor
+        self.src_tally: dict[str, list[int]] = {}   # list (_src) -> [skips, heard] under this anchor
+        self._auto_lists: dict[str, float] = {}     # the last fill's lists and weights, for follow.log
         self._auto_ord = 0                      # autoplay songs numbered as they come, for auto_smooth
         self.net = SS.NetCheck()
         self.net.done.connect(self.on_net)
@@ -226,6 +301,7 @@ class Home(Pages):
         self.sorts: dict[str, str] = dict(x.split("=", 1) for x in str(v.home_sorts or "").split(";") if "=" in x)
         self.chart = "Global"
         self.stat_per = "Month"
+        self.recap_span = ""                # the recap period's label; "" is the newest
         self.search_tab = "Top results"
         self.sel = -1
         self.pl_edit = False
@@ -606,6 +682,9 @@ class Home(Pages):
         if not self.can_play():
             self.say("Listening along: the host picks the songs")
             return
+        if item.get("locked"):
+            self.say(f"“{item.get('name', '')}” is not out yet")
+            return
         k = item.get("kind")
         if k == "local":
             self.play_here(item, context or [item])
@@ -656,7 +735,10 @@ class Home(Pages):
             self.play_stream(item, rows, shuffle)
             return
         if item.get("tracks"):
-            rows = list(item["tracks"])
+            rows = out_now(item["tracks"])
+            if not rows:
+                self.say(f"Nothing on {item.get('name', 'it')} is out yet")
+                return
             self.play_stream(rows[0], rows, shuffle)
             return
         uri = item.get("uri") or ""
@@ -675,7 +757,10 @@ class Home(Pages):
         key = {"album": "album:", "artist": "artist:", "playlist": "pl:"}.get(k, "") + uri
         got = src.get(key)
         if got and got.get("tracks"):
-            rows = [dict(t, kind="track") for t in got["tracks"]]
+            rows = [dict(t, kind="track") for t in out_now(got["tracks"])]
+            if not rows:
+                self.say(f"Nothing on {item.get('name', 'it')} is out yet")
+                return
             self.play_stream(rows[0], rows, shuffle)
             return
         if self.offline:
@@ -686,6 +771,15 @@ class Home(Pages):
         self.say(f"Getting {item.get('name', 'it')} ready…")
 
     def play_stream(self, item: dict, rows: list, shuffle: bool = False) -> None:
+        rows = [r for r in rows if r is item or not r.get("locked")]    # a pre-release's songs not out yet
+        cn = getattr(self.v, "connect", None)
+        if cn is not None and cn.reading() is not None:
+            others = [r for r in rows if r is not item]
+            if shuffle:
+                __import__("random").shuffle(others)
+        if cn is not None and cn.reading() is not None and cn.play_there(
+                item, [item] + others if shuffle else rows):
+            return                          # Mild Connect: another device plays, the song changes there
         if self.offline:                    # what is on this computer, as its files
             pairs = [(r, t) for r in rows if (t := self.here_track(r)) is not None]
             if not pairs:
@@ -702,6 +796,7 @@ class Home(Pages):
         was = self.player.shuffle
         if shuffle:
             self.player.shuffle = True
+        self.player.remember = getattr(self.v.listen, "role", "") != "hear"
         ok = self.player.play(tracks, i)
         self.player.shuffle = was
         if not ok:
@@ -738,7 +833,7 @@ class Home(Pages):
         akey = LIB.song_key(anchor) if anchor else ""
         if akey != self.auto_anchor:                # a new song chosen: its skips start over
             self.auto_anchor, self.skipped_artists, self.auto_skips = akey, {}, 0
-            self.auto_counted = set()
+            self.auto_counted, self.src_tally = set(), {}
         liked = {AP.title_of(x) + "|" + AP.artist_of(x) for x in self.liked_rows}
         song = lambda r: AP.title_of(r) + "|" + AP.artist_of(r)
         # Liked songs are what you want to hear again: only this queue and the last few plays keep them out
@@ -774,7 +869,14 @@ class Home(Pages):
         if not got:
             self.auto_rebuild = False
             return
-        new = [dict(self.stream_of(t), _auto=True, _hop=t.get("_hop", 1)) for t in got]
+        new = [dict(self.stream_of(t), _auto=True, _hop=t.get("_hop", 1),
+                    **({"_src": t["_src"]} if t.get("_src") else {})) for t in got]
+        by = {}
+        for t in got:
+            by[t.get("_src", "")] = by.get(t.get("_src", ""), 0) + 1
+        self._auto_note("autoplay-fill", anchor=akey, rebuild=bool(self.auto_rebuild), ahead=ahead,
+                        got=len(got), by=by, lists=self._auto_lists,
+                        tally={k: v for k, v in self.src_tally.items() if any(v)})
         if self.auto_rebuild:
             self.auto_rebuild = False
             pl.replace_after(hand + new)
@@ -819,7 +921,8 @@ class Home(Pages):
         at = next((i for i in range(len(q) - 1, -1, -1) if not q[i].get("_auto")), 0)
         if not q:
             return None, []
-        near = [t for t in q[at + 1:] if t.get("_heard") and t.get("_hop", AP.SEED_HOPS + 1) <= AP.SEED_HOPS]
+        near = [t for t in q[at + 1:] if t.get("_heard") and t.get("_hop", AP.SEED_HOPS + 1) <= AP.SEED_HOPS
+                and AP.src_net(self.src_tally, t.get("_src", "")) < AP.SRC_SOUR]
         return q[at], near[::-1][:2]
 
     def auto_heard(self, row: dict) -> None:
@@ -830,13 +933,20 @@ class Home(Pages):
             return
         if pl.last_step < 0:
             return                              # left by Previous: not a skip, and the queue stays
+        once = AP.title_of(row) + "|" + AP.artist_of(row)
+        src = self._src_of(row)
         if not row.get("skip"):
             self.auto_skips = 0
+            if src and "heard|" + once not in self.auto_counted:
+                self.auto_counted.add("heard|" + once)
+                self.src_tally.setdefault(src, [0, 0])[1] += 1
             return
-        once = AP.title_of(row) + "|" + AP.artist_of(row)
         if once in self.auto_counted:
             return                              # skipped again after going back: counted already
         self.auto_counted.add(once)
+        if src:
+            self.src_tally.setdefault(src, [0, 0])[0] += 1
+            self._auto_note("autoplay-skip", song=once[:60], src=src, net=AP.src_net(self.src_tally, src))
         who = AP.artist_of(row)
         self.skipped_artists[who] = self.skipped_artists.get(who, 0) + 1
         self.auto_skips += 1
@@ -856,16 +966,36 @@ class Home(Pages):
             pl.replace_after(keep)
             QTimer.singleShot(0, self.autoplay_fill)
 
+    def _src_of(self, row: dict) -> str:
+        """The list an autoplay song the tracker wrote a row for came from (its queue item's _src)."""
+        pl, want = self.player, AP.norm(row.get("title", ""))
+        for i in range(pl.idx, max(-1, pl.idx - 20), -1):        # Next presses run ahead of the rows
+            t = pl.queue[i] if 0 <= i < len(pl.queue) else None
+            if t is not None and t.get("_auto") and AP.title_of(t) == want:
+                return t.get("_src", "")
+        return ""
+
+    def _auto_note(self, ev: str, **kw) -> None:
+        log = getattr(self.player, "log", None)
+        if log is not None:
+            try:
+                log(ev, **kw)
+            except Exception:                    # noqa: BLE001
+                pass
+
     def auto_candidates(self, seeds: list | None = None, drop=None) -> tuple[list, bool, bool]:
         """(candidate songs, best first; whether more are on their way; whether an ask failed).
         Seeded by `seeds` (player tracks), else auto_seeds. YouTube Music's song radio for each seed,
         Spotify's when it answers, Deezer's artist radio for the first, fused by rank (AP.fuse, which
         leaves out what `drop` says); related artists' top songs only when those are too few.
-        Each song carries `_hop`: 1 from the first seed's lists, 2 from a later seed's."""
+        Each song carries `_hop`: 1 from the first seed's lists, 2 from a later seed's, and `_src`:
+        the list it came from. Skips of a list's songs past those heard through halve its weight
+        (AP.SRC_HALF) and leave it out at AP.SRC_OUT: the skips say which radio was off."""
         if seeds is None:
             anchor, heard = self.auto_seeds()
             seeds = [anchor] + heard if anchor else []
-        lists, weights, state = [], [], {"waiting": False, "failed": False}
+        lists, weights, names, state = [], [], [], {"waiting": False, "failed": False}
+        self._auto_lists = {}
 
         def need(src, key: str, ask):
             got = src.get(key)
@@ -877,11 +1007,15 @@ class Home(Pages):
                     state["waiting"] = True
             return got
 
-        def add(tracks: list, w: float, leave: str = "", hop: int = 1) -> int | None:
+        def add(tracks: list, w: float, name: str, leave: str = "", hop: int = 1) -> int | None:
+            net = AP.src_net(self.src_tally, name)
+            w *= AP.SRC_HALF ** net
+            self._auto_lists[name] = 0.0 if net >= AP.SRC_OUT else round(w, 3)
             tracks = [dict(x, kind="track", _hop=hop) for x in tracks if not leave or x.get("uri") != leave]
-            if tracks:
+            if tracks and net < AP.SRC_OUT:
                 lists.append(tracks)
                 weights.append(w)
+                names.append(name)
                 return len(lists) - 1
             return None
 
@@ -892,14 +1026,16 @@ class Home(Pages):
             if vid:
                 got = need(self.yt, "radio:youtube:" + vid, lambda: self.yt.radio(vid))
                 if got is not None:
-                    at = add(got.get("tracks") or [], w, hop=1 + (n > 0))
+                    at = add(got.get("tracks") or [], w, "yt:" + vid, hop=1 + (n > 0))
                     own = at if n == 0 else own
+            elif n == 0 and t.get("stream") and self.resolver.key(t) in self.resolver.busy:
+                state["waiting"] = True                 # its upload is still being found: the radio follows
             sid = self.resolver.spotify_of(t) if t.get("stream") else t.get("spotify", "")
             if self.online and sid and n < 2:
                 got = need(self.spot, "radio:spotify:track:" + sid,
                            lambda: self.spot.radio("spotify:track:" + sid))
                 if got is not None:
-                    add(got.get("tracks") or [], w, "spotify:track:" + sid, 1 + (n > 0))
+                    add(got.get("tracks") or [], w, "sp:" + sid, "spotify:track:" + sid, 1 + (n > 0))
         if seeds:
             a, wait, fail = self.dz_artist_of(seeds[0])
             state["waiting"] |= wait
@@ -908,9 +1044,10 @@ class Home(Pages):
                 uri = a["uri"]
                 r = need(self.dz, "radio:" + uri, lambda: self.dz.radio(uri))
                 if r is not None:
-                    add(r.get("tracks") or [], 0.5)
+                    add(r.get("tracks") or [], 0.5, "dz:" + uri)
                     if own is not None and AP.stray(lists[own], r.get("tracks") or []):
-                        weights[own] = AP.STRAY_W           # its music video's radio stands in
+                        weights[own] = min(weights[own], AP.STRAY_W)    # its music video's radio stands in
+                        self._auto_lists[names[own]] = round(weights[own], 3)
                         a0 = seeds[0]
                         title, who = a0.get("title") or a0.get("name") or "", a0.get("artist") or a0.get("sub") or ""
                         mv = need(self.yt, f"mv:{title}|{who}", lambda: self.yt.video_of(title, who))
@@ -918,7 +1055,7 @@ class Home(Pages):
                         if mvid and mvid != self.resolver.yt_of(a0):
                             got = need(self.yt, "radio:youtube:" + mvid, lambda: self.yt.radio(mvid))
                             if got is not None:
-                                add(got.get("tracks") or [], 1.0)
+                                add(got.get("tracks") or [], 1.0, "yt:" + mvid)
                 if len(AP.fuse(lists)) < AP.AHEAD and not state["waiting"]:
                     # one ask each for the related list and their top songs, not a whole artist page
                     ag = self.dz.get("artist:" + uri) or need(self.dz, "related:" + uri, lambda: self.dz.related(uri))
@@ -926,15 +1063,16 @@ class Home(Pages):
                         ru = ra["uri"]
                         rg = self.dz.get("artist:" + ru) or need(self.dz, "top:" + ru, lambda: self.dz.top(ru))
                         if rg is not None:
-                            add((rg.get("tracks") or [])[:4], 0.25)
-        return AP.fuse(lists, weights, drop=drop), state["waiting"], state["failed"]
+                            add((rg.get("tracks") or [])[:4], 0.25, "dz-top:" + ru)
+        return AP.fuse(lists, weights, drop=drop, names=names), state["waiting"], state["failed"]
 
     def dz_artist_of(self, t: dict) -> tuple[dict | None, bool, bool]:
         """(Deezer artist, still asking, an ask failed) for a song: the first of its credited
-        artists Deezer knows by that name, else the artist of Deezer's own copy of the song.
-        Names are taken in order, waiting on each: "Men" answering first took Of Mice & Men."""
+        artists Deezer knows by that name (of namesakes, the one its copy of the song credits),
+        else that copy's artist. Names in order, waiting on each: "Men" once took Of Mice & Men."""
         names = [a.get("name", "") for a in t.get("artists") or [] if isinstance(a, dict)]
         names = [n for n in names + credit_names(t.get("artist") or t.get("sub") or "") if n]
+        title = t.get("title") or t.get("name") or ""
         failed = False
         for who in dict.fromkeys(names):
             found = self.dz.found(who)
@@ -946,8 +1084,19 @@ class Home(Pages):
                 return None, True, failed
             a = SS.best_artist(found.get("artists") or [], who)     # not "NF!" for NF
             if a is not None:
+                same = {x.get("uri") for x in found.get("artists") or []
+                        if SS.norm(x.get("name", "")) == SS.norm(who)}
+                if len(same) > 1 and title:         # namesakes: the song's own copy says which one
+                    q = f"{title} {who}"
+                    song = self.dz.found(q)
+                    if song is None and not self.dz.failed("search:" + q):
+                        self.dz.lookup(q)
+                        return None, True, failed
+                    for x in (song or {}).get("tracks") or []:
+                        by = (x.get("artists") or [{}])[0]
+                        if SS.norm(x.get("name", "")) == SS.norm(title) and by.get("uri") in same:
+                            return {"name": by.get("name", ""), "uri": by["uri"]}, False, False
                 return a, False, False
-        title = t.get("title") or t.get("name") or ""
         if title and names:
             q = f"{title} {names[0]}"
             found = self.dz.found(q)
@@ -1011,7 +1160,7 @@ class Home(Pages):
         idx = self._here[2]
         for a in [by] + [x for x in re.split(r",|&| x | feat\.? ", by) if x.strip()]:
             got = idx.get((title, SS.norm(a)))
-            if got is not None:
+            if got is not None and os.path.isfile(got["path"]):     # a file since moved or converted: not here
                 return got
         return None
 
@@ -1023,7 +1172,8 @@ class Home(Pages):
             return None
         for t in self.lib.tracks:
             if t.get("path") and (t.get("isrc") or "").upper() == isrc and (
-                    not length or not t.get("ms") or abs(t["ms"] / 1000.0 - length) <= SS.DURATION_SLACK):
+                    not length or not t.get("ms") or abs(t["ms"] / 1000.0 - length) <= SS.DURATION_SLACK) \
+                    and os.path.isfile(t["path"]):
                 return t
         return None
 
@@ -1158,11 +1308,29 @@ class Home(Pages):
         self.spot.act("pause", "(() => { try { if (Spicetify.Player.isPlaying())"
                                " Spicetify.Player.pause(); return true; } catch (e) { return true; } })()")
 
+    def queue_guest(self, item: dict) -> bool:
+        """A listener's suggested song onto whichever queue is playing; False when it cannot go there."""
+        if self.player.active or self.play_in() == "mild":
+            self.player.enqueue([dict(self.stream_of(item), guest=True)])
+            return True
+        if (item.get("uri") or "").startswith("spotify:track:"):
+            self.spot.queue_add([item["uri"]], False)
+            return True
+        return False                        # Spotify's queue takes Spotify songs only
+
     def queue(self, item: dict, next_: bool = False) -> None:
         if item.get("kind") == "local":
             self.player.enqueue([item.get("_track") or item], next_)
             self.say(f"“{item.get('name', '')}” " + ("plays next" if next_ else "added to the queue"))
             return
+        if item.get("locked"):
+            self.say(f"“{item.get('name', '')}” is not out yet")
+            return
+        if item.get("tracks"):
+            item = dict(item, tracks=out_now(item["tracks"]))
+            if not item["tracks"]:
+                self.say(f"Nothing on {item.get('name', 'it')} is out yet")
+                return
         if self.player.active or self.play_in() == "mild" or (item.get("uri") or "").startswith("deezer:"):
             rows = item.get("tracks") or [item]
             if self.likeable(item) or item.get("tracks"):
@@ -1404,7 +1572,8 @@ class Home(Pages):
             uri = payload or song.get("album_uri") or \
                 ((v.albums or {}).get(v.clock.tid or "") or {}).get("uri", "")
             arg = {"kind": "album", "uri": uri or "", "name": song.get("album", ""),
-                   "sub": (song.get("sub") or "").split(",")[0].strip(), "art": song.get("art", "")}
+                   "sub": (song.get("sub") or "").split(",")[0].strip(), "art": song.get("art", ""),
+                   "bys": [n.strip() for n in (song.get("sub") or "").split(",")[1:] if n.strip()]}
         elif str(payload or "").startswith("name:"):     # a credit with no uri: the page finds it by name
             arg = {"kind": "artist", "uri": "", "name": payload[5:]}
         else:
@@ -1464,15 +1633,19 @@ class Home(Pages):
 
     def time_in_editor(self, it: dict) -> None:
         """The TTML Editor on this song: its lyrics as a file (never a Spicy Lyrics sync: Apple's
-        instead, or none), its audio from this computer, the very stream Mild Lyrics is playing
-        (saved beside the lyrics), Spotify, or fetched by the editor."""
+        instead, or none), and its audio as a file the editor plays itself: the one on this
+        computer, the very stream Mild Lyrics is playing (saved beside the lyrics), a kept copy,
+        or fetched by the editor. Never the editor following Mild Lyrics' clock."""
         v = self.v
         cur = self.is_current(it)
         key = it.get("uri") or (it.get("name", "") + "|" + it.get("sub", ""))
         got = self.words.get(key) or {}
         body = v.body if cur else got.get("doc")
         tid = (v.clock.tid or "") if cur else got.get("tid", "") or tid_of(it.get("uri", ""))
-        title, artist = it.get("name", ""), (it.get("sub") or "").split(",")[0].strip()
+        # The playing song by the player's own item, not the row's catalogue names; every artist.
+        now = dict(getattr(v.clock, "meta", None) or {}) if cur else {}
+        title = str(now.get("title") or it.get("name", "")).strip()
+        artist = str(now.get("artist") or it.get("sub") or "").strip()
         meta = {"title": title, "artist": it.get("sub", ""), "album": it.get("album", ""),
                 "length": (it.get("ms") or 0) / 1000.0}
         audio = it.get("path", "") if it.get("kind") == "local" else ""
@@ -1480,12 +1653,17 @@ class Home(Pages):
         if cur and not audio and pc and (pc.get("path") or self.player.heard_path()):
             audio = pc.get("path") or self.player.heard_path()
         stream = self.player.loaded_url() if cur and not audio and pc else ""
-        spotify = cur and not audio and not self.player.active and self.online
+        if not audio and not stream and tid:
+            try:
+                import local_align as LA
+                audio = str(LA._kept(tid) or "")        # a copy kept for this track (Spotify's)
+            except Exception:                           # noqa: BLE001
+                audio = ""
         self.say(f"Opening “{title}” in the TTML Editor…")
 
         def work():
             out = {"editor": True, "title": title, "artist": artist, "audio": audio,
-                   "spotify": spotify, "path": "", "note": ""}
+                   "spotify": False, "path": "", "note": ""}
             doc = body
             try:
                 if doc is not None and LS_spicy_made(doc):
@@ -1520,8 +1698,6 @@ class Home(Pages):
         cmd += ["--title", out["title"], "--artist", out["artist"]]
         if out.get("audio"):
             cmd += ["--source", "local", "--audio", noconsole.real_path(out["audio"])]
-        elif out.get("spotify"):
-            cmd += ["--source", "spotify"]
         else:
             cmd += ["--source", "local", "--fetch"]
         try:
@@ -1577,6 +1753,12 @@ class Home(Pages):
 
     # =========================================================== painting
     def hit(self, kind: str, payload, r: QRectF) -> QRectF:
+        c = getattr(self, "_hit_clip", None)       # the sidebar's scrolled part: only what shows answers
+        if c is not None:
+            if not r.intersects(c):
+                return r
+            self.hits.append((kind, payload, r.intersected(c)))
+            return r
         self.hits.append((kind, payload, QRectF(r)))
         return r
 
@@ -1858,28 +2040,40 @@ class Home(Pages):
                 self.drops.append((drop, QRectF(rr)))
             return yy + S(42)
 
+        shown = lambda key: getattr(self.v, f"home_side_{key}", True)
         for key, label, ic in TOP_NAV:
+            if not shown(key):
+                continue
             y = nav(key, label, ic, y, drop={"to": "queue"} if key == "queue" else None)
+        # Below the top buttons the sidebar scrolls (the wheel over it): the library, then the playlists.
+        foot = S(96) + (S(44) if self.v.listen.role and self.v.listen_badge else 0)
+        top, bottom = y, max(y, H - foot)
+        box = QRectF(0, top, r.width(), bottom - top)
+        self._side_box = QRectF(box)
+        p.save()
+        p.setClipRect(box)
+        self._hit_clip, drops0 = box, len(self.drops)
+        y -= self.side_scroll
         if rail:
             p.fillRect(QRectF(x0 + S(6), y + S(6), w - S(12), 1), self.a(0.10))
             y += S(14)
         else:
             self.text(p, QRectF(x0 + S(14), y + S(10), w, S(24)), "LIBRARY", 13, W_.Bold, self.a(0.55))
             y += S(38)
-        foot = S(96) + (S(44) if self.v.listen.role and self.v.listen_badge else 0)
         for key, label, ic in LIB_NAV:
-            if y + S(42) > H - foot:
-                break
+            if not shown(key):
+                continue
             y = nav(key, label, ic, y)
-        if not rail and y + S(82) < H - foot:
+        if not rail and shown("playlists_list"):
             self.text(p, QRectF(x0 + S(14), y + S(10), w, S(24)), "PLAYLISTS", 13, W_.Bold, self.a(0.55))
             y += S(38)
             lists = [{"uri": "liked", "name": "Liked songs", "kind": "playlist", "can_add": True}]
             lists += self.all_playlists()
             for pl in lists:
-                if y + S(42) > H - foot:
-                    break
                 rr = QRectF(x0, y, w, S(42))
+                if rr.bottom() < top or rr.top() > bottom:
+                    y += S(44)
+                    continue
                 cur = (self.page == "liked" and pl["uri"] == "liked") or (
                     self.page == "playlist" and (self.arg or {}).get("uri") == pl["uri"])
                 if cur or self.hot("side_pl", pl):
@@ -1905,6 +2099,17 @@ class Home(Pages):
                 if pl.get("can_add") or pl.get("mine"):
                     self.drops.append(({"to": "playlist", "pl": pl}, QRectF(rr)))
                 y += S(44)
+        p.restore()
+        self._hit_clip = None
+        self.drops[drops0:] = [(d, rr.intersected(box)) for d, rr in self.drops[drops0:] if rr.intersects(box)]
+        self._side_max = max(0.0, y + self.side_scroll - bottom + S(8))
+        if self.side_scroll > self._side_max:
+            self.side_scroll = self._side_max
+        if self._side_max > 0:                      # where the list is, while there is more of it
+            frac = box.height() / (box.height() + self._side_max)
+            th = max(S(24), box.height() * frac)
+            ty = top + (box.height() - th) * (self.side_scroll / self._side_max)
+            self.rr(p, QRectF(r.right() - S(5), ty, S(3), th), S(1.5), self.a(0.18))
         ln = self.v.listen
         if ln.role and self.v.listen_badge:
             # Listen along, sharing or listening: its line, and its menu on click (Show on screen).
@@ -2001,6 +2206,43 @@ class Home(Pages):
                 self.hit("np_artist", dict(a, kind="artist"), ink)
             x += w
 
+    def set_sing(self) -> None:
+        """Sing and its vocal level, as the settings say."""
+        p = self.player
+        if self.v.home_sing and not p.sing_on:
+            why = SG.usable()
+            if why:
+                self.v.toast(why)
+        moved = self.v.home_sing and (not p.sing_on or int(self.v.home_sing_vocal) != p.sing_pct)
+        away = getattr(self.v, "sing_away", lambda: "")()
+        if moved and away and self.v.toast_until <= time.perf_counter():    # frame_clock.mono
+            self.v.toast(f"Playing on {away}: no Sing")
+        p.set_sing(bool(self.v.home_sing), int(self.v.home_sing_vocal))
+
+    def set_blend(self) -> None:
+        """Crossfade and gapless, as the settings say."""
+        fade = self.v.home_fade
+        smart = fade == "smart"
+        if smart and self.edges is None:
+            import smart_fade as SF
+            if SF.usable():
+                self.say(f"Smart crossfade needs {SF.usable()}: fading {SF.DEFAULT:g} s for now")
+            else:
+                self.edges = SF.Edges(None if self.v.args.no_persist else self.v.cache_dir() / "home" / "fades.json")
+                self.player.edges = self.edges.get
+        self.player.fade_smart = smart and self.edges is not None
+        self.player.fade_s = 0.0 if fade == "off" else 4.0 if smart else float(fade.split()[0])
+        self.player.gapless = bool(self.v.home_gapless)
+
+    def seek_bar(self, p: QPainter, bar: QRectF, rise: float) -> None:
+        """The progress bar: the song's waveform where there is one, else the plain bar."""
+        wave = self.v.seek_wave()
+        if wave:
+            SW.paint(p, bar, self.progress(), wave, INK, self.a(0.22), rise, self.S(1), mirror=True)
+            return
+        self.rr(p, bar, self.S(2), self.a(0.16))
+        self.rr(p, QRectF(bar.x(), bar.y(), bar.width() * self.progress(), bar.height()), self.S(2), INK)
+
     def progress(self) -> float:
         ln = float((self.v.clock.meta or {}).get("length", 0) or 0)
         return max(0.0, min(1.0, self.v.song_position() / ln)) if ln > 0 else 0.0
@@ -2029,7 +2271,7 @@ class Home(Pages):
                          icon="mic", style="accent", right=True)
         right = lb.x() - S(8)
         if not L["rail"]:
-            for k, ic in (("t_queue", "queue"), ("t_mini", "mini")):
+            for k, ic in (("t_queue", "queue"), ("t_devices", "devices"), ("t_mini", "mini")):
                 b = self.button(p, right, cy - S(20), "", k, icon=ic, style="ghost", right=True)
                 right = b.x() - S(4)
             if self.player.active and self.bp == "L":
@@ -2127,8 +2369,7 @@ class Home(Pages):
             pos = self.v.song_position()
             bw = S(480) if self.bp == "L" else S(300)
             bar = QRectF(cx - bw / 2, r.bottom() - S(18), bw, S(4))
-            self.rr(p, bar, S(2), self.a(0.16))
-            self.rr(p, QRectF(bar.x(), bar.y(), bar.width() * self.progress(), bar.height()), S(2), INK)
+            self.seek_bar(p, bar, S(12))
             self.text(p, QRectF(bar.x() - S(52), bar.y() - S(8), S(44), S(20)), fmt_ms(pos * 1000), 12.5,
                       W_.DemiBold, self.a(0.55), Qt.AlignmentFlag.AlignRight)
             self.text(p, QRectF(bar.right() + S(8), bar.y() - S(8), S(52), S(20)),
@@ -2138,11 +2379,15 @@ class Home(Pages):
         b = self.button(p, right, cy - S(20), "Lyrics" if self.bp != "XS" else "", "lyrics", icon="mic",
                         style="accent", right=True)
         b = self.button(p, b.x() - S(8), cy - S(20), "", "t_queue", icon="queue", style="ghost", right=True)
+        b = self.button(p, b.x() - S(4), cy - S(20), "", "t_devices", icon="devices", style="ghost", right=True)
         if self.bp == "L":
             self.button(p, b.x() - S(4), cy - S(20), "", "t_mini", icon="mini", style="ghost", right=True)
 
     # ------------------------------------------------------------ overlays
     def follow_label(self) -> str:
+        cn = getattr(self.v, "connect", None)
+        if cn is not None and cn.reading() is not None:
+            return f"Playing on {cn.name_of(cn.active)}"
         if self.player.active:
             return "Pinned to Mild Lyrics" if self.pinned() == "mild" else "Playing here"
         if not self.online and not self.v.clock.tid:
@@ -2175,7 +2420,9 @@ class Home(Pages):
                         "what": " — ".join(x for x in (meta.get("title"), meta.get("artist")) if x) or
                         ("the desktop app" if not sp_on else "nothing"),
                         "playing": sp_on and self.v.clock.status == "Playing", "on": sp_on})
-        if sess is not None and (self.v.any_player or (ov and ov.pinned not in (None, "mild", "spotify"))):
+        bus_pin = ov is not None and ov.pinned not in (None, "mild", "spotify") \
+            and not str(ov.pinned).startswith("plugin:")   # a plugin's or Connect's device: not a bus player
+        if sess is not None and (self.v.any_player or bus_pin):
             try:
                 names = sess._sessions()
             except Exception:                               # noqa: BLE001
@@ -2258,6 +2505,8 @@ class Home(Pages):
         other = self.other_player(it)
         if k in ("track", "local"):
             out += [("Play next", "play", "next"), ("Add to queue", "queue", "queue")]
+            if self.v.listen.can_suggest():
+                out.append(("Suggest to the sharer", "plus", "suggest"))
             if other:
                 out.append(other)
             if self.likeable(it):
@@ -2381,6 +2630,8 @@ class Home(Pages):
             self.queue(it, True)
         elif act == "queue":
             self.queue(it)
+        elif act == "suggest":
+            self.v.listen.suggest(it)
         elif act == "like":
             self.like(it)
         elif act == "artist":
@@ -2604,11 +2855,20 @@ class Home(Pages):
             km.pop("blur", None)
         self.v.set_keymap(km)
 
-    def paint_entry(self, p: QPainter, W: int, H: int) -> list:
-        """The Home and Search pills over the lyrics, while the mouse moves."""
+    def chip(self, p: QPainter, r: QRectF, hot: bool = False) -> None:
+        """The glass every button over the lyrics sits on: Home, Search, Sing, settings."""
+        self.rr(p, r, r.height() / 2, QColor(16, 16, 21, 215 if hot else 160),
+                self.a(0.3 if hot else 0.16))
+
+    def paint_entry(self, p: QPainter, W: int, H: int, buttons: bool = True,
+                    status: bool = True) -> list:
+        """The pills over the lyrics while the mouse moves: Home and Search
+        (the buttons), then Sing, the loop and the crossfade (the status)."""
         self.u = max(0.82, min(1.45, min(W / 1440.0, H / 900.0) * 1.05))
         S = self.S
         out = []
+        if not buttons:
+            return self.paint_status(p, S(20), S(20)) if status else out
         pos = self.v.mouse_pos
         key = self.v.key_name("browse")
         fm = self.fm(14.5, W_.Bold)
@@ -2616,21 +2876,122 @@ class Home(Pages):
         w = S(46) + fm.horizontalAdvance("Home") + (fk.horizontalAdvance(key) + S(18) if key else 0)
         r = QRectF(S(20), S(20), w, S(40))
         hot = r.contains(pos)
-        self.rr(p, r, r.height() / 2, QColor(16, 16, 21, 200 if hot else 150), self.a(0.18))
-        self.icon(p, "home", QRectF(r.x() + S(14), r.center().y() - S(8), S(16), S(16)))
+        self.chip(p, r, hot)
+        self.icon(p, "home", QRectF(r.x() + S(14), r.center().y() - S(8), S(16), S(16)),
+                  self.a(1.0 if hot else 0.85))
         self.text(p, QRectF(r.x() + S(38), r.y(), fm.horizontalAdvance("Home") + S(4), r.height()), "Home",
-                  14.5, W_.Bold, elide=False)
+                  14.5, W_.Bold, self.a(1.0 if hot else 0.9), elide=False)
         if key:
             k = QRectF(r.right() - S(12) - fk.horizontalAdvance(key) - S(10), r.center().y() - S(10),
                        fk.horizontalAdvance(key) + S(10), S(20))
-            self.rr(p, k, S(5), self.a(0.12))
-            self.text(p, k, key, 12, W_.DemiBold, self.a(0.8), Qt.AlignmentFlag.AlignHCenter, elide=False)
+            self.rr(p, k, S(6), self.a(0.1))
+            self.text(p, k, key, 12, W_.DemiBold, self.a(0.6), Qt.AlignmentFlag.AlignHCenter, elide=False)
         out.append(("home", r))
         s_ = QRectF(r.right() + S(8), r.y(), S(40), S(40))
         hot = s_.contains(pos)
-        self.rr(p, s_, S(20), QColor(16, 16, 21, 200 if hot else 150), self.a(0.18))
-        self.icon(p, "search", s_.adjusted(S(12), S(12), -S(12), -S(12)))
+        self.chip(p, s_, hot)
+        self.icon(p, "search", s_.adjusted(S(12), S(12), -S(12), -S(12)), self.a(1.0 if hot else 0.85))
         out.append(("search", s_))
+        if status:
+            out += self.paint_status(p, s_.right() + S(8), s_.y())
+        return out
+
+    def paint_status(self, p: QPainter, x: float, y: float) -> list:
+        """The status pills from x: Sing, the loop, the crossfade."""
+        S = self.S
+        out = []
+        if getattr(self.v.clock.io, "mine", lambda: False)():
+            out += self.paint_sing(p, x, y)
+            x = out[-1][1].right() + S(8)
+            if out[-1][0] == "sing_level":      # the pill ends past its bar: the level's text
+                x += self.fm(12.5, W_.DemiBold).horizontalAdvance("100%") + S(14)
+        loop = getattr(self.v, "looper", None)
+        if loop is not None and (loop.on or loop.mark is not None):
+            out += self.paint_loop(p, x, y, loop)
+            x = out[-1][1].right() + S(8)
+        fade = self.player.fading() if self.player.active else None
+        if fade is not None:
+            self.paint_fade(p, x, y, fade)
+        return out
+
+    def paint_fade_only(self, p: QPainter, W: int, H: int) -> None:
+        """The crossfade pill alone, where the pills start, while the others are hidden."""
+        self.u = max(0.82, min(1.45, min(W / 1440.0, H / 900.0) * 1.05))
+        fade = self.player.fading()
+        if fade is not None:
+            self.paint_fade(p, self.S(20), self.S(20), fade)
+
+    def paint_fade(self, p: QPainter, x: float, y: float, fade) -> None:
+        """While songs crossfade: a pill saying so, filling as the fade goes."""
+        S = self.S
+        n, k, why = fade
+        said = f"Crossfade {n:.1f} s" + (f" · {why}" if why else "")
+        fm = self.fm(12.5, W_.DemiBold)
+        r = QRectF(x, y, S(40) + fm.horizontalAdvance(said) + S(14), S(40))
+        self.chip(p, r, False)
+        tint = QColor(self.accent()[1])
+        tint.setAlphaF(0.35)
+        self.rr(p, QRectF(r.x() + S(3), r.y() + S(3), (r.width() - S(6)) * k, r.height() - S(6)), S(17), tint)
+        self.icon(p, "shuffle", QRectF(x, y, S(40), S(40)).adjusted(S(12), S(12), -S(12), -S(12)), self.a(0.85))
+        self.text(p, QRectF(x + S(42), y, fm.horizontalAdvance(said) + S(6), S(40)), said, 12.5,
+                  W_.DemiBold, self.a(0.8), elide=False)
+        self.v.update()                 # it fills while it lasts
+
+    def paint_loop(self, p: QPainter, x: float, y: float, loop) -> list:
+        """The loop's pill, while one is set: its span, and a click ends it."""
+        S, pos = self.S, self.v.mouse_pos
+
+        def t(sec: float) -> str:
+            return f"{int(sec) // 60}:{int(sec) % 60:02d}"
+        off = self.v.track_offset()
+        said = (f"{t(loop.span[0] + off)} – {t(loop.span[1] + off)}" if loop.on
+                else f"from {t(loop.mark + off)}")
+        fm = self.fm(12.5, W_.DemiBold)
+        r = QRectF(x, y, S(40) + fm.horizontalAdvance(said) + S(14), S(40))
+        hot = r.contains(pos)
+        self.chip(p, r, hot)
+        tint = self.accent()[1]
+        mark = QRectF(x, y, S(40), S(40))
+        if loop.on:
+            self.rr(p, mark.adjusted(S(4), S(4), -S(4), -S(4)), S(16), tint if not hot else tint.lighter(112))
+        self.icon(p, "repeat", mark.adjusted(S(12), S(12), -S(12), -S(12)),
+                  DARK if loop.on else self.a(1.0 if hot else 0.85))
+        self.text(p, QRectF(mark.right() + S(2), y, fm.horizontalAdvance(said) + S(6), S(40)), said, 12.5,
+                  W_.DemiBold, self.a(0.95 if hot else 0.75), elide=False)
+        return [("loop", r)]
+
+    def paint_sing(self, p: QPainter, x: float, y: float) -> list:
+        """The Sing pill beside Search: the mic switches it (lit while on),
+        and while it is on a bar sets how much of the vocal stays."""
+        S, v = self.S, self.v
+        on, pos = bool(v.home_sing), v.mouse_pos
+        pct = v.sing_drag if v.sing_drag is not None else int(v.home_sing_vocal)
+        fm = self.fm(12.5, W_.DemiBold)
+        lw = fm.horizontalAdvance("100%") + S(2)
+        r = QRectF(x, y, S(40) + (S(116) + lw if on else 0), S(40))
+        mic = QRectF(x, y, S(40), S(40))
+        over = mic.contains(pos)
+        self.chip(p, r, over and not on)
+        tint = self.accent()[1]
+        if on:                              # the same glass as its neighbours; only the mic is lit
+            self.rr(p, mic.adjusted(S(4), S(4), -S(4), -S(4)), S(16),
+                    tint if not over else tint.lighter(112))
+        self.icon(p, "mic", mic.adjusted(S(12), S(12), -S(12), -S(12)),
+                  DARK if on else self.a(1.0 if over else 0.85))
+        out = [("sing", mic)]
+        if on:
+            bar = QRectF(mic.right() + S(6), r.center().y() - S(2), S(92), S(4))
+            hot = v.sing_drag is not None or bar.adjusted(-S(6), -S(12), S(6), S(12)).contains(pos)
+            self.rr(p, bar, S(2), self.a(0.18))
+            done = QRectF(bar.x(), bar.y(), bar.width() * pct / 100.0, bar.height())
+            self.rr(p, done, S(2), tint)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(INK)
+            p.drawEllipse(QPointF(done.right(), bar.center().y()), S(6 if hot else 4.5), S(6 if hot else 4.5))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            self.text(p, QRectF(bar.right() + S(8), r.y(), lw, r.height()), f"{pct}%", 12.5, W_.DemiBold,
+                      self.a(0.95 if hot else 0.7), Qt.AlignmentFlag.AlignRight, elide=False)
+            out.append(("sing_level", bar.adjusted(-S(6), -S(14), S(6), S(14))))
         return out
 
     # ------------------------------------------------------------ mini
@@ -2656,10 +3017,14 @@ class Home(Pages):
         self.mini = False
         win, self.mini_win = self.mini_win, None
         if win is not None:
+            if win._settle.isActive():      # a move or resize still settling: kept before it goes
+                win._settle.stop()
+                win._landed()
+            DS.kwin_unload(win._script)
             win.hide()
             win.deleteLater()
         if self._mini_was:
-            v.showFullScreen()
+            v.enter_fullscreen()
         else:
             v.showNormal()
         # KWin's keepAbove went with the surface the hide threw away.
@@ -2877,8 +3242,7 @@ class Home(Pages):
         self.hit("t_play", None, bp_)
         self.button(p, pad + S(80), cy - S(17), "", "t_next", icon="next", style="ghost", h=34)
         bar = QRectF(pad + S(124), cy - S(2), W - pad * 2 - S(124) - S(52), S(4))
-        self.rr(p, bar, S(2), self.a(0.16))
-        self.rr(p, QRectF(bar.x(), bar.y(), bar.width() * self.progress(), bar.height()), S(2), INK)
+        self.seek_bar(p, bar, S(18))
         self.hit("seek", bar, bar.adjusted(0, -S(8), 0, S(8)))
         ln_ = float((self.v.clock.meta or {}).get("length", 0) or 0)
         left = max(0.0, ln_ - self.v.song_position())
@@ -3029,6 +3393,8 @@ class Home(Pages):
             self.toggle_queue()
         elif kind == "t_mini":
             self.enter_mini()
+        elif kind == "t_devices":
+            v.connect_menu()                # Mild Connect: where it plays, and moving it
         elif kind == "t_shuffle":
             self.player.shuffle = v.home_shuffle = not self.player.shuffle
         elif kind == "t_repeat":
@@ -3111,8 +3477,17 @@ class Home(Pages):
         if pin and pin != target:
             self.set_pin(None)
 
+    side_scroll = 0.0
+    _side_max = 0.0
+    _side_box = None
+
     def wheel(self, ev) -> None:
         if self.ob_step is not None or self.ctx:
+            return
+        b = self._side_box
+        if b is not None and b.contains(ev.position()):
+            self.side_scroll = max(0.0, min(self._side_max, self.side_scroll - ev.angleDelta().y() * 0.5))
+            self.v.update()
             return
         self.v.browse_scroll_target -= ev.angleDelta().y() * 0.7
 
@@ -3251,18 +3626,78 @@ class MiniWindow(QWidget):
         self.setMinimumSize(300, 150)
         self.resize(int(400 * home.u), int(250 * home.u))
         self.pressed = None
+        self._script = None                 # KWin's placing script (Wayland), unloaded on the next one
+        self._settle = QTimer(self, singleShot=True, interval=400, timeout=self._landed)
+        box = self.saved_box()
+        if box is not None:
+            x, y, w, h = box
+            self.resize(w, h)
+            if x is not None:
+                self.move(x, y)
         self.timer = QTimer(self)
         hz = self.screen().refreshRate() if self.screen() is not None else 60.0
         self.timer.setInterval(max(4, int(1000 / max(30.0, hz))))
         self.timer.timeout.connect(self.update)
         self.timer.start()
 
+    # ------------------------------------------------------------ where
+    def saved_box(self):
+        """(x, y, w, h) from home_mini_box, x and y None when that spot is on no screen now; or None."""
+        try:
+            x, y, w, h = (int(float(n)) for n in str(self.home.v.home_mini_box or "").split(","))
+        except (TypeError, ValueError):
+            return None
+        w, h = max(300, w), max(150, h)
+        if QGuiApplication.screenAt(QPoint(x + w // 2, y + h // 2)) is None:
+            return None, None, w, h
+        return x, y, w, h
+
+    def remember(self, x: float, y: float, w: float, h: float) -> None:
+        self.home.v.home_mini_box = f"{int(x)},{int(y)},{int(w)},{int(h)}"     # autosave writes it
+
+    def moved(self, x: float, y: float, w: float, h: float) -> None:
+        """KWin's word that a hand move or resize ended (Wayland)."""
+        self.remember(x, y, w, h)
+
+    def _landed(self) -> None:
+        if not self.isVisible():
+            return
+        if DS.wayland():                    # no position of its own here: keep the saved one, new size
+            box = self.saved_box()
+            if box is None or box[0] is None:
+                return
+            self.remember(box[0], box[1], self.width(), self.height())
+            return
+        g = self.geometry()
+        self.remember(g.x(), g.y(), g.width(), g.height())
+
+    def _kwin(self) -> None:
+        """KWin puts it back where it was as the surface appears (a 0 size: listen for hand moves only)."""
+        box = self.saved_box()
+        box = box if box is not None and box[0] is not None else (0, 0, 0, 0)
+        self._script = DS.kwin_place(self.TITLE, *box, told=DS.ear(self.moved, "/mini"),
+                                     old=self._script, path="/mini", strip=False, early=True)
+
+    def moveEvent(self, ev) -> None:                         # noqa: N802
+        if self.isVisible():
+            self._settle.start()
+        super().moveEvent(ev)
+
+    def resizeEvent(self, ev) -> None:                       # noqa: N802
+        if self.isVisible():
+            self._settle.start()
+        super().resizeEvent(ev)
+
     def showEvent(self, ev) -> None:                         # noqa: N802
+        # Sent before the surface maps: KWin's script is in place for the window it adds, no jump.
+        if DS.wayland() and not ev.spontaneous():
+            self._kwin()
         self.timer.start()
         super().showEvent(ev)
 
     def hideEvent(self, ev) -> None:                         # noqa: N802
         self.timer.stop()                   # hidden in the tray: no refresh-rate wakeups
+        self._settle.stop()
         super().hideEvent(ev)
 
     def paintEvent(self, _ev) -> None:                       # noqa: N802

@@ -1,5 +1,97 @@
 # `mild-lyrics/local_player.py`
 
+## 2026-11-15 — Crossfade and gapless
+
+Home ▸ Playing ▸ Crossfade (off, 2 to 12 s) and Gapless (off). Both off by
+default: with both off no second player is ever made and nothing changes.
+
+There are two player-and-output pairs now (`_pair`). One plays the song; the
+spare is made at the first blend. A pair's signals count only while it is
+`self.player`, so the faded-out song's end is nobody's, and the spare's error
+drops the blend and leaves the song alone.
+
+`_blend_watch`, from `_sample`, with the wall seconds left:
+
+  * `BLEND_LOAD` (4 s) before the fade, or before the end for gapless, the
+    next song is loaded on the spare at volume 0 and paused. Only when its
+    source is known that moment (`_next_src`): a file, a kept heard file, or
+    a link the resolver already holds. Otherwise the song ends the old way.
+  * Crossfade: with `fade_s` left the spare plays and `_blend_step` (every
+    30 ms) sets both volumes, equal power. Half way, `_blend_swap` makes the
+    spare the player and moves the queue on through `_load(already=…)`, so
+    lyrics, cover, scrobble and autoplay see a normal song change. At the
+    end the old pair is stopped and becomes the spare.
+  * Gapless: at the song's end `step` swaps to the waiting spare and plays
+    it, instead of loading then. It is a head start, not a sample-accurate
+    join: Qt gives no way to queue one source behind another.
+
+Each side keeps its own Even-out-volume cut through the fade. A seek, pause,
+skip, new queue, speed change or an error drops the blend (`_blend_drop`):
+the spare is silenced and the song is at its own volume again. If the next
+song in the queue is no longer the one loaded, the same. No blends in a
+listen-along room (`can_blend`), on repeat-one, on the last song, or when the
+sleep timer waits for the song's end.
+
+`follow.log`: `local-blend-load`, `local-fade`, `local-blend-drop`.
+
+Tested on fake players (volumes at each quarter, handover, every cancel, the
+cuts, the second fade back onto the first pair) and on real `QMediaPlayer`s
+with no audio output: with a 2 s fade three 7 s songs changed at 6.04 s and
+11.04 s, one second into each next song; gapless handed over to the
+preloaded player both times. Not heard: no sound was played. Two outputs are
+two streams in the desktop mixer; `mixer_volume` holds every stream of ours
+at the bar's volume, but how fast it takes hold of the second one, and what
+a stream's link costs to load without the head start, are unmeasured.
+
+## 2026-11-15 — Playback speed
+
+Home ▸ Playing ▸ Playback speed, 0.5x to 2x in steps of 0.05, and Ctrl+[ /
+Ctrl+] / Ctrl+0 (rebindable). Mild Lyrics' own player only: `set_rate` is
+`QMediaPlayer.setPlaybackRate`, which keeps the pitch. It is not saved; a
+start is at 1x.
+
+The reading carries `rate`, and `Clock` in `lyrics_gui.py` runs at it between
+readings (`position`, and the jump test in `_apply`); a reading without one
+(any other player) is 1x. Qt's position is ahead of the sound by the output
+delay times the rate plus the stretcher's `out_delay.stretch(rate)`, as the
+editor's player already corrects (`_out_lag`).
+
+Listening along is 1x: the room has one clock, so a share or a join puts the
+speed back (`ListenAlong._changed`) and the row refuses another.
+
+Tested on a fake player and clock: at 1.5x the clock runs 3 s in 2, a new
+reading moves it by 0, another player's reading is 1x again. Not checked:
+the music video at a speed, and the play log, which counts wall seconds, so
+a song at 2x is logged as half heard.
+
+## 2026-11-15 — Even out volume
+
+Home ▸ Playing ▸ Even out volume (`home_level`, off by default). Loud songs
+are turned down to one level; nothing is turned up. The loudness is the one
+autoplay's order already reads (`stream_source.Loudness`, Deezer's `gain`,
+about -16 quiet to -4 loud). A song louder than `LEVEL_TARGET` (-14) is cut
+by the difference, at most `LEVEL_MOST` (10 dB).
+
+Cut only, because `QAudioOutput`'s volume stops at 1.0, and where the
+desktop mixer holds the bar's volume Qt's own gain is already 1. The cut is
+on Qt's gain in both cases, so the mixer's bar does not move with the song.
+
+The cut is set at once when a song starts (`_load`). The next two songs'
+loudness is asked for in `_prefetch`, so it is usually known by then. When it
+lands mid-song, or the setting is switched, `_sample` glides to it at
+`LEVEL_GLIDE` (3 dB a second) so the change is not a jump. A song Deezer
+does not have plays at full.
+
+Tested with a fake output (cut, cap, glide, the mixer-held and Qt-gain
+paths). Not heard on real songs yet.
+
+## 2026-11-15 — the sleep timer's hooks
+
+`stop_after`: when the song ends by itself, `step` stops and leaves the next
+song cued, as a restored queue is, so Play carries on with it. Next by hand
+does not trip it. `set_fade` is the timer's fade-out, multiplied over the
+volume and the cut. See [sleep_timer.md](sleep_timer.md).
+
 ## 2026-10-27 — songs listed twice on Windows
 
 Bug: "On this computer" showed some songs twice on Windows (not real
@@ -128,3 +220,28 @@ before is asked once more (`isrc_asked` on the kept entry). In the overlay,
 the file's own tag wins over the name match's ISRC, since the tag names the
 pressing the file is.
 Test: `test_isrc_local.py` (31, no network).
+
+## A stop nobody asked for (2026-11-20)
+
+Qt's player once went to StoppedState at 0:03.8 of a stream, with no error and no
+EndOfMedia, and sat there for five minutes: the position tick stops on StoppedState,
+so no stall was logged, and Play/Pause saw "not playing" and called play(). Now
+`_sample` arms a STOP_WAIT (1.5 s) check whenever a playing song turns Stopped and
+the player's own `_stop()` was not the cause. If the same song and source are still
+stopped then, it logs `local-stopped` and, for a stream, fetches it anew from
+`_heard` as an early end does. Files (kept ones too) and the last 5 s are only
+logged. The relay now logs `relay-dropped` when the player hangs up mid-body, to
+tell a reader that gave up from a link that died.
+
+## 2026-11-21 — streamed songs froze the clock between readings
+
+In `_read`, the stream branch reused `held` (the audio hold the reading sends)
+for the Spotify-id cache `self._tid_held`, a `(track, tid)` tuple. Every
+streamed song's reading went out with a truthy `"held"`, so the Clock took
+the audio as held and stopped carrying the position between readings: the
+lyric time moved only when a reading landed. With the window shown that is
+every 16 ms (two thirds of 240 Hz frames stood still); in the tray, every
+250 ms, so the desktop lyrics moved at 4 fps while painting at 240. Measured
+on their machine with the strip's rate probe (follow.log `strip`/`rate`):
+in the tray, 460 of ~480 frames still and 250 ms jumps per reading. Renamed
+the cache variable `kept`. In since 475bb28.

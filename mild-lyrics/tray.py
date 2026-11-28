@@ -10,6 +10,8 @@ from PyQt6.QtGui import QColor, QFont, QFontMetricsF, QGuiApplication, QIcon, QP
 from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
+import sleep_timer as ST
+
 # close: the close button hides to the tray as well; minimise: only a
 # minimise does (where the system reports one -- Wayland does not); off: no icon.
 MODES = ["close", "minimise", "off"]
@@ -160,6 +162,17 @@ class Tray(QObject):
         self._play.triggered.connect(lambda: v.player_do("PlayPause"))
         m.addAction("Next track").triggered.connect(lambda: v.do_action("next_track"))
         m.addAction("Previous track").triggered.connect(lambda: v.do_action("prev_track"))
+        self._sleep = m.addMenu("Sleep timer")
+        for c in ST.CHOICES:
+            a = self._sleep.addAction(c)
+            a.setCheckable(True)
+            a.triggered.connect(lambda _on=False, c=c: v.set_sleep(c))
+        self._strip = m.addAction("Desktop lyrics")
+        self._strip.setCheckable(True)
+        self._strip.triggered.connect(lambda _on=False: v.toggle_strip())
+        self._lock = m.addAction("Desktop lyrics: click through")
+        self._lock.setCheckable(True)
+        self._lock.triggered.connect(lambda _on=False: v.menu_set("home_strip_lock", not v.home_strip_lock))
         m.addSeparator()
         self._shown = m.addAction("Hide to tray")
         self._shown.triggered.connect(lambda: self.show_window() if self.hidden else self.hide_window())
@@ -182,6 +195,18 @@ class Tray(QObject):
                           (self._shown, "Show Mild Lyrics" if self.hidden else "Hide to tray")):
             if act.text() != text:
                 act.setText(text)
+        if self._strip.isChecked() != bool(v.home_strip):
+            self._strip.setChecked(bool(v.home_strip))
+        if self._lock.isChecked() != bool(v.home_strip_lock):
+            self._lock.setChecked(bool(v.home_strip_lock))
+        self._lock.setVisible(bool(v.home_strip))
+        sl = v.sleeper
+        title = "Sleep timer" if sl.choice == "off" else f"Sleep timer · {sl.said()}"
+        if self._sleep.title() != title:
+            self._sleep.setTitle(title)
+        for a in self._sleep.actions():
+            if a.isChecked() != (a.text() == sl.choice):
+                a.setChecked(a.text() == sl.choice)
         if self._head.isVisible() != bool(song):
             self._head.setVisible(bool(song))
             self._head_sep.setVisible(bool(song))
@@ -257,7 +282,7 @@ class Tray(QObject):
             win.activateWindow()
             return
         if self._was & Qt.WindowState.WindowFullScreen:
-            v.showFullScreen()
+            v.enter_fullscreen()
         elif self._was & Qt.WindowState.WindowMaximized:
             v.showMaximized()
         else:

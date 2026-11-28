@@ -7,18 +7,24 @@ import os
 import pathlib
 import random
 import re
+import threading
 import time
 from datetime import datetime
 
-from PyQt6.QtCore import QPointF, QRectF, Qt, QUrl
-from PyQt6.QtGui import QColor, QDesktopServices, QFont, QPainter, QPainterPath, QPen
+from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, QUrl
+from PyQt6.QtGui import QColor, QDesktopServices, QFont, QPainter, QPainterPath, QPen, QPixmap
 
 import autoplay as AP
 import noconsole
 import library as LIB
 import play_log as PLG
+import library_io as LIO
 import plugins as PL
 import stream_source as SS
+import credits as CR
+import releases as RL
+import radio as RDO
+import spicy_lyrics as SL
 import genius_roman as GR
 import local_player as LP
 import saves
@@ -38,7 +44,7 @@ HERE = ["All", "On this computer"]
 TITLES = {"queue": "Queue", "charts": "Charts", "recent": "Recently played", "songs": "Songs",
           "artists": "Artists", "albums": "Albums", "playlists": "Playlists", "lyrics": "Saved lyrics",
           "local": "On this computer", "stats": "Your stats", "liked": "Liked songs", "words": "Lyrics",
-          "artist_top": "Top songs"}
+          "artist_top": "Top songs", "credit": "Credits", "stations": "Radio"}
 
 
 def _ago(t: float) -> str:
@@ -104,6 +110,23 @@ def suggest_fits(sugg: dict | None, names: list[str]) -> bool:
     want = {n.casefold() for n in names if n}
     return bool(want) and any(want & {n.casefold() for n in credit_names(t.get("sub", ""))}
                               for t in (sugg or {}).get("top") or [])
+
+
+def _quiet(fn, *a) -> None:
+    """Run it; a failure is nobody's business (a courtesy call to a service)."""
+    try:
+        fn(*a)
+    except Exception:                                       # noqa: BLE001
+        pass
+
+
+def _ago(secs: float) -> str:
+    """How long ago, in the one unit that fits."""
+    for n, unit in ((86400, "day"), (3600, "hour"), (60, "minute")):
+        if secs >= n:
+            k = int(secs // n)
+            return f"{k} {unit}{'s' if k != 1 else ''} ago"
+    return "just now"
 
 
 def _row_of(r: dict) -> dict:
@@ -332,7 +355,7 @@ class Pages:
                 if numbers:
                     n = r.get("_n", i + 1)
                     self.text(p, QRectF(cx, rr.y(), num_w, rh), str(n) if n != "" else "", 14.5, W_.DemiBold,
-                              self.a(0.55))
+                              self.a(0.3 if r.get("locked") else 0.55))
                     cx += num_w
                 if art:
                     self.cover(p, QRectF(cx, rr.y() + (rh - S(44)) / 2, S(44), S(44)), r.get("art", ""), S(6),
@@ -353,13 +376,17 @@ class Pages:
                                    self.a(0.4) if r.get("locked") else INK)
                     if r.get("feat"):
                         self.text(p, QRectF(cx + tw + S(6), rr.y(), title_w - tw - S(18), rh), r["feat"], 14.5,
-                                  W_.Medium, self.a(0.55))
+                                  W_.Medium, self.a(0.3 if r.get("locked") else 0.55))
                 cx += title_w
                 for k, e in enumerate(ex):
                     val = (r.get("_x") or [""] * len(ex))[k] if k < len(r.get("_x") or []) else ""
                     self.text(p, QRectF(cx, rr.y(), ex_w - S(12), rh), val, 14.5, W_.Medium, self.a(0.62))
                     cx += ex_w
-                if lyr_w:
+                if lyr_w and r.get("locked"):
+                    self.text(p, QRectF(cx, rr.y(), lyr_w, rh), r.get("_out") or "Not out yet", 13.5, W_.DemiBold,
+                              self.a(0.4))
+                    cx += lyr_w
+                elif lyr_w:
                     kl = KIND_LABEL.get(self.kind_of(r) or "", "")
                     if kl:
                         self.badge(p, cx, rr.center().y(), kl)
@@ -367,10 +394,10 @@ class Pages:
                 endv = r.get("_end")
                 if endv is None:
                     endv = self.fmt(r.get("ms", 0))
-                self.text(p, QRectF(cx, rr.y(), end_w, rh), endv, 14, W_.DemiBold, self.a(0.55),
-                          Qt.AlignmentFlag.AlignRight)
+                self.text(p, QRectF(cx, rr.y(), end_w, rh), endv, 14, W_.DemiBold,
+                          self.a(0.3 if r.get("locked") else 0.55), Qt.AlignmentFlag.AlignRight)
                 cx += end_w
-                if r.get("locked"):             # a pre-release's unannounced track: nothing to play yet
+                if r.get("locked"):             # a pre-release's song not out yet: nothing to play
                     y += rh + S(2)
                     continue
                 self.heart(p, QRectF(cx + S(12), rr.center().y() - S(8), S(16), S(16)), r)
@@ -501,6 +528,10 @@ class Pages:
             y = self.head(p, x, y, w, "Coming soon", "From artists you follow and play")
             cols = {"L": 6, "M": 4, "S": 3, "XS": 2}[self.bp]
             y = self.tiles(p, x, y, w, soon, cols, max_rows=1) + S(20)
+        for title, sub, rows in self.rediscover():
+            y = self.head(p, x, y, w, title, sub)
+            cols = {"L": 8, "M": 6, "S": 4, "XS": 3}[self.bp]
+            y = self.tiles(p, x, y, w, rows, cols, px=14.5, max_rows=1) + S(20)
         if v.home_shelf_recent:
             rec = self.recents(8)
             if rec:
@@ -1074,6 +1105,26 @@ class Pages:
                 break
         return rows
 
+    def rediscover(self) -> list[tuple[str, str, list[dict]]]:
+        """The play log's own shelves as (title, note, rows): around this date before, and
+        songs played a lot and then not at all. Worked out again when the log grows."""
+        v = self.v
+        if not (v.home_shelf_then or v.home_shelf_faded):
+            return []
+        key = (self.log.rev, time.strftime("%Y-%m-%d"), v.home_shelf_then, v.home_shelf_faded)
+        if self.__dict__.get("_redisc_key") != key:
+            rows, out = self.log.load(), []
+            ago, then = PLG.on_this_day(rows) if v.home_shelf_then else ("", [])
+            if then:
+                out.append(("On this day", f"What you played around this date {ago}",
+                            [_row_of(self.local_history(r)) for r in then]))
+            gone = PLG.faded(rows) if v.home_shelf_faded else []
+            if len(gone) >= 3:
+                out.append(("Rediscover", "Played a lot, then not for two months",
+                            [_row_of(self.local_history(r)) for r in gone]))
+            self._redisc_key, self._redisc = key, out
+        return self._redisc
+
     def chart_rows(self, which: str) -> list[dict] | None:
         cat = self.cat
         got = cat.get("pl:" + cat.chart_uri(which))
@@ -1428,6 +1479,8 @@ class Pages:
             mine = [i for i in range(pl.idx + 1, len(q)) if not q[i].get("_auto")]
             auto = [i for i in range(pl.idx + 1, len(q)) if q[i].get("_auto")]
             note = "Playing in Mild Lyrics" + (" · autoplay on" if self.v.home_autoplay else "")
+            if self.v.sleeper.choice != "off":
+                note += " · sleep timer: " + self.v.sleeper.said()
             y = self.list_head(p, x, y, w, "queue", note, action="Clear queue", action_kind="clear_queue")
             rows = [{"head": "NOW PLAYING"}]
             cur = pl.current
@@ -1435,16 +1488,19 @@ class Pages:
                 rows.append(dict(self.local_item(cur), _on=True, _n="", _qi=pl.idx))
             n = 1
             for head, idxs in (("UP NEXT", mine), ("AUTOPLAY · SONGS LIKE THESE", auto)):
-                if idxs:
-                    rows.append({"head": head})
-                    for i in idxs:
-                        rows.append(dict(self.local_item(q[i]), _n=n, _qi=i))
-                        n += 1
+                was = None
+                for i in idxs:
+                    guest = bool(q[i].get("guest"))         # suggested by someone listening along
+                    if guest != was:
+                        rows.append({"head": "ADDED BY A LISTENER" if guest else head})
+                        was = guest
+                    rows.append(dict(self.local_item(q[i]), _n=n, _qi=i))
+                    n += 1
             if self.v.home_autoplay and not auto and self.net_down:
                 rows.append({"head": "AUTOPLAY · OFFLINE, WAITING FOR A CONNECTION…"})
             elif self.v.home_autoplay and not auto and self.auto_want:
                 rows.append({"head": "AUTOPLAY · FINDING SONGS LIKE THESE…"})
-            return self.table(p, x, y, w, rows)
+            return self.past_queues(p, x, self.table(p, x, y, w, rows), w)
         mine = v.queue_of and PL.players().get(v.queue_of)      # a plugin's player tells its own
         if mine:
             y = self.list_head(p, x, y, w, "queue", f"Playing from {mine['app']} · its own queue")
@@ -1474,8 +1530,55 @@ class Pages:
                 rows.append(dict(r, _n=n, _shown=r.get("why") or ""))    # the reason shows; `sub` stays the artist
                 n += 1
         if len(rows) <= 2 and not v.queue_at:
-            return self.empty(p, x, y, w, "Reading the queue…")
-        return self.table(p, x, y, w, rows)
+            return self.past_queues(p, x, self.empty(p, x, y, w, "Reading the queue…"), w)
+        return self.past_queues(p, x, self.table(p, x, y, w, rows), w)
+
+    def past_queues(self, p, x, y, w) -> float:
+        """Earlier queues of Mild Lyrics' own player under the queue: a click plays one on from
+        where it was left, and the queue now is kept in its place."""
+        S, past = self.S, self.player.past
+        if not past or getattr(self.v.listen, "role", "") == "hear":
+            return y
+        y += S(26)
+        self.text(p, QRectF(x, y, w, S(18)), "EARLIER QUEUES", 11.5, W_.Bold, self.a(0.45), elide=False)
+        y += S(26)
+        for k, old in enumerate(past):
+            q, i = old["queue"], max(0, min(int(old.get("idx") or 0), len(old["queue"]) - 1))
+            it = self.local_item(q[i])
+            r = QRectF(x, y, w, S(56))
+            hot = self.hot("past_queue", k) or self.hot("past_forget", k)
+            if hot:
+                self.rr(p, r, S(10), self.a(0.07))
+            self.cover(p, QRectF(x + S(10), y + S(8), S(40), S(40)), it.get("art", ""), S(6), it.get("name", ""),
+                       label=False)
+            pos = int(old.get("pos") or 0)
+            ago = _ago(time.time() - float(old.get("at") or 0))
+            tw = w - S(74) - S(44)
+            self.text(p, QRectF(x + S(62), y + S(8), tw, S(22)),
+                      f"{it.get('name', '')} · {it.get('sub', '')}" if it.get("sub") else it.get("name", ""),
+                      14.5, W_.DemiBold, self.a(0.95))
+            self.text(p, QRectF(x + S(62), y + S(30), tw, S(18)),
+                      f"{len(q)} songs · left at song {i + 1}, {pos // 60}:{pos % 60:02d} · {ago}",
+                      12.5, W_.Medium, self.a(0.55))
+            self.hit("past_queue", k, r)
+            if hot:
+                xr = QRectF(r.right() - S(40), y + S(14), S(28), S(28))
+                self.icon(p, "x", xr.adjusted(S(7), S(7), -S(7), -S(7)),
+                          self.a(0.95 if self.hot("past_forget", k) else 0.5))
+                self.hit("past_forget", k, xr)
+            y += S(60)
+        return y
+
+    def queue_back(self, k: int) -> None:
+        self.release_pin_for("mild")
+        if not self.player.back_to(k):
+            self.say("That queue could not be played")
+            return
+        QTimer.singleShot(0, self.autoplay_fill)
+        if self.online:
+            self.pause_spotify()
+        cur = self.player.current or {}
+        self.say(f"Back to {cur.get('title', 'that queue')}")
 
     def page_charts(self, p, x, y, w, L) -> float:
         S = self.S
@@ -1677,8 +1780,10 @@ class Pages:
         S = self.S
         yh = y
         y = self.title(p, x, y, w, "Your stats", "From every player Mild Lyrics follows, on this computer")
-        self.seg(p, x + w, yh + S(14), [(k, k) for k in ("Week", "Month", "Year")], self.stat_per, "stat_per",
-                 right=True)
+        self.seg(p, x + w, yh + S(14), [(k, k) for k in ("Week", "Month", "Year", "Recap")], self.stat_per,
+                 "stat_per", right=True)
+        if self.stat_per == "Recap":
+            return self.page_recap(p, x, y, w)
         st = self.log.stats(self.stat_per)
         y += S(20)
         hrs = st["secs"] / 3600
@@ -1777,6 +1882,134 @@ class Pages:
         self.share_bar(p, rx + S(24), yy + S(46), bw_, plays)
         return max(y + hh, ry + ph) + S(10)
 
+    # ------------------------------------------------------------ recap
+    RECAP_W = 520.0          # the card's width at scale 1; the saved image is this at RECAP_SCALE
+    RECAP_SCALE = 2.0
+
+    def recap_data(self):
+        """(label, figures) for the chosen period, the newest by default; (None, None) with an empty log."""
+        rows = self.log.load()
+        spans = PLG.spans(rows)
+        if not spans:
+            return None, None
+        pick = next((sp for sp in spans if sp[0] == self.recap_span), spans[0])
+        return pick[0], PLG.recap(rows, pick[1], pick[2])
+
+    def page_recap(self, p, x, y, w) -> float:
+        S = self.S
+        spans = PLG.spans(self.log.load())
+        if not spans:
+            return self.empty(p, x, y + S(20), w, "Nothing logged yet. A recap is made from the songs you play "
+                                                  "while Mild Lyrics is open, on this computer only.")
+        label, d = self.recap_data()
+        y += S(16)
+        box = self.seg(p, x, y, [(sp[0], sp[0]) for sp in spans], label, "recap_span")
+        self.button(p, x + w, y - S(2), "Save image", "recap_save", icon="", style="soft", h=40, right=True)
+        y = box.bottom() + S(20)
+        cw = min(w, S(self.RECAP_W))
+        return self.paint_recap(p, QRectF(x + (w - cw) / 2 if self.bp in ("L", "M") else x, y, cw, 0), label, d) + S(10)
+
+    def paint_recap(self, p, r: QRectF, label: str, d: dict, measure: bool = False) -> float:
+        """The recap card, `r` wide from r.top(); returns its bottom. `measure`: nothing is drawn."""
+        S = self.S
+        x, w = r.x() + S(28), r.width() - S(56)
+        _acc, light = self.accent()
+        hrs = d["secs"] / 3600
+        took = f"{hrs:.0f} hours" if hrs >= 10 else f"{int(hrs)} h {int(hrs % 1 * 60)} m"
+        facts = []
+        if d["top_day"]:
+            day = time.strftime("%-d %B" if os.name != "nt" else "%#d %B",
+                                time.strptime(d["top_day"][0], "%Y-%m-%d"))
+            facts.append(("Biggest day", f"{day} · {d['top_day'][1] / 3600:.1f} h"))
+        if d["streak"] > 1:
+            facts.append(("Longest streak", f"{d['streak']} days in a row"))
+        if d["peak_hour"] is not None:
+            facts.append(("Mostly around", f"{d['peak_hour']:02d}:00"))
+        if d["new_count"]:
+            names = join_names(d["new_artists"])
+            more = d["new_count"] - len(d["new_artists"])
+            facts.append((f"{d['new_count']} new artist{'s' if d['new_count'] != 1 else ''}",
+                          names + (f" and {more} more" if more > 0 else "")))
+        if d["first"]:
+            facts.append(("Started with", f"{d['first'].get('title', '')} · {d['first'].get('artist', '')}"))
+        if d["skipped"]:
+            facts.append(("Most skipped", f"{d['skipped'][0].get('title', '')} · {d['skipped'][1]} times"))
+        if d["lines"]:
+            facts.append(("Lyric lines followed", f"{d['lines']:,}"))
+        h = (S(150) + (S(44) + len(d["top_artists"]) * S(30) if d["top_artists"] else 0)
+             + (S(44) + len(d["top_songs"]) * S(46) if d["top_songs"] else 0)
+             + (S(20) + len(facts) * S(44) if facts else 0) + S(56))
+        if measure:
+            return r.y() + h
+        card = QRectF(r.x(), r.y(), r.width(), h)
+        self.rr(p, card, S(20), self.a(0.06), self.a(0.12))
+        y = card.y() + S(24)
+        self.text(p, QRectF(x, y, w, S(20)), "YOUR " + label.upper(), 12.5, W_.Bold, light)
+        self.text(p, QRectF(x, y + S(22), w, S(52)), took, 40, W_.Black)
+        self.text(p, QRectF(x, y + S(76), w, S(22)),
+                  " · ".join(f"{n:,} {word}{'s' if n != 1 else ''}" for n, word in (
+                      (d["plays"], "play"), (d["songs"], "song"), (d["artists"], "artist"), (d["days"], "day"))),
+                  14, W_.Medium, self.a(0.62))
+        y += S(126)
+        if not d["plays"]:
+            self.text(p, QRectF(x, y - S(14), w, S(22)), "No song played through in this period.", 14, W_.Medium,
+                      self.a(0.55))
+        if d["top_artists"]:
+            self.text(p, QRectF(x, y, w, S(24)), "Top artists", 17, W_.Black)
+            y += S(36)
+            for i, (a, n, _s) in enumerate(d["top_artists"]):
+                self.text(p, QRectF(x, y, S(22), S(24)), str(i + 1), 14, W_.DemiBold, self.a(0.5))
+                self.text(p, QRectF(x + S(26), y, w - S(120), S(24)), a, 15.5, W_.Bold if i == 0 else W_.DemiBold)
+                self.text(p, QRectF(x, y, w, S(24)), f"{n} play{'s' if n != 1 else ''}", 13, W_.Medium, self.a(0.55),
+                          Qt.AlignmentFlag.AlignRight)
+                y += S(30)
+            y += S(8)
+        if d["top_songs"]:
+            self.text(p, QRectF(x, y, w, S(24)), "Top songs", 17, W_.Black)
+            y += S(36)
+            for i, (row, n) in enumerate(d["top_songs"]):
+                self.text(p, QRectF(x, y, S(22), S(40)), str(i + 1), 14, W_.DemiBold, self.a(0.5))
+                self.text(p, QRectF(x + S(26), y, w - S(120), S(22)), row.get("title", ""), 15, W_.Bold)
+                self.text(p, QRectF(x + S(26), y + S(20), w - S(120), S(20)), row.get("artist", ""), 12.5,
+                          W_.Medium, self.a(0.55))
+                self.text(p, QRectF(x, y, w, S(40)), f"{n} play{'s' if n != 1 else ''}", 13, W_.Medium, self.a(0.55),
+                          Qt.AlignmentFlag.AlignRight)
+                y += S(46)
+            y += S(8)
+        if facts:
+            p.fillRect(QRectF(x, y, w, 1), self.a(0.10))
+            y += S(20)
+            for k, v in facts:
+                self.text(p, QRectF(x, y, w, S(18)), k.upper(), 11, W_.Bold, self.a(0.5))
+                self.text(p, QRectF(x, y + S(17), w, S(22)), v, 14.5, W_.DemiBold)
+                y += S(44)
+        self.text(p, QRectF(x, card.bottom() - S(40), w, S(20)), "Mild Lyrics", 12.5, W_.Bold, self.a(0.45))
+        return card.bottom()
+
+    def recap_image(self):
+        """The recap card as a picture of its own, or None with an empty log."""
+        label, d = self.recap_data()
+        if d is None:
+            return None, ""
+        was = self.u
+        self.u = self.RECAP_SCALE
+        try:
+            m = self.S(24)
+            wide = self.S(self.RECAP_W)
+            tall = self.paint_recap(None, QRectF(m, m, wide, 0), label, d, measure=True)
+            pm = QPixmap(int(wide + 2 * m), int(tall + m))
+            pm.fill(QColor(27, 20, 32))            # home_page.BASE
+            p = QPainter(pm)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+            try:
+                self.paint_recap(p, QRectF(m, m, wide, 0), label, d)
+            finally:
+                p.end()
+        finally:
+            self.u = was
+        return pm, label
+
     def share_bar(self, p, x, y, w, share: list) -> float:
         """A split bar with its legend under it; returns the y below. With p None it only measures."""
         S = self.S
@@ -1868,11 +2101,23 @@ class Pages:
             # Asked without its edition: Deezer matches every word, and calls Spotify's
             # "Oxymoron (Deluxe Version)" "Oxymoron (Deluxe)".
             plain = re.sub(r"\s*[\(\[][^)\]]*[\)\]]", "", name).strip() or name
-            q = f"{plain} {by}".strip()
-            sr = self.cat.found(q) if q else None
-            if sr is None and q:
-                self.cat.lookup(q, first=True)          # the page is waiting: before the home page's asks
-            same = [a for a in (sr or {}).get("albums") or [] if SS.norm(a.get("name", "")) == SS.norm(name)]
+            # A song's first credit need not be the album's ("Bebe" is Bebe Rexha's, the song David
+            # Guetta's first): each credited artist in turn, then the name alone, until one lists it.
+            whos = list(dict.fromkeys([by] + list(arg.get("bys") or []))) + [""]
+            sr, same = None, []
+            for who in whos:
+                q = f"{plain} {who}".strip()
+                sr = self.cat.found(q) if q else None
+                if sr is None:
+                    if q:
+                        self.cat.lookup(q, first=True)  # the page is waiting: before the home page's asks
+                    break
+                same = [a for a in sr.get("albums") or [] if SS.norm(a.get("name", "")) == SS.norm(name)
+                        and (who or not by or any(SS.norm(w) in SS.norm(a.get("sub", "")) for w in whos if w))]
+                if same:
+                    by = who or by
+                    break
+            q = plain
             a0 = max(same, key=lambda a: (bool(by) and SS.norm(by) in SS.norm(a.get("sub", "")),
                                           edition_words(a.get("name", "")) == edition_words(name),
                                           len(edition_words(a.get("name", "")) & edition_words(name))), default=None)
@@ -1924,14 +2169,25 @@ class Pages:
         if got is None:
             return self.empty(p, x, y, w, "Its songs show here once it is out." if missing and self.cd_at else
                               f"No album called {arg.get('name', '')} in the catalogue." if missing else "Loading…")
+        # An album of more than one disc says "Disc 2" above that disc's first song, its numbers
+        # starting again, as Apple Music shows a set.
+        discs = {int(t.get("disc") or 0) for t in tracks} - {0}
+        rows, seen = [], set()
         for i, t in enumerate(tracks):
-            t["_n"] = i + 1
+            d = int(t.get("disc") or 0)
+            if len(discs) > 1 and d and d not in seen:
+                seen.add(d)
+                rows.append({"head": f"Disc {d}"})
+            t["_n"] = int(t.get("no") or 0) or i + 1
             t["_on"] = t.get("uri") == f"spotify:track:{self.v.clock.tid}"
             names = [a["name"] for a in t.get("artists") or []]
             leads = [a["name"] for a in (got or {}).get("artists") or []]
             feat = [n for n in names if n not in leads]
             t["feat"] = ("feat. " + ", ".join(feat)) if feat else ""
-        y = self.table(p, x, y, w, tracks, art=False) + S(30)
+            if t.get("locked") and self.cd_at:
+                t["_out"] = out_on(self.cd_at)
+            rows.append(t)
+        y = self.table(p, x, y, w, rows, art=False, context=[t for t in tracks if not t.get("locked")]) + S(30)
         lead = ((got or {}).get("artists") or [{}])[0]
         if lead.get("uri"):
             ag = self.src(lead["uri"]).get("artist:" + lead["uri"])
@@ -2342,18 +2598,31 @@ class Pages:
             if i:
                 bits.append(" & " if i == len(artists) - 1 else ", ")
             bits.append({"kind": "artist", "uri": a.get("uri", ""), "name": a.get("name", "")})
-        if arg.get("album"):
-            if self.is_single(arg):
-                bits.append(" · Single")
-            else:
-                bits += [" · ", {"kind": "album", "uri": arg.get("album_uri", ""), "name": arg["album"],
-                                 "sub": artists[0]["name"] if artists else "", "art": arg.get("art", "")}]
+        rels = self.releases_of(arg)
+        single = (rels or {}).get("single")
+        lead_ = artists[0]["name"] if artists else ""
+        bys = [a.get("name", "") for a in artists[1:]]
+        # The album it is on stays the link; a song whose own release is its single links the
+        # album or EP it was later put on (From the Start, on Good Kid 4).
+        home = None
+        if arg.get("album") and not self.is_single(arg):
+            home = {"kind": "album", "uri": arg.get("album_uri", ""), "name": arg["album"], "sub": lead_,
+                    "art": arg.get("art", ""), "bys": bys}
+        elif (rels or {}).get("albums"):
+            a = rels["albums"][0]
+            home = {"kind": "album", "uri": a.get("uri", ""), "name": a["name"], "sub": lead_, "art": a.get("art", ""),
+                    "bys": bys}
+        if home:
+            bits += [" · ", home]
+        elif arg.get("album") or single:
+            bits.append(" · Single")
         pl = self.log.plays_of(arg.get("name", ""), (arg.get("sub") or "").split(",")[0])
         extra = [b for b in (self.fmt(arg.get("ms", 0)),
                              (f"you’ve played it {pl} time{'s' if pl != 1 else ''}" if pl else "")) if b]
         if extra:
             bits.append(" · " + " · ".join(extra))
-        by, tx, bottom = self.hero(p, x, y, w, arg.get("art", ""), "SONG", arg.get("name", ""), bits)
+        art = (single or {}).get("art") or arg.get("art", "")        # the single's cover over the album's
+        by, tx, bottom = self.hero(p, x, y, w, art, "SONG", arg.get("name", ""), bits)
         b = self.button(p, tx, by, "Play", "play_item", arg, icon="play", style="primary")
         b = self.button(p, b.right() + S(8), by, "Open lyrics", "act", ("lyrics", arg), icon="mic", style="accent")
         b = self.button(p, b.right() + S(8), by, "Make a queue from this song", "act", ("radio", arg), icon="shuffle")
@@ -2440,7 +2709,16 @@ class Pages:
         ry = top if two else top + lh + S(24)
         rx = x + lw + S(24) if two else x
         rh = self.song_sources(p, rx, ry, rw, tid if not cur else None, shown[0] if shown and tid else None, tid)
+        if v.home_credits:
+            rh += self.song_credits(p, rx, ry + rh + S(24), rw, arg, cur)
         y = max(top + lh, ry + rh) + S(30)
+        on = ([single] if single else []) + list((rels or {}).get("albums") or [])
+        if len(on) > 1:
+            tiles = [{"kind": "album", "uri": r.get("uri", ""), "name": r["name"], "art": r.get("art", ""),
+                      "by": lead_, "bys": bys, "sub": " · ".join(b for b in ({"album": "Album", "ep": "EP"}.get(r["type"], "Single"),
+                                                    r.get("year", "")) if b)} for r in on]
+            y = self.head(p, x, y, w, "On these releases")
+            y = self.tiles(p, x, y, w, tiles, {"L": 6, "M": 4, "S": 3, "XS": 2}[self.bp], max_rows=1)
         a0 = (arg.get("artists") or [{}])[0]
         if a0.get("uri"):
             ag = self.src(a0["uri"]).get("artist:" + a0["uri"])
@@ -2457,6 +2735,226 @@ class Pages:
                 cols = {"L": 6, "M": 4, "S": 3, "XS": 2}[self.bp]
                 y = self.tiles(p, x, y, w, sim, cols, max_rows=1)
         return y
+
+    # ------------------------------------------------------------ radio
+    STATION_VIEWS = ["Favourites", "Popular", "Your country"]
+
+    def stations_for(self, view: str) -> tuple[list[dict] | None, str]:
+        """(rows or None while they are asked for, what went wrong) for a view of the Radio page."""
+        if view == "Favourites":
+            return self.stations.rows, ""
+        q = self.filters.get("station_q", "") if view == "Search" else ""
+        wk = f"stations|{view}|{q}"
+        if wk not in self.words:
+            if self.offline:
+                return [], "You're offline."
+            self.words[wk] = None
+            work = ((lambda: RDO.search(q)) if view == "Search" else
+                    (lambda: RDO.popular(RDO.country())) if view == "Your country" else (lambda: RDO.popular("")))
+
+            def run():
+                try:
+                    self.words_ready.emit(wk, {"rows": work()})
+                except Exception as e:                      # noqa: BLE001
+                    self.words_ready.emit(wk, {"rows": [], "error": str(e)[:120]})
+            threading.Thread(target=run, daemon=True, name="stations").start()
+        got = self.words.get(wk)
+        if got is None:
+            return None, ""
+        return got.get("rows") or [], "The station list could not be reached." if got.get("error") else ""
+
+    def page_stations(self, p, x, y, w, L) -> float:
+        """Radio: the station on air, your kept stations, and the Radio Browser list."""
+        S, radio = self.S, self.v.radio
+        views = self.STATION_VIEWS + (["Search"] if self.filters.get("station_q") else [])
+        view = self.filters.get("stations") or ("Favourites" if self.stations.rows else "Popular")
+        if view not in views:
+            view = "Popular"
+        self.filters["stations"] = view             # the chips light the one shown
+        y = self.list_head(p, x, y, w, "stations", "Stations from the community Radio Browser list", views,
+                           action="Search stations…", action_kind="station_search")
+        st = radio.station if radio is not None and radio.active else None
+        if st:
+            card = QRectF(x, y, w, S(92))
+            self.rr(p, card, S(14), self.a(0.06), self.a(0.10))
+            self.cover(p, QRectF(x + S(14), y + S(14), S(64), S(64)), st.get("art", ""), S(8), st.get("name", ""),
+                       label=False)
+            said = radio.title if radio.playing else "Paused"
+            self.text(p, QRectF(x + S(94), y + S(10), w - S(460), S(22)), "ON AIR" if radio.playing else "TUNED TO",
+                      11.5, W_.Bold, self.a(0.5), elide=False)
+            self.text(p, QRectF(x + S(94), y + S(30), w - S(460), S(28)), st.get("name", ""), 19, W_.Black)
+            self.text(p, QRectF(x + S(94), y + S(58), w - S(460), S(22)), said or st.get("sub", ""), 14, W_.Medium,
+                      self.a(0.6))
+            kept = self.stations.has(st)
+            b = self.button(p, x + w - S(16), y + S(26), "Stop", "act", "station_stop", icon="x", right=True)
+            b = self.button(p, b.x() - S(8), y + S(26), "Kept" if kept else "Keep", "act", "station_keep",
+                            icon="heartF" if kept else "heart", right=True)
+            self.button(p, b.x() - S(8), y + S(26), "Pause" if radio.playing else "Play", "act", "station_toggle",
+                        icon="pause" if radio.playing else "play", style="primary", right=True)
+            y = card.bottom() + S(24)
+        rows, why = self.stations_for(view)
+        if rows is None:
+            return self.empty(p, x, y, w, "Asking Radio Browser…")
+        if not rows:
+            return self.empty(p, x, y, w, why or (
+                "No stations kept yet. Play one and press Keep." if view == "Favourites" else
+                f"No station is called “{self.filters.get('station_q', '')}”." if view == "Search" else
+                "Radio Browser lists none for this country." if view == "Your country" else "No stations were listed."))
+        cols = {"L": 8, "M": 6, "S": 4, "XS": 3}[self.bp]
+        return self.tiles(p, x, y, w, rows, cols, px=14.5)
+
+    def station_search(self) -> None:
+        q, ok = self.v.ask_text("Radio", "Station name:", self.filters.get("station_q", ""))
+        q = " ".join(str(q or "").split())
+        if ok and q:
+            self.filters["station_q"], self.filters["stations"] = q, "Search"
+            self.v.update()
+
+    def play_station(self, st: dict) -> None:
+        """Tune in: the own player stands down, Spotify is paused, Radio Browser is told."""
+        radio = self.v.radio
+        if radio is None or self.offline:
+            self.say("You're offline" if self.offline else "Radio is not available here")
+            return
+        if self.v.listen.binds():
+            self.say("Stations cannot be shared: end the listen-along first" if self.v.listen.role == "host"
+                     else "Leave the listen-along first: a station cannot be shared")
+            return
+        self.release_pin_for("mild")
+        if self.player.active:
+            self.player.stand_down()
+        if not radio.play(st):
+            self.say("Qt Multimedia is not available, so stations cannot play here")
+            return
+        if self.online:
+            self.pause_spotify()
+        threading.Thread(target=lambda: _quiet(RDO.clicked, st.get("uuid", "")), daemon=True,
+                         name="station-click").start()
+        self.say(f"Tuned to {st.get('name', '')}")
+
+    # ------------------------------------------------------------ credits
+    def _ask(self, wk: str, key: str, work) -> None:
+        """An answer for self.words[wk]: the kept one, else `work()` on a thread (kept when it answers)."""
+        known, got = self.credits_kept.get(key)
+        if known:
+            self.words[wk] = {"got": got}
+            return
+        if self.offline:
+            self.words[wk] = {"got": None, "offline": True}
+            return
+        self.words[wk] = None
+
+        def run():
+            try:
+                got = work()
+                self.credits_kept.put(key, got)
+                self.words_ready.emit(wk, {"got": got})
+            except Exception as e:                          # noqa: BLE001  asked again next session
+                self.words_ready.emit(wk, {"got": None, "error": str(e)[:120]})
+        threading.Thread(target=run, daemon=True, name="credits").start()
+
+    def releases_of(self, arg: dict) -> dict | None:
+        """The single, albums and EPs a song is on (releases.of), kept like its credits; None while asked."""
+        title = arg.get("name") or arg.get("title") or ""
+        lead = (credit_names(arg.get("sub") or arg.get("artist") or "") or [""])[0]
+        isrc = arg.get("isrc") or ""
+        key = "rel1|" + CR.song_key(title, lead, isrc)
+        wk = "releases|" + key
+        if wk not in self.words and title:
+            secs = (arg.get("ms") or 0) / 1000.0
+            self._ask(wk, key, lambda: RL.of(title, lead, isrc, secs))
+        return (self.words.get(wk) or {}).get("got")
+
+    def credits_of(self, arg: dict, cur: bool) -> tuple[dict | None, bool]:
+        """(a song's credits or None, still asking): Apple Music's or MusicBrainz's, and until or unless it
+        answers, the writers the playing song's own lyric file names."""
+        title = arg.get("name") or arg.get("title") or ""
+        lead = (credit_names(arg.get("sub") or arg.get("artist") or "") or [""])[0]
+        isrc = arg.get("isrc") or ""
+        key = CR.song_key(title, lead, isrc)
+        wk = "credits|" + key
+        if wk not in self.words and title:
+            secs = (arg.get("ms") or 0) / 1000.0
+            self._ask(wk, key, lambda: CR.best(title, lead, isrc, secs))
+        w = self.words.get(wk)
+        got = (w or {}).get("got")
+        if got is None and cur:
+            got = CR.from_doc(SL.payload(self.v.body or {}))
+        return got, wk in self.words and w is None
+
+    def song_credits(self, p, x, y, w, arg: dict, cur: bool) -> float:
+        """The Credits card under the sources: who wrote and produced it, each a link to
+        what else they wrote. Returns the height it took, its gap included."""
+        S = self.S
+        got, asking = self.credits_of(arg, cur)
+        if got is None and not asking:
+            return 0.0
+        fm = self.fm(15, W_.DemiBold)
+        rows = []                                   # (label | None, [(name, person, x, width)])
+        for label, people in (got or {}).get("groups") or []:
+            rows.append((label, []))
+            line, at = [], 0.0
+            for n, person in enumerate(people):
+                text = person["name"] + (f" ({person['role']})" if person.get("role") and label != "Written by"
+                                         else "") + ("," if n < len(people) - 1 else "")
+                tw = fm.horizontalAdvance(text)
+                if line and at + tw > w - S(48):
+                    rows.append((None, line))
+                    line, at = [], 0.0
+                line.append((text, person, at, tw))
+                at += tw + S(7)
+            rows.append((None, line))
+        h = S(62) + sum(S(26) if label else S(28) for label, _l in rows) + (S(30) if not rows else S(14))
+        self.rr(p, QRectF(x, y, w, h), S(14), self.a(0.05), self.a(0.10))
+        self.text(p, QRectF(x + S(24), y + S(20), S(110), S(28)), "Credits", 19, W_.Black)
+        self.text(p, QRectF(x + S(130), y + S(24), w - S(154), S(22)),
+                  f"from {got.get('from', '')}" if got else "", 13, W_.Medium, self.a(0.45),
+                  Qt.AlignmentFlag.AlignRight)
+        yy = y + S(62)
+        if not rows:
+            self.text(p, QRectF(x + S(24), yy - S(6), w - S(48), S(24)), "Asking for credits…", 14, W_.Medium,
+                      self.a(0.55))
+        _acc, light = self.accent()
+        for label, line in rows:
+            if label:
+                self.text(p, QRectF(x + S(24), yy + S(4), w - S(48), S(20)), label.upper(), 11.5, W_.Bold,
+                          self.a(0.45), elide=False)
+                yy += S(26)
+                continue
+            for text, person, at, tw in line:
+                r = QRectF(x + S(24) + at, yy, tw, S(26))
+                if self.vis(r):
+                    hot = self.hot("credit", person)
+                    self.text(p, r.adjusted(0, 0, S(2), 0), text, 15, W_.DemiBold, light if hot else self.a(0.9),
+                              elide=False)
+                    self.hit("credit", person, r)
+            yy += S(28)
+        return S(24) + h
+
+    def page_credit(self, p, x, y, w, L) -> float:
+        """One writer or producer: the songs MusicBrainz says they wrote, each played by name."""
+        arg = self.arg or {}
+        name, mbid = arg.get("name", ""), arg.get("id", "")
+        y = self.backlink(p, x, y)
+        key = "p|" + (mbid or name.lower())
+        wk = "person|" + key
+        if wk not in self.words:
+            self._ask(wk, key, lambda: CR.person(name, mbid))
+        w_ = self.words.get(wk)
+        got = (w_ or {}).get("got")
+        songs = (got or {}).get("songs") or []
+        y = self.head(p, x, y, w, (got or {}).get("name") or name,
+                      f"{len(songs)} songs they wrote · from MusicBrainz" if songs else "Songs they wrote")
+        if w_ is None:
+            return self.empty(p, x, y, w, "Asking MusicBrainz…")
+        if not songs:
+            return self.empty(p, x, y, w, "You're offline." if w_.get("offline") else
+                              "MusicBrainz could not be asked just now." if w_.get("error") else
+                              f"MusicBrainz lists no songs written by {name}.")
+        rows = [{"kind": "song", "name": s_["name"], "sub": s_["sub"],
+                 "_shown": ("with " + ", ".join(s_["with"][:4])) if s_["with"] else "the only writer", "_n": n + 1}
+                for n, s_ in enumerate(songs)]
+        return self.table(p, x, y, w, rows, end="")        # with covers: the table writes the second line beside one
 
     def song_sources(self, p, x, y, w, tid, shown=None, real: str = "") -> float:
         """Where the lyrics came from, what every other source asked had (its sync), and the
@@ -2616,13 +3114,20 @@ class Pages:
     # =========================================================== clicks
     def click_page(self, kind: str, payload, pos=None) -> None:
         v = self.v
+        if kind == "past_queue":
+            self.queue_back(payload)
+            return
+        if kind == "credit":
+            self.go("credit", payload)
+            return
+        if kind == "item" and payload.get("kind") == "station":
+            self.play_station(payload)
+            return
+        if kind == "past_forget":
+            self.player.forget_past(payload)
+            return
         if kind == "item" and payload.get("_qi") is not None and self.player.active:
-            pl = self.player
-            if 0 <= payload["_qi"] < len(pl.queue) and payload["_qi"] != pl.idx:
-                pl.last_step = 1 if payload["_qi"] > pl.idx else -1
-                pl.idx = payload["_qi"]
-                pl.ended = False
-                pl._load()
+            self.player.jump(payload["_qi"])
             return
         if kind == "item":
             it = payload
@@ -2698,6 +3203,12 @@ class Pages:
             self.sel = -1
         elif kind == "stat_per":
             self.stat_per = payload
+        elif kind == "recap_span":
+            self.recap_span = payload
+        elif kind == "recap_save":
+            pm, label = self.recap_image()
+            if pm is not None:
+                v.save_picture(pm, f"Mild Lyrics recap {label}")
         elif kind == "recent_q":
             v.bq_field.set_text(payload)
             self.search_changed()
@@ -2754,7 +3265,15 @@ class Pages:
             elif k == "mix":
                 self.artist_mix(arg)
             return
-        if what == "clear_q":
+        if what == "station_search":
+            self.station_search()
+        elif what == "station_stop":
+            v.radio.stop()
+        elif what == "station_toggle":
+            v.radio.toggle()
+        elif what == "station_keep" and v.radio.station:
+            self.say("Station kept" if self.stations.toggle(v.radio.station) else "Station removed")
+        elif what == "clear_q":
             v.bq_field.set_text("")
             self.search_changed()
         elif what == "clear_queue":
@@ -2816,6 +3335,134 @@ class Pages:
         if album.get("uri"):
             it["album_uri"] = album["uri"]
         return it
+
+    # ------------------------------------------------------------ casting
+    def cast_said(self) -> str:
+        c = self.player.cast
+        if c is None:
+            return "looking…" if getattr(self, "_cast_look", None) is not None else "this computer"
+        return c[0].name + ("" if c[0].exact else " · lyrics by the line")
+
+    def cast_pick(self, find=None) -> None:
+        """Look for speakers and TVs (off the GUI thread), then ask which one plays."""
+        import cast as CA
+        if getattr(self, "_cast_look", None) is not None:
+            return
+        if not self.player.active or self.player.current is None:
+            self.say("Play a song in Mild Lyrics first: casting is for its own player")
+            return
+        box: list = []
+        self._cast_look = box
+        threading.Thread(target=lambda: box.append((find or CA.find)()), name="cast-find", daemon=True).start()
+        self.say("Looking for speakers and TVs…")
+
+        def check():
+            if not box:
+                QTimer.singleShot(200, check)
+                return
+            self._cast_look = None
+            self.cast_choose(box[0])
+        QTimer.singleShot(200, check)
+
+    def cast_choose(self, found: list) -> None:
+        v, here = self.v, "This computer"
+        if not found and self.player.cast is None:
+            self.say("No speaker or TV answered on this network"
+                     + ("" if __import__("cast").have_chromecast() else " (Chromecasts need the optional pychromecast)"))
+            return
+        names = [here] + [f"{d.name} ({'Chromecast' if d.kind == 'chromecast' else 'DLNA'})" for d in found]
+        pick, ok = v.ask_item("Play on", "Where the song plays", names, 0)
+        for d in found:
+            if not ok or names[found.index(d) + 1] != pick:
+                threading.Thread(target=d.close, daemon=True).start()
+        if not ok:
+            return
+        if pick == here:
+            self.player.cast_stop()
+            self.say("Playing on this computer")
+            return
+        dev = found[names.index(pick) - 1]
+        if self.player.cast_to(dev):
+            self.say(f"Playing on {dev.name}" + ("" if dev.exact else
+                     " · it reports whole seconds, so the lyrics follow by the line"))
+
+    def import_playlists(self, path: str = "") -> None:
+        """Playlists from an M3U or CSV file, each saved as a playlist of Mild Lyrics' own."""
+        if not path:
+            from PyQt6.QtWidgets import QFileDialog
+            path, _f = QFileDialog.getOpenFileName(self.v, "A playlist file", str(pathlib.Path.home()),
+                                                   "Playlists (*.m3u *.m3u8 *.csv);;All files (*)")
+        if not path:
+            return
+        got = LIO.read_playlists(path)
+        if not got:
+            self.say("No songs found in that file: it takes M3U, or a CSV with title and artist columns")
+            return
+        made = [self.library.create(name, rows) for name, rows in got]
+        n = sum(len(pl["items"]) for pl in made)
+        files = sum(1 for pl in made for it in pl["items"] if it.get("path"))
+        what = made[0]["name"] if len(made) == 1 else f"{len(made)} playlists"
+
+        def undo():
+            for pl in made:
+                self.library.delete(pl["id"])
+        self.say(f"Imported {what} · {n} song{'s' if n != 1 else ''}"
+                 + (f", {files} of them files here" if files else ""), undo)
+        if len(made) == 1:
+            self.go("playlist", self.pl_item(made[0]))
+
+    def backup_to(self, path: str = "") -> None:
+        """One zip of the library, the listening history and the settings, where you say."""
+        v = self.v
+        if not path:
+            from PyQt6.QtWidgets import QFileDialog
+            name = time.strftime("Mild Lyrics backup %Y-%m-%d.zip")
+            path, _f = QFileDialog.getSaveFileName(v, "Save a backup", str(pathlib.Path.home() / name),
+                                                   "Zip (*.zip)")
+        if not path:
+            return
+        v.autosave()                        # the settings as they are now
+        if not v.args.no_persist:
+            self.player.save(v.player_state_path())
+        try:
+            held = LIO.backup(v.config_dir(), pathlib.Path(path), v.app_version())
+        except OSError as e:
+            self.say(f"Could not write the backup: {e}")
+            return
+        self.say(f"Backed up {len(held)} files to {pathlib.Path(path).name}")
+
+    def restore_from(self, path: str = "") -> None:
+        """A backup put back. Mild Lyrics closes after it: what it holds in memory is the old state."""
+        v = self.v
+        if not path:
+            from PyQt6.QtWidgets import QFileDialog
+            path, _f = QFileDialog.getOpenFileName(v, "A Mild Lyrics backup", str(pathlib.Path.home()), "Zip (*.zip)")
+        if not path:
+            return
+        info = LIO.peek(pathlib.Path(path))
+        if info is None or not info["files"]:
+            self.say("That is not a Mild Lyrics backup")
+            return
+        day = time.strftime("%-d %B %Y" if os.name != "nt" else "%#d %B %Y", time.localtime(info.get("made", 0)))
+
+        def go(_d=None):
+            # Nothing may write over the restored files on the way out.
+            v.args.no_persist = True
+            self.library.write = self.log.write = False
+            saver = getattr(v, "_player_saver", None)
+            if saver is not None:
+                saver.stop()
+            try:
+                done, was = LIO.restore(pathlib.Path(path), v.config_dir())
+            except (OSError, ValueError) as e:
+                self.say(f"Could not restore it: {e}")
+                return
+            v.restored(len(done), was)
+        v.ask({"title": f"Restore the backup from {day}?",
+               "body": [f"It replaces your library, listening history and settings ({len(info['files'])} files). "
+                        "What is there now is kept in a folder beside them. Mild Lyrics then closes; "
+                        "start it again to see the restored state."],
+               "yes": "Restore and close", "no": "Cancel", "default_no": True, "ok": go})
 
     def add_folder(self) -> None:
         from PyQt6.QtWidgets import QFileDialog

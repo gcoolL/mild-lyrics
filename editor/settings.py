@@ -102,6 +102,27 @@ def sections(classic: bool = True) -> list[tuple[str, list[tuple]]]:
              (-500.0, 500.0, 10.0, 0, " ms"), 0.0,
              "Your reaction time. Tapped times are moved earlier by this "
              "much."),
+            ("Snap taps to vocal attacks", "tap_attack_snap", "bool", None,
+             False,
+             "With the vocal view on, F, G and H land on a clear attack "
+             "in the separated vocal (H also on where it stops); a syllable "
+             "opening on s, sh, ch or f lands where its hiss begins. V "
+             "turns it on and off."),
+            ("Snap ad-libs too", "tap_attack_adlibs", "bool", None, False,
+             "Backing vocals rarely make attacks of their own; off, their "
+             "taps stay where they were pressed."),
+            ("Attack snap reach", "tap_attack_reach", "num",
+             (10.0, 300.0, 10.0, 0, " ms"), 40.0,
+             "A tap further than this from every attack stays where it was. "
+             "This is the reach at the confidence floor; a surer attack "
+             "reaches further, up to 1.75 times this at full confidence."),
+            ("Attack snap confidence", "tap_attack_sure", "num",
+             (0.0, 100.0, 5.0, 0, " %"), 60.0,
+             "Each attack is scored for how likely it is a syllable start "
+             "(how far it stands out, and whether singing follows). Taps "
+             "only snap to attacks scoring at least this; a hiss into an s "
+             "or f counts on its own. Lower snaps more often, and more often "
+             "wrongly."),
             ("Output delay", "out_delay", "choice", list(OD.MODES), "auto",
              f"Audio latency of local files. Auto: {OD.said()}."),
             ("Replay lead-in", "drag_preroll", "num",
@@ -160,6 +181,8 @@ def sections(classic: bool = True) -> list[tuple[str, list[tuple]]]:
             ("Language", "split_lang", "lang", None, "en", ""),
             ("Split words as I type them", "split_auto", "bool", None, False,
              ""),
+            ("…only after Auto split", "split_auto_after", "bool", None,
+             False, "Typed words are split only in lines Auto split has cut."),
             ("Split after hyphens", "split_hyphens", "bool", None, True,
              "brand-new → brand-|new"),
             ("Re-split after an edit", "split_resplit", "bool", None, True,
