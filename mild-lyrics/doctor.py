@@ -230,6 +230,10 @@ def check_player() -> None:
                 WINRT_WRONG)
             return
         pkg, missing = winrt_whole()
+        if not pkg and broken:
+            say(BAD, "Windows media transport",
+                f"winrt is installed and broken ({broken[0]})", WINRT_MIXED)
+            return
         if not pkg and missing:
             say(BAD, "Windows media transport",
                 f"winrt is installed and incomplete ({missing[0]} missing)",
@@ -294,6 +298,12 @@ WINRT_HALF = (
     "\n"
     "Asking for the whole list fills in the rest:\n"
     + _WINRT_LINE)
+WINRT_MIXED = (
+    "The namespace packages were built against a newer winrt-runtime than\n"
+    "the one installed (\"no attribute '_C_API'\"), usually after one of them\n"
+    "was upgraded alone. The window skips them and follows Spotify only.\n"
+    "Upgrading the whole list together puts them back in step:\n"
+    + _WINRT_LINE.replace("pip install", "pip install -U"))
 WINRT_WRONG = (
     "That is a different, abandoned project that happens to own the name\n"
     "`winrt` on PyPI -- its last release was in 2021 and its newest wheel is\n"
@@ -322,6 +332,9 @@ def old_winrt() -> str:
         return ""
 
 
+broken: list[str] = []     # namespaces present that fail to import (filled by winrt_whole)
+
+
 def winrt_whole() -> tuple[str, list[str]]:
     """Which projection answers for every namespace: ("winsdk"|"winrt", []),
     ("", [missing...]) when winrt is partial, ("", []) when neither is
@@ -329,12 +342,16 @@ def winrt_whole() -> tuple[str, list[str]]:
     import importlib
 
     partial: list[str] = []
+    broken.clear()
     for pkg in ("winsdk", "winrt"):
         missing = []
         for tail in WINRT_NAMESPACES:
             try:
                 importlib.import_module(f"{pkg}.{tail}")
             except ImportError:
+                missing.append(f"{pkg}.{tail}")
+            except Exception as e:                       # noqa: BLE001
+                broken.append(f"{pkg}.{tail}: {type(e).__name__}: {e}")
                 missing.append(f"{pkg}.{tail}")
         if not missing:
             return pkg, []
@@ -355,7 +372,7 @@ def winrt_module(tail: str) -> tuple[str, object]:
     for pkg in ("winsdk", "winrt"):
         try:
             return pkg, importlib.import_module(f"{pkg}.{tail}")
-        except ImportError:
+        except Exception:                                # noqa: BLE001
             continue
     return "", None
 

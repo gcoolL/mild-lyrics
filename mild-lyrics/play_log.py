@@ -19,6 +19,27 @@ PERIODS = {"Week": 7, "Month": 30, "Year": 365}
 KINDS = {"syllable": "w", "line": "l", "static": "l"}
 
 
+def _memo(fn):
+    """Kept per log revision and minute: the home page asks on every frame."""
+    name = fn.__name__
+
+    def wrap(self, *a, **k):
+        rows = self.load()
+        memo = self._memo
+        if memo.get(None) is not rows:      # rows replaced outright, not through add()
+            memo.clear()
+            memo[None] = rows
+        key = (name, a, tuple(sorted(k.items())), self.rev, len(rows), int(time.time() // 60))
+        if key not in memo:
+            if len(memo) > 256:
+                memo.clear()
+            memo[key] = fn(self, *a, **k)
+        got = memo[key]
+        return list(got) if isinstance(got, list) else set(got) if isinstance(got, set) else got
+    wrap.__name__, wrap.__doc__ = name, fn.__doc__
+    return wrap
+
+
 def artists_of(text: str) -> list[str]:
     return [a.strip() for a in (text or "").split(",") if a.strip()]
 
@@ -32,6 +53,7 @@ class PlayLog:
         self.rows: list[dict] | None = None
         self._lock = threading.Lock()
         self.rev = 0
+        self._memo: dict = {}
 
     def load(self) -> list[dict]:
         if self.rows is not None:
@@ -74,6 +96,7 @@ class PlayLog:
             pass
 
     # ------------------------------------------------------------ queries
+    @_memo
     def since(self, days: float) -> list[dict]:
         cut = time.time() - days * 86400
         return [r for r in self.load() if r.get("t", 0) >= cut]
@@ -93,6 +116,7 @@ class PlayLog:
                 break
         return out
 
+    @_memo
     def top_artists(self, days: float, n: int = 6) -> list[tuple[str, int]]:
         c: Counter = Counter()
         for r in self.since(days):
@@ -101,6 +125,7 @@ class PlayLog:
                     c[a] += 1
         return c.most_common(n)
 
+    @_memo
     def top_songs(self, days: float, n: int = 5) -> list[tuple[dict, int]]:
         c: Counter = Counter()
         last: dict = {}
@@ -111,6 +136,7 @@ class PlayLog:
                 last[k] = r
         return [(last[k], m) for k, m in c.most_common(n)]
 
+    @_memo
     def plays_of(self, title: str = "", artist: str = "", days: float = 3650) -> int:
         t, a = title.lower(), artist.lower()
         n = 0
@@ -124,6 +150,7 @@ class PlayLog:
             n += 1
         return n
 
+    @_memo
     def days_played(self, artist: str, days: int = 14) -> int:
         a = artist.lower()
         got = set()
@@ -132,6 +159,7 @@ class PlayLog:
                 got.add(time.strftime("%Y-%m-%d", time.localtime(r["t"])))
         return len(got)
 
+    @_memo
     def skipped(self, times: int = 2) -> set[str]:
         """Song keys (title|artist lower) left early at least `times` times."""
         c: Counter = Counter()
@@ -140,10 +168,12 @@ class PlayLog:
                 c[(r.get("title", "").lower() + "|" + r.get("artist", "").lower())] += 1
         return {k for k, m in c.items() if m >= times}
 
+    @_memo
     def heard(self) -> set[str]:
         return {r.get("title", "").lower() + "|" + r.get("artist", "").lower()
                 for r in self.load()}
 
+    @_memo
     def heard_artists(self) -> set[str]:
         return {a.lower() for r in self.load() for a in artists_of(r.get("artist", ""))}
 

@@ -5007,7 +5007,8 @@ class Spicy(Renderer):
         v = self.v
         if not v.lines:
             return None
-        i = SL.focus_index(v.lines, pos, self.knob("scroll_lead", 0.0))
+        i = SL.focus_index(v.lines, pos, self.knob("scroll_lead", 0.0),
+                           self.knob("scroll_when", "") == "next start")
         if i is None or i < 0:
             return None
         aim = getattr(v, "troll_aim", None)

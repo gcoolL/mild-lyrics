@@ -567,7 +567,8 @@ class Connect(QObject):
         self._handing: tuple | None = None       # (device, hand id, mono, player) we handed to, unanswered
         self._active_heard = 0.0                 # mono of the active peer's last state
         self._was_playing = False
-        self._active_seen, self._active_at = "", 0.0    # who was active at the last tick, since when (mono)
+        self._active_seen = ""                   # who was active at the last tick
+        self._idle_at = 0.0                      # mono since the active peer has said it is paused, or 0
         self._seen_cmd: deque = deque(maxlen=SEEN)
         self._here = False
         self._tick = QTimer(self, interval=TICK_MS, timeout=self.tick)
@@ -628,6 +629,16 @@ class Connect(QObject):
             self.store.save()
             self.start()
         QTimer.singleShot(0, go)
+
+    def forget_device(self, d: str) -> None:
+        """Drop a paired device that is not seen right now (a phone reinstalled under a new
+        id leaves its old one behind). One still around comes back when it is next heard."""
+        if d == self.store.me or (self.devices.get(d) or {}).get("via"):
+            return
+        self.store.known.pop(d, None)
+        self.devices.pop(d, None)
+        self.store.save()
+        self.changed.emit()
 
     def forget(self) -> None:
         self.stop()
@@ -854,7 +865,7 @@ class Connect(QObject):
             self._sent = None           # we took over after it did: it hears so at the next tick
             return
         if self.active != d:
-            note("connect-active", who=d, was=self.active)
+            note("connect-active", dev=d, was=self.active)
         if self.active == self.store.me:
             self._stand_down()
         self.active, self.since = d, since_here
@@ -937,7 +948,7 @@ class Connect(QObject):
 
     def _active_gone(self, d: str) -> None:
         if self.active == d:
-            note("connect-active-gone", who=d)
+            note("connect-active-gone", dev=d)
             self.active = ""
             self._leave_remote()
 
@@ -1120,13 +1131,17 @@ class Connect(QObject):
             self._hand_check()
         if (self.active not in ("", self.store.me) and self._handing is None
                 and time.monotonic() - self._active_heard > STALE):
-            note("connect-active-stale", who=self.active)
+            note("connect-active-stale", dev=self.active)
             self._active_gone(self.active)
             self.changed.emit()
         own = self._own()
         playing = bool(own and own[1].playing())
         if self.active != self._active_seen:
-            self._active_seen, self._active_at = self.active, time.monotonic()
+            self._active_seen, self._idle_at = self.active, 0.0
+        if self.active in ("", self.store.me) or (self.state or {}).get("playing"):
+            self._idle_at = 0.0
+        elif not self._idle_at:
+            self._idle_at = time.monotonic()
         if playing and self.active != self.store.me and (not self._was_playing or self._other_idle()):
             self._claim()                # started here, or plays here while the other is idle: ours now
         self._was_playing = playing
@@ -1182,7 +1197,7 @@ class Connect(QObject):
         if not self.active:
             return True
         st = self.state or {}
-        return not st.get("playing") and time.monotonic() - self._active_at > IDLE_TAKE
+        return not st.get("playing") and bool(self._idle_at) and time.monotonic() - self._idle_at > IDLE_TAKE
 
     def _claim(self) -> None:
         note("connect-claim", was=self.active)

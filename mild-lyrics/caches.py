@@ -267,9 +267,35 @@ def sizes(refresh: bool = False) -> dict:
     the menu opens and when something is cleared -- not on the way past.
     """
     if refresh or not _MEMO:
+        got = {r["key"]: r for r in survey()}
         _MEMO.clear()
-        _MEMO.update({r["key"]: r for r in survey()})
+        _MEMO.update(got)
     return _MEMO
+
+
+_WALKING: list = []
+
+
+def sizes_later(done) -> dict | None:
+    """The memo once a survey has finished; else one starts on a thread, done() runs there
+    when it lands, and None comes back. Keeps the walk (seconds on a cold disk) off the GUI."""
+    if _MEMO:
+        return dict(_MEMO)
+    if _WALKING:
+        return None
+    _WALKING.append(1)
+
+    def walk():
+        try:
+            sizes()
+        except Exception:                                # noqa: BLE001
+            pass
+        finally:
+            _WALKING.clear()
+            done()
+    import threading
+    threading.Thread(target=walk, daemon=True, name="cache-survey").start()
+    return None
 
 
 def total() -> int:

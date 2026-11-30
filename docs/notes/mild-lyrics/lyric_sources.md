@@ -8527,3 +8527,28 @@ sync); with the album "Hate CD" it picks the single `4MWd…`, which has Apple's
 - `spicy_swap` swallowed a refused twin search (look-ahead reserve) or twin fetch and returned the line sync as
   final. A look-ahead then kept it as the pick. `misses` now collects what went unasked, and `_spicy_body` marks
   such a look-ahead `flawed`, so the live load asks again.
+
+## 2026-11-29 — Kugou's kinds of sync; its own AI is skipped
+
+Kugou's AI transcriptions carry `[by:天琴实验室生成]` (or `…AI生成v1.0`) in the
+KRC header, not a line, so `MACHINE_MADE` never saw them. `KRC_MACHINE` now
+skips such a candidate in `_kugou`. Of Mice & Men "This One's for You" showed
+why: the first line was mangled timestamps sung as words, and lines held 20 s
+gaps.
+
+Every candidate for the 113 hand-timed references (220 distinct files) was
+scored on word onsets, after taking out each file's median offset:
+
+| header | files | median error | ≤100 ms | words >1 s off | coverage |
+|---|---|---|---|---|---|
+| empty `[by:]` (most) | 124 | 81 ms | 59% | 1% | 94% |
+| QQ-style `[qq:][sign:][total:]` | 67 | 93 ms | 53% | 2% | 94% |
+| an uploader named in `[by:]` | 19 | 91 ms | 53% | 1% | 92% |
+| converter tags (`krc转qrc工具`, `时间戳工具`) | 7 | 79 ms | 59% | 5% | 85% |
+| AI (天琴) | 3 | 71 ms | 64% | 18% | 38% |
+
+Nearly every uploader shows as 热心用户, and the header does not predict quality
+among the human files. The AI files are sharp on the words they catch and lose
+or garble the rest. TME's own `AI智能字幕` files are already dropped by their
+first line. The big misses (Crazy In Love, New Rules) are other cuts of the
+song, not bad timing.

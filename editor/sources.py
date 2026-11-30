@@ -65,9 +65,26 @@ def genius_doc(token: str, song_id: int, timeout: float = 8.0) -> M.Doc | None:
     if not rows:
         return None
     second = GR.sides(rows)
+    # A run of bracketed rows is sung lines, not ad-libs; a stanza break or
+    # header ends a run.
+    texts = []
+    for row in rows:
+        if row.get("gap"):
+            texts.append(None)
+        texts.append(row["text"])
+    keep = [i for i, t in enumerate(texts) if t is not None]
+    runs = {keep.index(i) for i in M.bracket_runs(texts)}
+    # Lines styled apart from the plain ones (italic, bold, both) with no
+    # header credit for that style are the other voice. Ad-libs keep theirs.
+    styled = {i for i, row in enumerate(rows)
+              if (row.get("style") if i in runs else row.get("lead_style"))
+              not in (None, "") and not row.get("named")}
+    if styled and len(styled) < len(rows):
+        second = [other or i in styled for i, other in enumerate(second)]
     lines = []
-    for row, other in zip(rows, second):
-        lead, head, bgs = M._peel_backing(row["text"])
+    for n, (row, other) in enumerate(zip(rows, second)):
+        text = M.unwrapped(row["text"]) if n in runs else row["text"]
+        lead, head, bgs = M._peel_backing(text)
         ln = M.Line(M.Group([M.Syl(w) for w in M.words_in(lead)]),
                     [M.Group([M.Syl(w) for w in M.words_in(b)], lead_in=True)
                      for b in head]

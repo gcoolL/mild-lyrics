@@ -96,6 +96,23 @@ class Library:
             self.d["liked"].insert(0, dict(slim(item), added=time.time()))
         self.save()
 
+    def mend(self, t: dict, weak) -> bool:
+        """Saved copies of `t` holding `weak` art (YouTube's) take its catalogue cover and album:
+        an item liked from a radio queue kept the compilation it was on there."""
+        art = t.get("art") or ""
+        if not art or weak(art):
+            return False
+        k, hit = song_key(t), False
+        for x in [*self.d["liked"], *(i for p in self.d["playlists"] for i in p.get("items") or [])]:
+            if isinstance(x, dict) and weak(x.get("art") or "") and song_key(x) == k:
+                x["art"] = art
+                if t.get("album"):
+                    x["album"] = t["album"]
+                hit = True
+        if hit:
+            self.save()
+        return hit
+
     # -------------------------------------------------------------- playlists
     def playlists(self) -> list[dict]:
         return self.d["playlists"]

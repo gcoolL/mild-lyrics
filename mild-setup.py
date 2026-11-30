@@ -1964,6 +1964,17 @@ def add_features(ids: list[str]) -> int:
     if not pips:
         print("nothing to install")
         return 1
+    # Installed but failing to import (winrt namespaces built against a newer
+    # winrt-runtime: AttributeError _C_API) is "already satisfied" to plain pip.
+    before = probe(python, tuple(d for _g, d in want))
+    stale = [d.pip for _g, d in want if not before.get(d.module, {}).get("ok")
+             and not before.get(d.module, {}).get("why", "").startswith(
+                 ("not installed", "ModuleNotFoundError"))]
+    if stale:
+        if any(x.startswith("winrt-") for x in pips):
+            pips.insert(0, "winrt-runtime")
+        extra = [*extra, "--upgrade"]
+        print(f"upgrading, {', '.join(stale)} installed but not importing", flush=True)
     print(f"installing {', '.join(pips)} into "
           + {"venv": "this virtual environment", "user": "your user site",
              "pylibs": "the project's pylibs folder"}[where], flush=True)

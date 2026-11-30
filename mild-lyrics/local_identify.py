@@ -9,6 +9,7 @@ import pathlib
 import re
 import threading
 import time
+import unicodedata
 import urllib.parse
 
 from PyQt6.QtCore import QObject, pyqtSignal
@@ -16,7 +17,9 @@ from PyQt6.QtCore import QObject, pyqtSignal
 import stream_source as SS
 
 MISS_KEPT = 7 * 86400       # s a file Deezer had no match for waits before it is asked again
-PICK_V = 2                  # misses kept by an older pick() are asked again
+PICK_V = 3                  # misses kept by an older pick() are asked again; hits too when guests are named
+GUEST_ASKS = 5              # same-name candidates whose credits are asked when the file names a guest
+FILLER = {"feat", "ft", "featuring", "with", "x", "and", "the", "a", "vs"}
 NAMED_SLACK = 15.0          # s a file may be off when its title and artist match exactly
 NAMED_SLACK_SHARE = 0.08    # ...or this share of its length, if more (downloads carry intros)
 WALK_GAP = 1.0              # s between background asks while the whole library is walked
@@ -53,12 +56,39 @@ def asked_as(t: dict, clean=None) -> tuple[str, str, str]:
     return title, artist, (f"{artist} {title}" if artist else name)
 
 
+def _words(s: str) -> set:
+    return set(re.findall(r"\w+", unicodedata.normalize("NFKD", s or "").lower().replace("'", "")))
+
+
+def guests(named: str, title: str, artist: str) -> set:
+    """Words the file's name or tags carry beyond the song's own title and artist: a guest
+    ("…-feat-ado") that tells same-titled singles apart."""
+    left = _words(named) - _words(title) - _words(artist) - FILLER
+    return {w for w in left if len(w) > 1 and not w.isdigit() and not w.startswith("remaster")}
+
+
+def credited(card: dict, extra: set) -> dict:
+    """The card with Deezer's other credited artists the file names put in its title as "(feat. …)"."""
+    named = [c for c in card.get("credits", []) if _words(c) & extra and _words(c) - _words(card["artist"])]
+    out = {k: v for k, v in card.items() if k != "credits"}
+    if named and not re.search(r"\b(feat|ft|with)\b", out["title"], re.I):
+        out["key_title"] = out["title"]      # the song's id stays the one it had before
+        out["title"] = f"{out['title']} (feat. {' & '.join(named)})"
+    return out
+
+
 def pick(rows: list, title: str, artist: str, ms: float, query: str) -> dict | None:
     """The Deezer row that is this file: same title and artist (or both inside the file
     name when it has no artist), same version words, the length within slack."""
+    got = ranked(rows, title, artist, ms, query)
+    return {k: v for k, v in _card(got[0]).items() if k != "credits"} if got else None
+
+
+def ranked(rows: list, title: str, artist: str, ms: float, query: str) -> list:
+    """pick()'s candidates, best first."""
     want_t, want_a, q = SS.norm(title), SS.norm(artist.split(",")[0]), f" {SS.norm(query)} "
     wanted_cut = SS.versions(title)
-    best = None
+    found = []
     for r in rows or []:
         if not isinstance(r, dict) or not r.get("id"):
             continue
@@ -81,12 +111,8 @@ def pick(rows: list, title: str, artist: str, ms: float, query: str) -> dict | N
             continue
         if not ms and not want_a:            # a bare name and no length: too little to be sure of
             continue
-        rank = (gap, bool(r.get("title_version")), -int(r.get("rank") or 0))
-        if best is None or rank < best[0]:
-            best = (rank, r)
-    if best is None:
-        return None
-    return _card(best[1])
+        found.append(((gap, bool(r.get("title_version")), -int(r.get("rank") or 0)), r))
+    return [r for _, r in sorted(found, key=lambda x: x[0])]
 
 
 def _card(r: dict) -> dict:
@@ -95,7 +121,7 @@ def _card(r: dict) -> dict:
     return {"title": r.get("title") or "", "artist": (r.get("artist") or {}).get("name", ""),
             "album": al.get("title", ""), "art": al.get("cover_xl") or al.get("cover_big") or "",
             "ms": int(r.get("duration") or 0) * 1000, "isrc": r.get("isrc") or "",
-            "deezer": str(r["id"])}
+            "deezer": str(r["id"]), "credits": [c.get("name", "") for c in r.get("contributors") or []]}
 
 
 def by_isrc(t: dict) -> dict | None:
@@ -119,15 +145,44 @@ def by_isrc(t: dict) -> dict | None:
 def look(t: dict, clean=None) -> dict | None:
     """One file asked of Deezer: its card, or None. Raises when Deezer could not be asked.
     By its ISRC tag first, then by its name."""
+    title, artist, q = asked_as(t, clean)
+    named = f"{_file_name(t.get('path', ''))} {t.get('title', '')} {t.get('artist', '')}"
     if t.get("isrc"):
         got = by_isrc(t)
         if got:
-            return got
-    title, artist, q = asked_as(t, clean)
+            return credited(got, guests(named, got["title"], got["artist"]))
     if not q.strip():
         return None
     rows = SS._get(f"{SS.DZ}/search?q={urllib.parse.quote(SS.dz_query(q))}&limit=15").get("data") or []
-    return pick(rows, title, artist, float(t.get("ms") or 0), q)
+    got = ranked(rows, title, artist, float(t.get("ms") or 0), q)
+    if not got:
+        return None
+    extra = guests(named, got[0].get("title", ""), (got[0].get("artist") or {}).get("name", ""))
+    ms = float(t.get("ms") or 0)
+    gap = lambda r: abs(float(r.get("duration") or 0) * 1000 - ms) if ms else 0.0   # noqa: E731
+    if not extra:                            # no guest named: of same-titled ties, the solo cut
+        ties = [r for r in got[:GUEST_ASKS] if r.get("title") == got[0].get("title")
+                and gap(r) - gap(got[0]) < 2000]
+        if len(ties) < 2:
+            return {k: v for k, v in _card(got[0]).items() if k != "credits"}
+        cards = []
+        for r in ties:
+            full = SS._get(f"{SS.DZ}/track/{r['id']}")
+            cards.append(_card(full if isinstance(full, dict) and full.get("id") else r))
+        best = min(cards, key=lambda c: len(c["credits"]) or 99)
+        return {k: v for k, v in best.items() if k != "credits"}
+    # Search rows carry no guests: same-titled singles (one per featured artist) are told
+    # apart by their credits, asked of Deezer for the closest few.
+    best = None
+    for i, r in enumerate(got[:GUEST_ASKS]):
+        full = SS._get(f"{SS.DZ}/track/{r['id']}")
+        card = _card(full if isinstance(full, dict) and full.get("id") else r)
+        hits = len(extra & set().union(*map(_words, card["credits"] or [""])))
+        if best is None or hits > best[0]:
+            best = (hits, card)
+        if hits == len(extra):
+            break
+    return credited(best[1], extra)
 
 
 class Identifier(QObject):
@@ -162,6 +217,10 @@ class Identifier(QObject):
         if e.get("hit") is None and (time.time() - e.get("at", 0) > MISS_KEPT
                                      or e.get("v", 1) < PICK_V):
             return None
+        if e.get("hit") and e.get("v", 1) < 3 and guests(
+                f"{_file_name(t.get('path', ''))} {t.get('title', '')} {t.get('artist', '')}",
+                e["hit"]["title"], e["hit"]["artist"]):
+            return None                      # picked before guests were asked: may be another feature
         return e
 
     def hit(self, t: dict) -> dict | None:
@@ -189,7 +248,7 @@ class Identifier(QObject):
         out["_file"] = base
         out.update(title=got["title"], artist=got["artist"], album=got["album"] or base.get("album", ""),
                    isrc=base.get("isrc") or got.get("isrc", ""),      # the file's own tag says which pressing
-                   tid=LP._key(got["title"], got["artist"]))
+                   tid=LP._key(got.get("key_title") or got["title"], got["artist"]))
         if got.get("art") and not base.get("tag_art"):          # the file's own picture stays
             out["art"] = got["art"]
         out.pop("_id_artist", None)

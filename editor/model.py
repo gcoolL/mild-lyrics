@@ -518,9 +518,14 @@ def from_ttml(xml: str) -> Doc | None:
 def from_text(text: str) -> Doc:
     """Plain pasted lyrics as an untimed document: `>` is the answering voice,
     end brackets are backing vocals, a brackets-only row is the line above's
-    ad-lib."""
+    ad-lib -- unless it is one of a run, which are sung lines."""
+    rows = text.replace("\r\n", "\n").split("\n")
+    for i in bracket_runs([r.lstrip(">").strip() or None for r in rows]):
+        row = rows[i].strip()
+        pre = ">" if row.startswith(">") else ""
+        rows[i] = pre + unwrapped(row[len(pre):])
     lines = []
-    for row in text.replace("\r\n", "\n").split("\n"):
+    for row in rows:
         ln = parse_row(row)
         if ln is None:
             continue
@@ -578,6 +583,30 @@ def as_text(doc: Doc) -> str:
 
 
 PAIRS = {"(": ")", "（": "）"}
+
+
+def _bracketed(row: str) -> bool:
+    lead, head, bgs = _peel_backing(_clean_line(row))
+    return not lead and bool(head or bgs)
+
+
+def bracket_runs(rows: list) -> set[int]:
+    """Rows in runs of two or more brackets-only rows; None breaks a run."""
+    out, run = set(), []
+    for i, row in enumerate(rows + [None]):
+        if row is not None and _bracketed(row):
+            run.append(i)
+            continue
+        if len(run) > 1:
+            out.update(run)
+        run = []
+    return out
+
+
+def unwrapped(row: str) -> str:
+    """A brackets-only row as the words it holds."""
+    lead, head, bgs = _peel_backing(_clean_line(row))
+    return " ".join(head + [lead] + bgs if lead else head + bgs)
 
 
 def _peel_backing(row: str) -> tuple[str, list[str], list[str]]:

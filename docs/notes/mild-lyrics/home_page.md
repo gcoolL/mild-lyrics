@@ -1657,6 +1657,20 @@ The skips then soured the list (SRC_OUT), which brought in the related artists o
 wrong Grant: the 2026-11-08 fallback helps only when the artist is the right one.
 
 
+## Autoplay: soured lists come back as spares (2026-11-29)
+
+A run anchored on "Hope" by XXXTENTACION took about 30 skips in eight minutes. One song was
+heard through. The skips put the song radio, the Spotify radio and the Deezer radio past
+SRC_OUT, and then the related artists' top songs too, at four songs each. The fill found nothing,
+and the queue stopped at its last song while Next did nothing. The left-out lists still had
+most of their songs unplayed.
+
+`auto_candidates` now keeps the lists that SRC_OUT leaves out as spares. When the live lists
+(related artists included) give fewer than AHEAD songs and nothing is still being asked for,
+the spares are fused in at their halved weights, so their unplayed songs follow the live ones.
+Skipped songs and artists stay out as before (the run's "nothing twice", SKIPS_OUT).
+`autoplay-fill` rows name the spares used in `spare`.
+
 ## 2026-11-16 — rediscover shelves from the play log
 
 After Plexamp's Time Travel radio and Last.fm's rediscovery. Two shelves on
@@ -1716,6 +1730,16 @@ surface maps, and also places a window of that title as KWin adds it
 Placing it 300 ms after show (first try) jumped visibly, and a tray restore
 went through a stale spot too. Measured in headless KWin 6.8 with a probe
 script; hand-move reports not tried there.
+
+2026-11-29, kept only sometimes on Windows. The mini window is made on the primary
+screen and moved to the saved spot before it shows. On a monitor with another
+scale, the system rescales it as it appears, and the settle then saved that
+shifted box. Opening it on that monitor could move it further each time. Now,
+250 ms after the first show, the saved box is applied again on the window's
+real screen, and moves before that are not saved. A pending settle is also kept
+when the window hides (tray). A minimised window's spot is never saved. On Wayland
+without KWin's reports, the size alone is kept (",,w,h"). Checked offscreen
+with a stub Home only; the rescale itself is untested here.
 
 ## 2026-11-28 — a pre-release's songs not out yet
 

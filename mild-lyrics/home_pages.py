@@ -338,12 +338,20 @@ class Pages:
             y += S(32)
             p.fillRect(QRectF(x + S(12), y, w - S(24), 1), self.a(0.08))
             y += S(8)
-        for i, r in enumerate(rows):
+        rh = S(60) if art else S(44)
+        span, end_y = range(len(rows)), None
+        if len(rows) > 200 and not any("head" in r for r in rows):
+            # one row height all the way down: only the rows on screen are walked
+            step, c = rh + S(2), self.content
+            first = max(0, int((c.top() - y) // step) - 1)
+            span = range(first, min(len(rows), int((c.bottom() - y) // step) + 2))
+            end_y, y = y + len(rows) * step, y + first * step
+        for i in span:
+            r = rows[i]
             if "head" in r:
                 self.text(p, QRectF(x + S(12), y + S(8), w, S(24)), r["head"], 13, W_.Bold, self.a(0.62))
                 y += S(36)
                 continue
-            rh = S(60) if art else S(44)
             rr = QRectF(x + S(8), y, w - S(16), rh)
             self.row_rects.append((r, rr))
             if self.vis(rr):
@@ -407,6 +415,8 @@ class Pages:
                     r["_list"] = context
                 self.hit("item", r, QRectF(rr.x(), rr.y(), rr.width() - heart_w, rr.height()))
             y += rh + S(2)
+        if end_y is not None:
+            y = end_y
         y += S(12)
         if panel:
             self.rr(p, QRectF(x, top, w, y - top), S(12), self.a(0.04), self.a(0.10))
@@ -1748,6 +1758,28 @@ class Pages:
     def local_kind(self, t: dict) -> str | None:
         return self.kinds.get(t.get("tid", "")) or None
 
+    def _local_rows(self, f: str) -> list:
+        """The Local page's rows, built again only when what they show changed:
+        every track rebuilt and sorted per frame was 25ms a paint at 12k songs."""
+        tracks, kinds, cur = self.lib.tracks, self.kinds.map, self.player.current
+        key = (f, self.sorts.get("local", ""), self.bp, len(tracks), len(kinds))
+        c = getattr(self, "_local_memo", None)
+        if c and c[0] is tracks and c[1] is kinds and c[2] is cur and c[3] == key:
+            return c[4]
+        rows = []
+        for t in tracks:
+            it = self.local_item(t)
+            if not self.matches(it, f):
+                continue
+            it["_x"] = [t.get("album", ""), t.get("fmt", "")] if self.bp == "L" else [t.get("fmt", "")]
+            it["_on"] = cur is t
+            rows.append(it)
+        rows = self.by_sort("local", rows)
+        for i, r in enumerate(rows):
+            r["_n"] = i + 1
+        self._local_memo = (tracks, kinds, cur, key, rows)
+        return rows
+
     def page_local(self, p, x, y, w, L) -> float:
         S = self.S
         dirs = self.local_dirs()
@@ -1758,17 +1790,7 @@ class Pages:
             sub += " · scanning…"
         y = self.list_head(p, x, y, w, "local", sub, FILTERS, action="Add folder", action_kind="add_folder")
         f = self.filters.get("local", "All")
-        rows = []
-        for t in self.lib.tracks:
-            it = self.local_item(t)
-            if not self.matches(it, f):
-                continue
-            it["_x"] = [t.get("album", ""), t.get("fmt", "")] if self.bp == "L" else [t.get("fmt", "")]
-            it["_on"] = self.player.current is t
-            rows.append(it)
-        rows = self.by_sort("local", rows)
-        for i, r in enumerate(rows):
-            r["_n"] = i + 1
+        rows = self._local_rows(f)
         if not rows:
             return self.empty(p, x, y, w, "Scanning your folders…" if self.lib.scanning else
                               "No music files found. Add a folder with your own songs: MP3, FLAC, Ogg, M4A, WAV.")

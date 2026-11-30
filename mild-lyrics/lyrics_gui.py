@@ -226,6 +226,7 @@ PICK_KEPT = 1800.0              # a pick made ahead stands this long (Fetcher._k
 SLEW_MAX, SLEW_TIME = 0.6, 0.35
 RESUME_SETTLE = 1.0
 SEEK_JUMP = 2.0
+SEEK_GRACE, SEEK_FAR = 1.5, 1.0     # after a hand seek: readings this far from it, this soon, are the old place
 RESUME_STEP_FLOOR = 0.06
 
 
@@ -284,7 +285,7 @@ UNPAUSE_DELAY = 0.25
 
 APP_NAME = "Mild Lyrics"
 APP_SLUG = "mild-lyrics"
-APP_VERSION = "1.2.4"
+APP_VERSION = "1.2.4.1"
 
 SAY_DRIFT = 0.25
 SAY_EVERY = 0.5
@@ -418,7 +419,8 @@ DEFAULTS = {
     "interlude": 4.0, "resync": False, "pop_min": 0.45, "pop_linger": 0.0,
     "beat": 1.0,
     "merge_ms": 0.0,
-    "scroll_lead": 0.35, "focus_height": 0.40, "hide_gaps": False,
+    "scroll_lead": 0.35, "scroll_when": "line end",
+    "focus_height": 0.40, "hide_gaps": False,
     "resume_button": False, "status_pills": True,
     "auto_time": True, "unpause_delay": UNPAUSE_DELAY,
     "any_player": False, "song_max": 15.0, "open_spotify": False, "port_hint": True,
@@ -516,6 +518,8 @@ ART_SIDES = ["left", "right"]
 ROMAN_MODES = ["off", "instead", "under"]
 SUNG_MODES = ["white", "album tint"]
 DUET_MODES = ["white", "album tint"]
+# When the view leaves a line that is still sung as the next one begins.
+SCROLL_WHEN = ["line end", "next start"]
 GLOW_TINTS = ["word", "white"]
 POWER_MODES = ["auto", "on", "off"]
 # Windows frames on the vertical blank (win_vblank), or on the timer. A safety
@@ -581,6 +585,7 @@ MENU_SECTIONS = [
         ("Depth blur",        "blur_scale",   "num",    (0.0, 2.0, 0.1,  "{:.1f}")),
         ("Beat response",     "beat_scale",   "num",    (0.0, 3.0, 0.25, "{:.2f}")),
         ("Scroll ahead",      "scroll_lead",  "num",    (0.0, 1.5, 0.05, "{:.2f}s")),
+        ("Overlapping lines scroll at", "scroll_when", "choice", SCROLL_WHEN),
         ("Current line position", "focus_rise",   "num",    (0.25, 0.85, 0.01, "{:.2f}")),
         ("Hide idle gaps",    "hide_gaps",    "bool",   None),
         ("Resume button",     "resume_button", "bool",  None),
@@ -697,6 +702,7 @@ MENU_SECTIONS = [
     ]),
     ("Home", [
         ("Now playing",       "home_np",       "choice", HP.NP_MODES),
+        ("Cover art",         "home_cover",    "choice", HP.COVERS),
         ("Main player",       "home_main",     "choice", HP.MAIN_PLAYERS),
         ("Play songs in",     "home_play_in",  "choice", HP.PLAY_IN),
         ("Autoplay",          "home_autoplay", "bool",   None),
@@ -958,6 +964,7 @@ SEARCH_ALSO = {"gpu": "cpu graphics opengl hardware acceleration",
                "lastfm_account": "lastfm last fm scrobble scrobbling sign in account",
                "lastfm_scrobble": "lastfm last fm scrobbling now playing",
                "lastfm_spotify": "lastfm last fm scrobble double twice",
+               "home_cover": "cover art artwork album single picture image",
                "home_level": "normalise normalize volume loudness loud quiet level replaygain",
                "home_strip": "desktop lyrics strip bar overlay floating over other windows drag move",
                "home_strip_lock": "desktop lyrics click through lock pass clicks",
@@ -1075,7 +1082,8 @@ DRAWER_PAGES = [
     ("Look", "Motion", [("h", "Words"), "pop", "pop_min", "pop_linger", "rise", "edge",
                         ("h", "Light"), "glow_scale", "word_glow", "pop_glow", "glow_tint",
                         "blur_scale", "beat_scale",
-                        ("h", "Scrolling"), "line_drop", "scroll_lead", "focus_rise",
+                        ("h", "Scrolling"), "line_drop", "scroll_lead", "scroll_when",
+                        "focus_rise",
                         "hide_gaps", ("rest", "Motion")]),
     ("Look", "Background", [("h", "Wall"), "bg_mode", "backdrop", "mesh_style", "mesh_tint",
                             "mesh_spread", "mesh_colours", *KAWARP_KEYS, "bg_dim",
@@ -1108,7 +1116,7 @@ DRAWER_PAGES = [
                             ("h", "Streaming"), "home_overlay", "home_overlay_link", "home_overlay_look",
                             "home_overlay_lines", "home_overlay_at", "home_overlay_size", "home_overlay_card",
                             ("rest", "Player")]),
-    ("Playback", "Home page", ["home_np", "home_wash", "home_seek_wave", "home_key",
+    ("Playback", "Home page", ["home_np", "home_cover", "home_wash", "home_seek_wave", "home_key",
                                ("h", "Shelves"), "home_shelf_picks", "home_shelf_made",
                                "home_shelf_soon", "home_shelf_then", "home_shelf_faded",
                                "home_shelf_recent", "home_shelf_charts",
@@ -2160,7 +2168,7 @@ def winrt_projection() -> str:
             for tail in WINRT_NAMESPACES:
                 importlib.import_module(f"{pkg}.{tail}")
             return pkg
-        except ImportError:
+        except Exception:                                   # noqa: BLE001  mismatched runtime: AttributeError
             continue
     return ""
 
@@ -4764,6 +4772,7 @@ class Clock:
         self._resume_lead = 0.0
         self._bias_tid: str | None = None
         self._audio_held = False    # the player says its audio is not moving (Mild Lyrics' own)
+        self._sought: tuple | None = None   # (to, when, tid) of the last hand seek, until a reading agrees
         self.rate = 1.0             # song seconds a second: Mild Lyrics' own player off 1x, else 1
         self.named: dict | None = None      # a song recognised by sound, for the reading in its "for"
         self.raw_key: tuple | None = None   # (who, id, title, artist, url) as the player itself said it
@@ -4824,6 +4833,16 @@ class Clock:
             tid, status = got["tid"], got["status"]
             pos, at = got["pos"], got["at"]
             rate, was_rate = float(got.get("rate") or 1.0), self.rate
+            if self._sought is not None:
+                to, when, s_tid = self._sought
+                want = to + max(0.0, at - when) * rate if status == "Playing" else to
+                if tid != s_tid or at - when > SEEK_GRACE:
+                    self._sought = None                 # another song, or the seek never took: as it says
+                elif at < when or abs(pos - want) > SEEK_FAR:
+                    self.tid, self.status, self.meta = tid, status, got["meta"]
+                    return                              # read before the player moved: words stay at the line
+                else:
+                    self._sought = None
             engine = str(got.get("source") or "") == "engine"
             if want_vol:
                 self.volume = got.get("volume")
@@ -4955,6 +4974,9 @@ class Clock:
         began = mono()
         try:
             self.io.seek(seconds)
+            took = mono() - began
+            if took > 0.1:
+                follow_log("player", "clock-seek-slow", to=round(seconds, 3), took=round(took, 3))
         except Exception as e:
             follow_log("player", "clock-seek-failed", to=seconds,
                        err=repr(e)[:200])
@@ -4964,6 +4986,7 @@ class Clock:
             self._pos = self._raw = max(0.0, seconds)
             self._at = began + (mono() - began) / 2
             self._audio_held = bool(getattr(self.io, "holds_seeks", False))
+            self._sought = (self._raw, began, self.tid)
             if not keep_hold:
                 self._bias = 0.0
 
@@ -6763,6 +6786,7 @@ class Fetcher(QObject):
     album_ready = pyqtSignal(str, object)
     source_trouble = pyqtSignal(str, object)
     people_met = pyqtSignal(str, object)
+    caches_sized = pyqtSignal()                # caches.sizes_later's walk landed
 
     def __init__(self, port: int, split: str, threshold: float) -> None:
         super().__init__()
@@ -9348,6 +9372,8 @@ class LyricsView(QWidget):
         self.interlude = args.interlude
         self.merge_ms = args.merge_ms
         self.scroll_lead = args.scroll_lead
+        self.scroll_when = (args.scroll_when if getattr(args, "scroll_when", None)
+                            in SCROLL_WHEN else SCROLL_WHEN[0])
         self.focus_height = args.focus_height
         self.hide_gaps = bool(args.hide_gaps)
         self.resume_button = bool(getattr(args, "resume_button", False))
@@ -9885,6 +9911,7 @@ class LyricsView(QWidget):
         self.fetcher.card_ready.connect(self.on_card)
         self.fetcher.beat_ready.connect(self.on_beat)
         self.fetcher.index_ready.connect(self.on_index)
+        self.fetcher.caches_sized.connect(self.update)
         self.fetcher.index_progress.connect(self.on_index_progress)
         self.fetcher.genius_ready.connect(self.on_genius)
         self.fetcher.ne_roman_ready.connect(self.on_ne_roman)
@@ -11294,7 +11321,8 @@ class LyricsView(QWidget):
         if url and url != self.art_url:
             self.art_url = url
             threading.Thread(target=self._load_art, args=(url,), daemon=True).start()
-        album = self.clock.meta.get("album", "")
+        # a single's cover on screen: the animated cover is the single's (looked up by title), not the album's
+        album = "" if self.clock.meta.get("art_single") else self.clock.meta.get("album", "")
         title = self.clock.meta.get("title", "")
         if self.motion_art and (album or title):
             by = self.record_artist()
@@ -11408,7 +11436,7 @@ class LyricsView(QWidget):
             return {}
         art = m.get("art", "")
         if self.discord_motion and self.discord_cover:
-            by, album = self.record_artist(), m.get("album", "")
+            by, album = self.record_artist(), "" if m.get("art_single") else m.get("album", "")
             key = f"{by}|{album or m.get('title', '')}"
             art = self.covers.url(key) or art
             if ask and art == m.get("art", ""):
@@ -12372,7 +12400,8 @@ class LyricsView(QWidget):
         self._follow_tries, self._follow_said = 0, False
 
     def drop_live_lyric(self) -> None:
-        """Let go of the editor's document and re-request the song's own."""
+        """Let go of the editor's document: back to a file dropped on this
+        track before it (kept until R), else re-request the song's own."""
         if self.dropped is None:
             return
         follow_log("player", "drop_live_lyric", caller=_flog_caller())
@@ -12385,7 +12414,10 @@ class LyricsView(QWidget):
         self.layout_cache.clear()
         self.drop_pixmaps()
         self.line_rects = []
-        self.toast("back to this song's own lyrics")
+        if self.restore_dropped():
+            self.toast(f"back to {self.dropped_from or 'the dropped file'}")
+        else:
+            self.toast("back to this song's own lyrics")
         if self.clock.tid:
             self.status_text = "looking for lyrics…"
             self.fetcher.request(self.clock.tid, self.fetch_meta(), self.sources(),
@@ -12493,6 +12525,10 @@ class LyricsView(QWidget):
                 and self.dropped_art == self.clock.tid):
             return
         img, blurred, palette, *luma = triple
+        w, h = img.width(), img.height()
+        if w != h and w > 0 and h > 0:             # covers are drawn square: crop, never stretch
+            s = min(w, h)
+            img = img.copy((w - s) // 2, (h - s) // 2, s, s)
         self.art_full = QPixmap.fromImage(img)
         self._still_look = (QPixmap.fromImage(blurred), palette,
                             luma[0] if luma else luma_of(img))
@@ -14113,10 +14149,14 @@ class LyricsView(QWidget):
             return [held]
         return [0] if self.lines else []
 
+    def scroll_at_start(self) -> bool:
+        """Whether the view leaves a still-sung line when the next begins."""
+        return getattr(self, "scroll_when", SCROLL_WHEN[0]) == SCROLL_WHEN[1]
+
     def focus_line(self, pos: float) -> int:
         """The line the song is on at `pos` (as the scroll uses, without
         scroll-ahead), not every line covering it."""
-        return SL.focus_index(self.lines, pos, 0.0)
+        return SL.focus_index(self.lines, pos, 0.0, self.scroll_at_start())
 
     focus_height = DEFAULTS["focus_height"]
     hide_gaps = DEFAULTS["hide_gaps"]
@@ -14680,7 +14720,8 @@ class LyricsView(QWidget):
             self.browse = goal
 
         if live and self.render.scrolls:
-            self.focus_idx = SL.focus_index(self.lines, pos, self.scroll_lead)
+            self.focus_idx = SL.focus_index(self.lines, pos, self.scroll_lead,
+                                            self.scroll_at_start())
         elif not live:
             self.focus_idx = -1
         if hunting:
@@ -14689,7 +14730,8 @@ class LyricsView(QWidget):
         elif (self.render.scrolls and mono() > self.user_scroll_until
                 and (live or getattr(self, "resnap", False))):
             at = self.focus_idx if live else (
-                SL.focus_index(self.lines, pos, self.scroll_lead)
+                SL.focus_index(self.lines, pos, self.scroll_lead,
+                               self.scroll_at_start())
                 if self.synced and self.lines else None)
             want = self.troll_aim(at) if at is not None and at >= 0 else None
             for i, top, h, _lo, _hi in self.line_rects:
@@ -17709,6 +17751,7 @@ class LyricsView(QWidget):
         """The 1.2.0 home page, made the first time it is wanted."""
         if self._home is None:
             self._home = HP.Home(self)
+            self._home.resolver.warm = lambda u: self.home_cover == "single" and art_bytes(u)
         return self._home
 
     @staticmethod
@@ -22759,7 +22802,9 @@ class LyricsView(QWidget):
     def _cache_size(self, which: str) -> str:
         """What this row would free, from the memo rather than the disk."""
         import caches
-        got = caches.sizes()
+        got = caches.sizes_later(self.fetcher.caches_sized.emit)
+        if got is None:
+            return "…"
         if which == "*":
             n = sum(r["bytes"] for r in got.values()
                     if not r.get("training") and not r.get("keep"))
@@ -22941,6 +22986,8 @@ class LyricsView(QWidget):
             self.set_speed(value)
         if key in ("home_fade", "home_gapless"):
             self.homep().set_blend()
+        if key == "home_cover" and getattr(self, "local_player", None) is not None:
+            self.local_player.recover()
         if key in ("home_sing", "home_sing_vocal"):
             self.homep().set_sing()
         if key == "home_overlay":
@@ -25988,6 +26035,7 @@ class LyricsView(QWidget):
                 "interlude": round(self.interlude, 2),
                 "merge_ms": round(self.merge_ms, 1),
                 "scroll_lead": round(self.scroll_lead, 2),
+                "scroll_when": self.scroll_when,
                 "focus_height": round(self.focus_height, 2),
                 "hide_gaps": bool(self.hide_gaps),
                 "resume_button": bool(self.resume_button),
@@ -26093,6 +26141,10 @@ class LyricsView(QWidget):
             if self.listen.role == "hear":
                 self.listen.stop(quiet=True)    # closed is left, even into the tray
             return
+        if getattr(self, "local_player", None) is not None:
+            self.local_player.hush()
+        if getattr(self, "radio", None) is not None:
+            self.radio.stop()
         self.tray_icon.close()
         if self.strip is not None:
             self.strip.apply(False, self.home_strip_size, self.home_strip_at)
@@ -26431,6 +26483,9 @@ def main() -> None:
                     help="begin scrolling to the next line this long before it "
                          "starts, once the line before it has finished; "
                          "0 waits for the line itself (default 0.35)")
+    ap.add_argument("--scroll-when", choices=SCROLL_WHEN,
+                    help="when a line is still sung as the next begins, move on "
+                         "at its end or at the next line's start (default line end)")
     ap.add_argument("--hide-gaps", action=argparse.BooleanOptionalAction, default=None,
                     help="give an instrumental gap's dots no room until the "
                          "gap starts, and none again once it ends, as Spicy "
@@ -27127,6 +27182,14 @@ def main() -> None:
     ap.add_argument("--listen", metavar="INVITE",
                     help="listen along with this invite or mild-lyrics:// link; "
                          "handed to the window already open, if there is one")
+    bar = ap.add_argument_group(
+        "status bars", "read the sung line from the running window; no window opens")
+    bar.add_argument("--pipe", nargs="?", choices=["text", "json"], const="text",
+                     metavar="json",
+                     help="print the sung line on each change (json: waybar's "
+                          "text/alt/class/tooltip); empty while paused or not running")
+    bar.add_argument("--once", action="store_true",
+                     help="with --pipe: print the line now and end (tmux)")
     args = ap.parse_args()
     if args.listen and LN.hand_over(args.listen):
         sys.exit(0)

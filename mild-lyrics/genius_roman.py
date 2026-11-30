@@ -547,19 +547,33 @@ lyrics_for.last_error = ""
 STYLE_TAGS = {"i": "i", "em": "i", "b": "b", "strong": "b"}
 
 
-def _styled(line: str, open_now: list[str] | None = None) -> tuple[str, str]:
+def _styled(line: str, open_now: list[str] | None = None,
+            lead: dict | None = None) -> tuple[str, str]:
     """(the words, the style covering most of them): "", "i", "b", "bi" or
-    "star". `open_now` threads tags left open across lines."""
+    "star". `open_now` threads tags left open across lines; `lead` is filled
+    with the same count over the words outside brackets."""
     spend: dict[str, int] = {}
     if open_now is None:
         open_now = []
+    if lead is None:
+        lead = {}
+    depth = [0]
+    def count(chunk: str) -> None:
+        style = "".join(sorted(set(open_now)))
+        spend[style] = spend.get(style, 0) + len(chunk.strip())
+        for ch in chunk:
+            if ch in "(（":
+                depth[0] += 1
+            elif ch in ")）":
+                depth[0] = max(0, depth[0] - 1)
+            elif not depth[0] and not ch.isspace():
+                lead[style] = lead.get(style, 0) + 1
     plain, at = [], 0
     for m in re.finditer(r"<(/?)(\w+)[^>]*>", line):
         chunk = line[at:m.start()]
         if chunk:
             plain.append(chunk)
-            spend["".join(sorted(set(open_now)))] = (
-                spend.get("".join(sorted(set(open_now))), 0) + len(chunk.strip()))
+            count(chunk)
         at = m.end()
         tag = STYLE_TAGS.get(m.group(2).lower())
         if tag:
@@ -571,13 +585,14 @@ def _styled(line: str, open_now: list[str] | None = None) -> tuple[str, str]:
     rest = line[at:]
     if rest:
         plain.append(rest)
-        spend["".join(sorted(set(open_now)))] = (
-            spend.get("".join(sorted(set(open_now))), 0) + len(rest.strip()))
+        count(rest)
     words = "".join(plain)
     style = max(spend, key=lambda k: spend[k]) if spend else ""
     if not style and re.fullmatch(r"\s*\*[^*]+\*\s*", words):
         style = "star"
         words = words.strip().strip("*")
+        lead.clear()
+        lead["star"] = 1
     return words, style
 
 
@@ -649,12 +664,16 @@ def _who(mapping: dict, style: str) -> str:
 
 def voiced_lines(text: str) -> list[dict]:
     """Lyric lines with who sings each, [{"text", "who", "style"}], styling
-    threaded through lines and reset at each section header."""
+    threaded through lines and reset at each section header. "lead_style" is
+    the style outside brackets, "named" whether the header credits it, and
+    "gap" marks the first line after a blank or a header."""
     out, mapping = [], {}
     open_now: list[str] = []
+    gap = True
     for raw in (text or "").splitlines():
         line = raw.strip()
         if not line:
+            gap = True
             continue
         bare = re.sub(r"<[^>]+>", "", line).strip()
         if not out and _boilerplate(bare):
@@ -666,14 +685,19 @@ def voiced_lines(text: str) -> list[dict]:
             if got:
                 mapping = got
             open_now.clear()
+            gap = True
             continue
         if re.fullmatch(r"\d+\s*(embed|contributors?).*", bare, re.I):
             continue
-        words, style = _styled(line, open_now)
+        lead: dict[str, int] = {}
+        words, style = _styled(line, open_now, lead)
         words = re.sub(r"\d*embed$", "", words, flags=re.I).strip()
         if words:
+            front = max(lead, key=lambda k: lead[k]) if lead else style
             out.append({"text": words, "who": _who(mapping, style),
-                        "style": style})
+                        "style": style, "lead_style": front,
+                        "named": front in mapping, "gap": gap})
+            gap = False
     return out
 
 

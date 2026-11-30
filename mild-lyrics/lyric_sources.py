@@ -4682,16 +4682,26 @@ def _album_of(name: str) -> str:
     return _norm(BRACKETED.sub("", re.sub(r"\s-\s(single|ep)$", "", name or "", flags=re.I)))
 
 
+SOUNDTRACK = re.compile(r"\b(soundtrack|o\.?s\.?t|original (score|motion picture|game|series|television|cast)"
+                        r"|music from|songs from|music inspired by|grand theft auto|gta)\b", re.I)
+
+
+def soundtrack(album: str) -> bool:
+    """A various-artists album that is a song's real home (a film's or a game's), not a compilation."""
+    return bool(SOUNDTRACK.search(album or ""))
+
+
 def _cover_cut(rows: list, album: str = "", title: str = ""):
-    """Which copy of a song the cover comes from: the album named, the untagged
-    title, not a compilation, then the earliest album, then Apple's order."""
+    """Which copy of a song the cover comes from: not a compilation (a soundtrack is fine), the
+    album named, the untagged title, then the earliest album, then Apple's order. A compilation
+    named by a YouTube Music row ("Workout playlist 2020") does not win over the artist's own."""
     if not rows:
         return None
     want, named = _album_of(album), _norm(title)
     return min(rows, key=lambda r: (r[0][0],
+                                    1 if r[1].get("_compilation") and not soundtrack(r[1].get("albumName") or "") else 0,
                                     0 if want and _album_of(r[1].get("albumName") or "") == want else 1,
                                     0 if named and _norm(r[1].get("name") or "") == named else 1,
-                                    1 if r[1].get("_compilation") else 0,
                                     str(r[1].get("_album_date") or r[1].get("releaseDate") or "9999"),
                                     r[2]))[1]
 
@@ -5126,6 +5136,7 @@ EDGE_CREDIT = re.compile(
     r"|未经.{0,24}许可|著作权|版权所有|版权声明|不得.{0,12}(?:翻唱|翻录|使用)"
     r"|TME享有|本歌曲|本作品", re.I)
 MACHINE_MADE = re.compile(r"TME\s*AI|AI\s*技术生成", re.I)   # "本字幕由TME AI技术生成": heard, not written
+KRC_MACHINE = re.compile(r"^\[by:\s*天琴实验室", re.M)   # Kugou's own AI transcription
 EDGE_REACH = 8
 SCRIPT_OF = (("ko", re.compile(r"[가-힣ᄀ-ᇿ㄰-㆏]")),
              ("ja", re.compile(r"[぀-ヿㇰ-ㇿｦ-ﾟ]")),
@@ -5283,6 +5294,8 @@ def _kugou(tid: str, meta: dict) -> dict | None:
                         f"&accesskey={urllib.parse.quote(str(cand.get('accesskey') or ''))}"
                         "&fmt=krc&charset=utf8")
             krc = _krc((got or {}).get("content") or "") if got else None
+            if krc and KRC_MACHINE.search(krc):
+                continue
             items, wrote = _krc_items(krc) if krc else ([], [])
             items = _furniture(_krc_head(items, title, artist), title, artist)
             if not items or _instrumental(items):

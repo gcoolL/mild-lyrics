@@ -37,6 +37,12 @@ UA = "MildLyrics/1.2 (+https://github.com/gcoolL/mild-lyrics)"
 DZ = "https://api.deezer.com"
 EMBED = "https://open.spotify.com/embed/track/"
 DURATION_SLACK = 3.0          # seconds a stream may differ from the catalogue's length
+
+
+def youtube_art(url: str) -> bool:
+    """Art YouTube handed over: a video frame, or the cover of whichever release YouTube Music's copy
+    sits on, which can be a compilation's ("Workout playlist 2020" on Counting Stars, 2026-11-29)."""
+    return "ytimg.com/" in (url or "") or "googleusercontent.com/" in (url or "")
 DZ_PACE = (40, 5.0)           # Deezer allows 50 asks in 5s per address: at most this many, then wait
 DZ_BG = 30                    # ...background asks stop here, so a page being looked at never waits (2026-10-27)
 # any of these answering = a connection (YouTube Music too: the streams come from there)
@@ -934,7 +940,7 @@ def _match_rows(rows: list, title: str, artist: str, ms: float, album: str = "")
         if not r.get("isrc") and not (norm(r.get("name", "")) == want_t and want_a in norm(r.get("sub", ""))):
             continue
         other_album = bool(want_al) and norm(r.get("album", "")) != want_al
-        rank = (not r.get("isrc"), bool(r.get("compilation")), other_album, n)
+        rank = (not r.get("isrc"), bool(r.get("compilation")) and not LS.soundtrack(r.get("album", "")), other_album, n)
         if best is None or rank < best[0]:
             best = (rank, tid)
     return best[1] if best else ""
@@ -1154,6 +1160,125 @@ def explicit_twin(sid: str) -> str:
             if t.get("isExplicit") and same(t.get("title"), t.get("duration")):
                 return (t.get("uri") or "").rsplit(":", 1)[-1]
     return ""
+
+
+CAA = "https://coverartarchive.org"
+SINGLE_V = 5         # single_art's rules: bump to ask every song again (2: remixes matched; 3: guests; 4: title guests; 5: CAA cover of another cut)
+
+
+def _same_name(release: str, title: str) -> bool:
+    """A single named as the song and nothing more: "Goosebumps (Remix)" and "Counting Stars (2023
+    Version)" are other cuts. Guest credits and " - Single" do not count."""
+    def bare(s: str) -> str:
+        s = re.sub(r"\s-\s(single|ep)$", "", s or "", flags=re.I)
+        s = re.sub(r"\s*[\(\[](feat\.?|ft\.?|featuring|with)\s[^\)\]]*[\)\]]", "", s, flags=re.I)
+        return re.sub(r"[^\w]+", " ", unicodedata.normalize("NFKC", s).lower()).strip()
+    return bool(bare(title)) and bare(release) == bare(title)
+
+
+def _title_guests(name: str) -> list:
+    """The guests a release names in its title: Apple's "Take Me to the Beach (feat. Ado) - Single"."""
+    out = []
+    for g in re.findall(r"[\(\[](?:feat\.?|ft\.?|featuring|with)\s([^\)\]]*)[\)\]]", name or "", flags=re.I):
+        out += re.split(r"\s*(?:,|&|\band\b|\bx\b)\s*", g)
+    return out
+
+
+def _no_one_else(credited: list, artist: str) -> bool:
+    """Every artist a release credits is one the song credits: the goosebumps single with Kendrick
+    Lamar, or "Travis Scott & HVME", is another cut."""
+    ours = norm(artist)
+    return all(norm(n) in ours for n in credited if norm(n))
+
+
+def single_art(title: str, artist: str) -> str | None:
+    """The cover of the single this song first came out on: Apple's earliest single of that name, or
+    MusicBrainz's where no store still has it (Hope's, folded into "?", 2026-11-29). "" for a song
+    with no single; None when Apple did not answer, so it is asked again next time."""
+    want, who = norm(title), norm(artist.split(",")[0])
+    if not want or not who:
+        return ""
+    try:
+        got = LS._amp(LS._apple_token(), "search?" + LS._qs(term=f"{artist} {title}", types="albums", limit=25), "")
+    except Exception:                                    # noqa: BLE001
+        got = None
+    if got is None:
+        return None
+    rows = [r.get("attributes") or {} for r in ((got.get("results") or {}).get("albums") or {}).get("data") or []]
+    ours = [a for a in rows if a.get("isSingle") and who in norm(a.get("artistName") or "")
+            and _no_one_else(re.split(r"\s*(?:,|&|\bx\b)\s*", a.get("artistName") or "")
+                             + _title_guests(a.get("name") or ""), artist)
+            and _same_name(a.get("name") or "", title)]
+    if ours:
+        first = min(ours, key=lambda a: str(a.get("releaseDate") or "9999"))
+        return LS.apple_art(first.get("artwork") or {})
+    # the other cuts' covers, which a MusicBrainz single may carry by mistake (Believer's plain 2017
+    # single holds a remix single's cover on CAA)
+    cuts = [LS.apple_art(a.get("artwork") or {}, 64) for a in rows
+            if a.get("isSingle") and who in norm(a.get("artistName") or "")
+            and want in norm(a.get("name") or "") and not _same_name(a.get("name") or "", title)]
+    cut_looks: list | None = None
+    try:
+        q = f'releasegroup:"{title}" AND artist:"{artist.split(",")[0]}" AND primarytype:single'
+        groups = _mb("release-group?fmt=json&limit=10&query=" + urllib.parse.quote(q)).get("release-groups") or []
+    except Exception:                                    # noqa: BLE001
+        return ""
+    for g in sorted(groups, key=lambda g: str(g.get("first-release-date") or "9999")):
+        names = [norm(c.get("name") or "") for c in g.get("artist-credit") or [] if isinstance(c, dict)]
+        if not _same_name(g.get("title") or "", title) or not names or names[0] != who \
+                or not _no_one_else([c.get("name") or "" for c in g.get("artist-credit") or [] if isinstance(c, dict)],
+                                    artist) or g.get("secondary-types"):
+            continue
+        # each release on its own: the group's cover can be a music video's frame, released in it
+        # as "OneRepublic - Counting Stars (Official Music Video)"
+        try:
+            rels = _mb(f"release-group/{g['id']}?fmt=json&inc=releases").get("releases") or []
+        except Exception:                                # noqa: BLE001
+            continue
+        for rel in sorted(rels, key=lambda r: str(r.get("date") or "9999")):
+            if not _same_name(rel.get("title") or "", title) \
+                    or not (rel.get("cover-art-archive") or {}).get("front", True):
+                continue
+            try:
+                with urllib.request.urlopen(urllib.request.Request(
+                        f"{CAA}/release/{rel['id']}", headers={"User-Agent": MB_UA}), timeout=10) as r:
+                    imgs = json.loads(r.read()).get("images") or []
+            except Exception:                            # noqa: BLE001
+                continue                                 # 404: no cover kept for it
+            front = next((i for i in imgs if i.get("front")), None)
+            if front:
+                th = front.get("thumbnails") or {}
+                if cuts:
+                    if cut_looks is None:
+                        cut_looks = [h for h in map(_art_look, cuts) if h is not None]
+                    mine = _art_look(re.sub(r"^http:", "https:", th.get("250") or th.get("small") or ""))
+                    if mine is not None and any(bin(mine ^ h).count("1") <= 10 for h in cut_looks):
+                        continue                         # another cut's cover filed under this one
+                return re.sub(r"^http:", "https:", th.get("1200") or th.get("large") or front.get("image") or "")
+    return ""
+
+
+def _art_look(url: str) -> int | None:
+    """A 64-bit difference hash of the picture at `url`, None when it cannot be had."""
+    from PyQt6.QtGui import QImage
+    from PyQt6.QtCore import Qt
+    if not url:
+        return None
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": MB_UA}), timeout=10) as r:
+            data = r.read()
+    except Exception:                                    # noqa: BLE001
+        return None
+    img = QImage.fromData(data)
+    if img.isNull():
+        return None
+    img = img.convertToFormat(QImage.Format.Format_Grayscale8).scaled(
+        9, 8, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    bits = 0
+    for y in range(8):
+        for x in range(8):
+            bits = bits << 1 | (img.pixelColor(x, y).value() > img.pixelColor(x + 1, y).value())
+    return bits
 
 
 def _compilation(release: dict) -> bool:
@@ -1843,6 +1968,7 @@ class Resolver(QObject):
         self._pool = CF.ThreadPoolExecutor(4)       # songs coming up
         self._now = CF.ThreadPoolExecutor(2)        # the song asked to play: never behind the prefetches
         self._sp = CF.ThreadPoolExecutor(4)         # Spotify ids, which can take 20s: never held up for
+        self.warm = None     # (url) -> fetch a found single cover into the covers' disk cache (the window sets it)
         self._sp_now = CF.ThreadPoolExecutor(1)     # the playing song's id: never behind the prefetches' lookups
         self._jobs: dict[str, tuple[CF.Future, bool]] = {}     # key -> (job, asked to play now)
         self._current = ""                          # the last song asked to play now; older asks give way
@@ -2175,11 +2301,17 @@ class Resolver(QObject):
         meta = kept["meta"] if kept.get("meta_v") == self.META_V and self._named(kept["meta"]) \
             and not (by_name and "card_ms" not in kept["meta"]) else self._apple(t)
         step("apple")
+        # the single's cover, asked once per song beside the upload search (MusicBrainz is 1/s)
+        single_f = self._sp.submit(single_art, meta.get("title") or t.get("title", ""),
+                                   meta.get("artist") or t.get("artist", "")) \
+            if meta and meta.get("single_v") != SINGLE_V else None
+        if single_f is None and meta.get("single"):
+            self._warm(meta["single"])           # kept from before: on disk already, or fetched now
         if meta.get("title"):
             meta = dict(meta, title=drop_credited_feat(meta["title"], meta.get("artist") or t.get("artist", "")))
         if meta:
             t = dict(t, **{x: v for x, v in meta.items()
-                           if v and (x != "art" or not t.get("art") or "ytimg.com/" in t.get("art", ""))})
+                           if v and (x != "art" or not t.get("art") or youtube_art(t.get("art", "")))})
         title, artist = t.get("title", ""), t.get("artist", "")
         want_len = ((meta.get("card_ms") if by_name else 0) or t.get("ms") or 0) / 1000.0
         # Apple's length too, where it differs: a length heard from an earlier upload reaches the
@@ -2258,6 +2390,16 @@ class Resolver(QObject):
             except Exception:                                # noqa: BLE001
                 pass
             steps["spotify"] = round(time.monotonic() - t0, 2)
+        if single_f is not None:
+            try:                             # a song played now does not wait: it shows on the next play
+                got_s = single_f.result(timeout=0 if urgent else self.SP_GRACE)
+            except Exception:                                # noqa: BLE001
+                got_s = None
+            if got_s is not None:
+                meta = dict(meta, single=got_s, single_v=SINGLE_V)
+                self._warm(got_s)
+            else:
+                single_f.add_done_callback(lambda f, k=k: self._single_late(k, f))
         with self._lock:
             mine = self.ids.setdefault(k, {})
             if saved.get("yt"):
@@ -2281,6 +2423,27 @@ class Resolver(QObject):
                     "meta": meta}
         return {"url": url, "expires": exp, "len": length, "yt": saved.get("yt", ""), "spotify": spot,
                 "meta": meta}
+
+    def _single_late(self, k: str, f) -> None:
+        """A single's cover that came after the song started: kept for its next play."""
+        try:
+            got = f.result()
+        except Exception:                                    # noqa: BLE001
+            return
+        if got is None:
+            return
+        with self._lock:
+            m = (self.ids.get(k) or {}).get("meta")
+            if m is None or m.get("single_v") == SINGLE_V:
+                return
+            m["single"], m["single_v"] = got, SINGLE_V
+        self._save()
+        self._warm(got)
+
+    def _warm(self, url: str) -> None:
+        """A single cover downloaded before it is shown: the Cover Art Archive answers in ~2s."""
+        if url and self.warm is not None:
+            self._sp.submit(self.warm, url)
 
     def _save(self) -> None:
         try:

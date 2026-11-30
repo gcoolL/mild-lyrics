@@ -2436,9 +2436,11 @@ def lone_adlibs(lines: list[dict]) -> list[dict]:
 _FOCUS: dict = {}
 
 
-def focus_index(lines: list[dict], pos: float, lead: float = 0.0) -> int:
+def focus_index(lines: list[dict], pos: float, lead: float = 0.0,
+                at_start: bool = False) -> int:
     """The line the view should sit on at `pos`: it moves down only when the
-    line is done or outlasted; ad-libs carry it; `lead` steps early."""
+    line is done or outlasted (or, `at_start`, once the next one begins);
+    ad-libs carry it; `lead` steps early."""
     held = _FOCUS.get("lines")
     if held is lines and _FOCUS["n"] == len(lines):
         real, opened = _FOCUS["real"], _FOCUS["opened"]
@@ -2460,7 +2462,8 @@ def focus_index(lines: list[dict], pos: float, lead: float = 0.0) -> int:
     # later one (each test only turns true as pos grows), so it picks up
     # where it stopped: a 3000-line file was walked from the top each frame.
     at = 0
-    hint = _FOCUS.get(lead)
+    key = (lead, at_start)
+    hint = _FOCUS.get(key)
     if hint is not None and hint[0] <= pos:
         at = hint[1]
     while at + 1 < len(real):
@@ -2469,12 +2472,13 @@ def focus_index(lines: list[dict], pos: float, lead: float = 0.0) -> int:
         if then["start"] > pos:
             early = lead > 0.0 and then["start"] - pos <= lead
             adlib = opened.get(then.get("group"))
-            if not (done and (early or (adlib is not None and adlib <= pos))):
+            if not ((early and (done or at_start))
+                    or (done and adlib is not None and adlib <= pos)):
                 break
-        elif not (done or _outlasts(here, then)):
+        elif not (at_start or done or _outlasts(here, then)):
             break
         at += 1
-    _FOCUS[lead] = (pos, at)
+    _FOCUS[key] = (pos, at)
     return real[at]
 
 

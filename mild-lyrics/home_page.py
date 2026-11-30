@@ -11,7 +11,7 @@ import re
 import threading
 import time
 
-from PyQt6.QtCore import QObject, QPoint, QPointF, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QObject, QPoint, QPointF, QRect, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QGuiApplication, QLinearGradient, QPainter,
                          QPainterPath, QPen, QPixmap, QRadialGradient)
 from PyQt6.QtWidgets import QApplication, QWidget
@@ -62,6 +62,7 @@ DEFAULTS = {
     "home_offline": "auto",             # Home.offline: auto follows the connection check
     "home_keep": HS.DEFAULT,            # heard_store's cap: streamed songs kept once heard
     "home_level": False,                # LocalPlayer.level: loud songs turned down to one level
+    "home_cover": "single",             # LocalPlayer.cover: a streamed song's single cover, or its album's
     "home_seek_wave": True,             # the seek bar as the song's waveform (seek_wave), for songs on disk
     "home_guests": "ask",               # listen along: off, ask or add a listener's suggested song
     "home_fade": "off", "home_gapless": False,     # LocalPlayer.fade_s / .gapless
@@ -75,6 +76,7 @@ DEFAULTS = {
     "home_mini_box": "",                # "x,y,w,h": where the mini player was last moved and sized to
 }
 KEEP = HS.SIZES
+COVERS = ("single", "album")
 FADES = ["off", "smart", "2 s", "4 s", "6 s", "8 s", "12 s"]
 PLAY_IN = ["auto", "Spotify", "Mild Lyrics"]
 OFFLINE = ["auto", "on", "off"]
@@ -143,6 +145,8 @@ def clean(values: dict) -> dict:
         out["home_overlay_size"] = 1.0
     if out["home_offline"] not in OFFLINE:
         out["home_offline"] = "auto"
+    if out["home_cover"] not in COVERS:
+        out["home_cover"] = "single"
     if out["home_keep"] not in KEEP:
         out["home_keep"] = HS.DEFAULT
     if out["home_main"] not in MAIN_PLAYERS:
@@ -225,6 +229,8 @@ class Home(Pages):
         self.player.ident = self.ident
         self.player.changed.connect(v.update)
         self.player.changed.connect(v.ahead_soon)
+        self._mended = None
+        self.player.changed.connect(self.mend_saved)
         self.player.resolver = self.resolver
         self.resolver.log = self.player._note       # "resolve" rows: how long each step took
         self.player.store = HS.Store(v.cache_dir() / "heard")
@@ -254,6 +260,7 @@ class Home(Pages):
         self._smooth_soon = QTimer(singleShot=True, interval=400)
         self._smooth_soon.timeout.connect(self.auto_smooth)
         self.loud.done.connect(self._smooth_soon.start)
+        self.player.cover = lambda: self.v.home_cover
         self.player.level = lambda t: self.loud.get(t) if self.v.home_level else None
         self.player.can_blend = lambda: not self.v.listen.binds()   # a room has one clock
         self.set_blend()
@@ -268,6 +275,7 @@ class Home(Pages):
         self.auto_counted: set[str] = set()     # songs whose skip already counted under this anchor
         self.src_tally: dict[str, list[int]] = {}   # list (_src) -> [skips, heard] under this anchor
         self._auto_lists: dict[str, float] = {}     # the last fill's lists and weights, for follow.log
+        self._auto_spare: list[str] = []            # ...and the left-out lists it fell back on
         self._auto_ord = 0                      # autoplay songs numbered as they come, for auto_smooth
         self.net = SS.NetCheck()
         self.net.done.connect(self.on_net)
@@ -570,6 +578,18 @@ class Home(Pages):
             return
         self.words[key] = got
         self.v.update()
+
+    def mend_saved(self) -> None:
+        """The playing song's catalogue cover, onto liked and playlist copies saved with YouTube's."""
+        t = self.player.current
+        if not t:
+            return
+        was = (LIB.song_key(t), t.get("art", ""))
+        if was == self._mended:
+            return
+        self._mended = was
+        if self.library.mend(t, SS.youtube_art):
+            self.v.update()
 
     def on_local(self) -> None:
         if self.ident.on:
@@ -875,7 +895,7 @@ class Home(Pages):
         for t in got:
             by[t.get("_src", "")] = by.get(t.get("_src", ""), 0) + 1
         self._auto_note("autoplay-fill", anchor=akey, rebuild=bool(self.auto_rebuild), ahead=ahead,
-                        got=len(got), by=by, lists=self._auto_lists,
+                        got=len(got), by=by, lists=self._auto_lists, spare=self._auto_spare,
                         tally={k: v for k, v in self.src_tally.items() if any(v)})
         if self.auto_rebuild:
             self.auto_rebuild = False
@@ -990,12 +1010,14 @@ class Home(Pages):
         leaves out what `drop` says); related artists' top songs only when those are too few.
         Each song carries `_hop`: 1 from the first seed's lists, 2 from a later seed's, and `_src`:
         the list it came from. Skips of a list's songs past those heard through halve its weight
-        (AP.SRC_HALF) and leave it out at AP.SRC_OUT: the skips say which radio was off."""
+        (AP.SRC_HALF) and leave it out at AP.SRC_OUT: the skips say which radio was off. Left-out
+        lists come back as spares only when the rest cannot fill a run, so skipping never ends it."""
         if seeds is None:
             anchor, heard = self.auto_seeds()
             seeds = [anchor] + heard if anchor else []
         lists, weights, names, state = [], [], [], {"waiting": False, "failed": False}
-        self._auto_lists = {}
+        spare: list[tuple[list, float, str]] = []      # lists left out at AP.SRC_OUT
+        self._auto_lists, self._auto_spare = {}, []
 
         def need(src, key: str, ask):
             got = src.get(key)
@@ -1017,6 +1039,8 @@ class Home(Pages):
                 weights.append(w)
                 names.append(name)
                 return len(lists) - 1
+            if tracks:
+                spare.append((tracks, w, name))
             return None
 
         own = None                                      # where the anchor's YouTube Music radio is in lists
@@ -1064,7 +1088,13 @@ class Home(Pages):
                         rg = self.dz.get("artist:" + ru) or need(self.dz, "top:" + ru, lambda: self.dz.top(ru))
                         if rg is not None:
                             add((rg.get("tracks") or [])[:4], 0.25, "dz-top:" + ru)
-        return AP.fuse(lists, weights, drop=drop, names=names), state["waiting"], state["failed"]
+        out = AP.fuse(lists, weights, drop=drop, names=names)
+        if spare and len(out) < AP.AHEAD and not state["waiting"]:
+            # every list soured: their songs not yet played carry on after the live ones (2026-11-29)
+            self._auto_spare = [n for _t, _w, n in spare]
+            out = AP.fuse(lists + [t for t, _w, _n in spare], weights + [w for _t, w, _n in spare],
+                          drop=drop, names=names + self._auto_spare)
+        return out, state["waiting"], state["failed"]
 
     def dz_artist_of(self, t: dict) -> tuple[dict | None, bool, bool]:
         """(Deezer artist, still asking, an ask failed) for a song: the first of its credited
@@ -3628,6 +3658,7 @@ class MiniWindow(QWidget):
         self.pressed = None
         self._script = None                 # KWin's placing script (Wayland), unloaded on the next one
         self._settle = QTimer(self, singleShot=True, interval=400, timeout=self._landed)
+        self._placed = False                # the saved spot put back once the window is on its screen
         box = self.saved_box()
         if box is not None:
             x, y, w, h = box
@@ -3641,35 +3672,57 @@ class MiniWindow(QWidget):
         self.timer.start()
 
     # ------------------------------------------------------------ where
-    def saved_box(self):
-        """(x, y, w, h) from home_mini_box, x and y None when that spot is on no screen now; or None."""
+    def stored_box(self):
+        """(x, y, w, h) as written, x and y None when only a size is known; or None."""
         try:
-            x, y, w, h = (int(float(n)) for n in str(self.home.v.home_mini_box or "").split(","))
+            x, y, w, h = (str(n).strip() for n in str(self.home.v.home_mini_box or "").split(","))
+            w, h = max(300, int(float(w))), max(150, int(float(h)))
+            if not x or not y:
+                return None, None, w, h
+            return int(float(x)), int(float(y)), w, h
         except (TypeError, ValueError):
             return None
-        w, h = max(300, w), max(150, h)
+
+    def saved_box(self):
+        """stored_box, x and y None when that spot is on no screen now."""
+        box = self.stored_box()
+        if box is None or box[0] is None:
+            return box
+        x, y, w, h = box
         if QGuiApplication.screenAt(QPoint(x + w // 2, y + h // 2)) is None:
             return None, None, w, h
-        return x, y, w, h
+        return box
 
-    def remember(self, x: float, y: float, w: float, h: float) -> None:
-        self.home.v.home_mini_box = f"{int(x)},{int(y)},{int(w)},{int(h)}"     # autosave writes it
+    def remember(self, x, y, w: float, h: float) -> None:
+        """x and y None: a size alone (",,w,h"), for Wayland without KWin's reports."""
+        at = "," if x is None or y is None else f"{int(x)},{int(y)}"
+        self.home.v.home_mini_box = f"{at},{int(w)},{int(h)}"      # autosave writes it
 
     def moved(self, x: float, y: float, w: float, h: float) -> None:
         """KWin's word that a hand move or resize ended (Wayland)."""
         self.remember(x, y, w, h)
 
     def _landed(self) -> None:
-        if not self.isVisible():
+        if self.isMinimized():
             return
-        if DS.wayland():                    # no position of its own here: keep the saved one, new size
-            box = self.saved_box()
-            if box is None or box[0] is None:
-                return
-            self.remember(box[0], box[1], self.width(), self.height())
+        if DS.wayland():                    # no position of its own here: keep the stored one, new size
+            box = self.stored_box()
+            x, y = (box[0], box[1]) if box is not None else (None, None)
+            self.remember(x, y, self.width(), self.height())
             return
         g = self.geometry()
         self.remember(g.x(), g.y(), g.width(), g.height())
+
+    def _put_back(self) -> None:
+        """Once shown: the saved box again, where the system placed it elsewhere (another
+        screen's scale applied to it on Windows, a window manager's own placement)."""
+        self._placed = True
+        box = self.saved_box()
+        if box is None or box[0] is None or not self.isVisible():
+            return
+        if self.geometry() != QRect(*box):
+            self.setGeometry(*box)
+        self._settle.stop()                 # the system's spot is not a hand move
 
     def _kwin(self) -> None:
         """KWin puts it back where it was as the surface appears (a 0 size: listen for hand moves only)."""
@@ -3679,12 +3732,12 @@ class MiniWindow(QWidget):
                                      old=self._script, path="/mini", strip=False, early=True)
 
     def moveEvent(self, ev) -> None:                         # noqa: N802
-        if self.isVisible():
+        if self.isVisible() and self._placed:
             self._settle.start()
         super().moveEvent(ev)
 
     def resizeEvent(self, ev) -> None:                       # noqa: N802
-        if self.isVisible():
+        if self.isVisible() and self._placed:
             self._settle.start()
         super().resizeEvent(ev)
 
@@ -3692,12 +3745,17 @@ class MiniWindow(QWidget):
         # Sent before the surface maps: KWin's script is in place for the window it adds, no jump.
         if DS.wayland() and not ev.spontaneous():
             self._kwin()
+            self._placed = True
+        elif not self._placed:
+            QTimer.singleShot(250, self._put_back)
         self.timer.start()
         super().showEvent(ev)
 
     def hideEvent(self, ev) -> None:                         # noqa: N802
         self.timer.stop()                   # hidden in the tray: no refresh-rate wakeups
-        self._settle.stop()
+        if self._settle.isActive():         # a move just before the hide is kept
+            self._settle.stop()
+            self._landed()
         super().hideEvent(ev)
 
     def paintEvent(self, _ev) -> None:                       # noqa: N802

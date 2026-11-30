@@ -326,6 +326,7 @@ class LocalPlayer(QObject):
         self.ident = None           # local_identify.Identifier: which released song a file is
         self.store = None           # heard_store.Store: streamed songs kept once heard (the home page holds it)
         self.keep_cap = None        # () -> bytes the store may hold
+        self.cover = lambda: "single"   # the Cover art setting: "single" or "album" (the home page holds it)
         self.level = None           # (track) -> its loudness in dB or None: evens out volume (the home page holds it)
         self._cut = 0.0             # dB this song is turned down by (0 or less)
         self._cut_at = _mono()      # when the cut was last looked at
@@ -672,6 +673,20 @@ class LocalPlayer(QObject):
                 "idx": self.idx, "pos": round(max(0.0, pos), 2), "len": length,
                 "shuffle": self.shuffle, "repeat": self.repeat, "active": self.active, "at": time.time()}
 
+    def hush(self) -> None:
+        """Silence and pause every player at once on quit, unheard by the rest of the app:
+        the shutdown after the window closes took seconds with the song still playing."""
+        from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
+        with self._lock:
+            pos, at, on, length = self._snap
+            if on:
+                self._snap = (pos + _mono() - at, _mono(), False, length)   # saved where it went quiet
+        for out in self.findChildren(QAudioOutput):
+            out.setMuted(True)
+        for pl in self.findChildren(QMediaPlayer):
+            pl.blockSignals(True)
+            pl.pause()
+
     def save(self, path) -> None:
         st = self.state()
         try:
@@ -858,7 +873,7 @@ class LocalPlayer(QObject):
                 self.changed.emit()
                 return
             if got is not None:
-                self._take(t, got)
+                self._take(t, got, self.cover() == "single")
             self._resume_src = already or (QUrl.fromLocalFile(kept) if kept else QUrl(SR.wrap(got["url"])))
         elif t.get("lan"):
             # A paired device's own file, served from it on this network (connect.py).
@@ -1289,13 +1304,31 @@ class LocalPlayer(QObject):
         self._apply_gain()
 
     @staticmethod
-    def _take(t: dict, got: dict) -> None:
-        """A resolution's Spotify id and Apple's fuller name and credits, onto the track."""
+    def _take(t: dict, got: dict, single: bool = True) -> None:
+        """A resolution's Spotify id and Apple's fuller name and credits, onto the track;
+        the single's cover over the album's when `single` (the Cover art setting)."""
+        import stream_source as SS
         t["spotify"] = got.get("spotify") or t.get("spotify", "")
-        for x, v in (got.get("meta") or {}).items():
-            # a YouTube pick's thumbnail is a video frame cropped square: the release's cover beats it
-            if v and (x != "art" or not t.get("art") or "ytimg.com/" in t.get("art", "")):
+        meta = got.get("meta") or {}
+        for x, v in meta.items():
+            # YouTube's art is a video frame or some copy's cover (maybe a compilation's): the release's beats it
+            if v and x not in ("art", "single"):
                 t[x] = v
+        if single and meta.get("single"):
+            t["art"], t["art_single"] = meta["single"], True
+        elif meta.get("art") and (not t.get("art") or SS.youtube_art(t.get("art", "")) or t.get("art_single")):
+            t["art"] = meta["art"]
+            t.pop("art_single", None)
+
+    def recover(self) -> None:
+        """The Cover art setting changed: the playing song's cover picked again from what is kept."""
+        t = self.current
+        if not t or not t.get("stream") or self.resolver is None:
+            return
+        kept = (self.resolver.ids.get(self.resolver.key(t)) or {}).get("meta") or {}
+        if kept:
+            self._take(t, {"spotify": t.get("spotify", ""), "meta": kept}, self.cover() == "single")
+            self.changed.emit()
 
     AHEAD_MIN, AHEAD_MAX = 3, 10
     QUICK = 10.0         # a skip within this long of the song changing continues a run of skips
@@ -1579,6 +1612,8 @@ class LocalPlayer(QObject):
                     self._snap = (to, now, self._snap[2], self._snap[3])
                 return
             self._blend_drop("a seek")
+            if self._to_kept(to, now):
+                return
             self._seek = [to, now, None]
             with self._lock:
                 self._snap = (to, now, self._snap[2], self._snap[3])
@@ -1596,6 +1631,28 @@ class LocalPlayer(QObject):
             self._sing_apply()
             self._sing_want()
 
+    def _to_kept(self, to: float, now: float) -> bool:
+        """A seek in a stream already kept whole goes onto the file: a new request upstream
+        held each stream seek 0.4-0.7 s (11-30), a file's are tens of ms."""
+        t = self.current
+        if (t is None or not t.get("stream") or self.sing_on or self.cast is not None
+                or self.player.source().isLocalFile()):
+            return False
+        kept = self._heard_file(t)[0]
+        if not kept:
+            return False
+        on = self._snap[2]
+        self._note("local-to-kept", to=round(to, 3))
+        self._resume_src = QUrl.fromLocalFile(kept)
+        with self._lock:
+            self._resume_at = to                # _status seeks there once the file is loaded
+            self._snap = (to, now, on, self._snap[3])
+        self.player.setSource(self._resume_src)
+        self.player.play() if on else self.player.pause()
+        self._tick.start()
+        self._sample()
+        return True
+
     def _sample(self) -> None:
         if self.player is None:
             return
@@ -1604,6 +1661,13 @@ class LocalPlayer(QObject):
         was_on = self._snap[2]
         if on:
             self._paused_at = None
+            if not self._tick.isActive():      # a Qt stop then play with no load: the clock would hold
+                self._tick.start()
+                if not was_on:
+                    self._moved_at = _mono()
+                elif _mono() - self._snap[1] > 1.0:
+                    self._note("local-tick-back", gap=round(_mono() - self._snap[1], 3),
+                               st=self.player.mediaStatus().name)
         elif self._snap[2] and self._paused_at is None:
             self._paused_at = _mono()
         pos, length = self.player.position() / 1000.0, self.player.duration() / 1000.0
@@ -1701,6 +1765,7 @@ class LocalPlayer(QObject):
                          "artists": [a.get("name", "") for a in t.get("artists") or [] if isinstance(a, dict)],
                          "album": t.get("album", ""), "album_artist": "",
                          "art": t.get("art", ""), "length": length or t.get("ms", 0) / 1000.0,
+                         "art_single": bool(t.get("art_single")),   # a single's cover: its animation is the single's too
                          "path": t.get("path", ""),
                          # the YouTube upload the audio is: its captions put the lyrics on its clock
                          # the pick, not the live link: a kept file or an old link has none
