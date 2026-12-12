@@ -6274,13 +6274,13 @@ JS_PLAY_ID = """(async () => {
 
 MOTION_DIR = INDEX.parent / "motion"
 MOTION_FPS = 30
-MOTION_SECS = 35.0
+MOTION_SECS = 60.0              # a cap: a loop cut short jumps at its seam
 MOTION_PX = 720
 MOTION_BUDGET = 192 << 20
 MOTION_SLICE_MS = 4.0
 MOTION_MEMO = MOTION_DIR / "known.json"
 MOTION_MISS_TTL = 30 * 86400
-MOTION_MISS_SINCE = 1795812000   # misses before compilations matched (2026-11-27) retry
+MOTION_MISS_SINCE = 1797089764   # misses before H.264 was preferred (2026-12-12) retry
 AMP_VIDEO = re.compile(r"<amp-ambient-video[^>]+src=\"([^\"]+\.m3u8)\"")
 HLS_VARIANT = re.compile(r"^#EXT-X-STREAM-INF:.*?RESOLUTION=(\d+)x(\d+)", re.M)
 APPLE_UA = LS.APPLE_UA
@@ -6288,14 +6288,15 @@ _apple_get = LS._plain_page
 
 
 def best_variant(master_url: str) -> str:
-    """The highest-resolution rendition in an HLS master playlist, so ffmpeg is
-    handed one stream."""
+    """The highest-resolution H.264 rendition in an HLS master playlist, so
+    ffmpeg is handed one stream: Apple's largest are HEVC, which some builds
+    (Fedora's ffmpeg-free) cannot decode. Any codec if there is no H.264."""
     try:
         text = _apple_get(master_url)
     except Exception:
         return master_url
     lines = text.splitlines()
-    best, best_url = 0, ""
+    best, best_url = (False, 0), ""
     for i, line in enumerate(lines):
         m = HLS_VARIANT.match(line)
         if not m:
@@ -6303,11 +6304,28 @@ def best_variant(master_url: str) -> str:
         for nxt in lines[i + 1:i + 4]:
             nxt = nxt.strip()
             if nxt and not nxt.startswith("#"):
-                if int(m.group(1)) > best:
-                    best, best_url = int(m.group(1)), urllib.parse.urljoin(
-                        master_url, nxt)
+                rank = ("avc1" in line, int(m.group(1)))
+                if rank > best:
+                    best, best_url = rank, urllib.parse.urljoin(master_url, nxt)
                 break
     return best_url or master_url
+
+
+def whole_file(media_url: str) -> str:
+    """The one file behind a media playlist whose segments are all byte ranges
+    of it, or the playlist's own url. Read through the playlist, ffmpeg can
+    stop after the first segment."""
+    try:
+        text = _apple_get(media_url)
+    except Exception:
+        return media_url
+    init = re.search(r'^#EXT-X-MAP:URI="([^"]+)"', text, re.M)
+    lines = [ln.strip() for ln in text.splitlines()]
+    parts = [ln for ln in lines if ln and not ln.startswith("#")]
+    ranged = sum(ln.startswith("#EXT-X-BYTERANGE:") for ln in lines)
+    if not init or not parts or ranged != len(parts) or set(parts) != {init[1]}:
+        return media_url
+    return urllib.parse.urljoin(media_url, init[1])
 
 
 def _akey(s: str) -> str:
@@ -6446,6 +6464,12 @@ class Thinned(list):
     and the palette are drawn from."""
     step = 1
     middle = None
+
+
+def frame_files(out: pathlib.Path) -> list:
+    """The decoded frames in playing order: by number, as ffmpeg's %03d runs
+    on past 999 and as text f_1000 sorts before f_101."""
+    return sorted(out.glob("f_*.jpg"), key=lambda p: int(p.stem[2:]))
 
 
 class MotionArt(QObject):
@@ -6599,7 +6623,7 @@ class MotionArt(QObject):
         # decode does not slow the window's paints.
         cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error",
                "-threads", "2", "-filter_threads", "1",
-               "-user_agent", APPLE_UA, "-i", best_variant(url),
+               "-user_agent", APPLE_UA, "-i", whole_file(best_variant(url)),
                "-t", str(MOTION_SECS),
                "-vf", f"fps={MOTION_FPS},scale={MOTION_PX}:-1",
                "-q:v", "2",
@@ -6615,7 +6639,7 @@ class MotionArt(QObject):
             return []
         except Exception:
             return []
-        return sorted(out.glob("f_*.jpg"))
+        return frame_files(out)
 
     def _frames(self, key: str, artist: str, album: str, title: str = "",
                 cap: int = MOTION_PX, stream: bool = False):
@@ -6623,7 +6647,7 @@ class MotionArt(QObject):
         each at most `cap` wide; a MotionStream over the files where
         `stream`."""
         out = self._dir(key)
-        have = sorted(out.glob("f_*.jpg")) if out.is_dir() else []
+        have = frame_files(out) if out.is_dir() else []
         if not have:
             memo = self._memo().get(key) or {}
             at = float(memo.get("at") or 0)
@@ -6635,7 +6659,8 @@ class MotionArt(QObject):
             if not have:
                 url = motion_url(artist, album, title)
                 have = self._decode(url, out) if url else []
-            self._remember(key, url if have else "", artist, album)
+            # a url that would not decode is kept: it is not a missing cover
+            self._remember(key, url, artist, album)
         if not have:
             return []
         # The look (wall, palette) comes off the middle frame at full size,
@@ -6643,13 +6668,13 @@ class MotionArt(QObject):
         middle = QImage()
         if not middle.load(str(have[len(have) // 2])) or middle.isNull():
             middle = None
-        if stream:
-            return MS.MotionStream(have, cap, middle)
+        # Too long to hold whole: streamed at full rate, not thinned to fit
+        # (a 35 s loop on a 1440p screen played at 3 fps).
         fits = max(1, MOTION_BUDGET // max(1, cap * cap * 4))
-        step = max(1, -(-len(have) // fits))
+        if stream or len(have) > fits:
+            return MS.MotionStream(have, cap, middle)
         imgs = Thinned()
-        imgs.step = step
-        for path in have[::step]:
+        for path in have:
             img = MS.decode(path, cap)
             if img is not None:
                 imgs.append(img)
