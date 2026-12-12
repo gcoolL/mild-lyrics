@@ -467,7 +467,7 @@ DEFAULTS = {
     "middle_scroll": False,
     "duet_colour": "white", "motion_art": False, "art_halo": False, "font": "",
     "font_where": "everywhere",
-    "true_black": False, "music_video": False, "mv_players": "Mild Lyrics", "viz_on_video": False, "mv_speed": 2.0, "mv_cuts": "flash",
+    "true_black": False, "vignette": True, "music_video": False, "mv_players": "Mild Lyrics", "viz_on_video": False, "mv_speed": 2.0, "mv_cuts": "flash",
     "glow_tint": "word", "power_save": "auto", "battery_fps": 60,
     "battery_below": 100, "battery_unfocused": 20, "battery_ahead": 1,
     "battery_blur": True, "battery_motion": False, "battery_viz": False,
@@ -619,6 +619,7 @@ MENU_SECTIONS = [
         ("Visualiser dim",    "viz_dim",      "num",    (0.0, 1.0, 0.05, "{:.2f}")),
         ("Background dim",    "bg_dim",       "num",    (0.0, 1.0, 0.05, "{:.2f}")),
         ("True black",        "true_black",   "bool",   None),
+        ("Vignette",          "vignette",     "bool",   None),
         ("Music video",       "music_video",  "bool",   None),
         ("Video players",     "mv_players",   "choice", MV.PLAYERS),
         ("Visualiser over video", "viz_on_video", "bool", None),
@@ -884,6 +885,7 @@ DRAWER_WHEN = {
     "home_chart": lambda w: w.home_shelf_charts,
     "backdrop": lambda w: w.bg_mode in CLEAR_MODES,
     "true_black": lambda w: w.bg_mode not in CLEAR_MODES,
+    "vignette": lambda w: w.bg_mode not in CLEAR_MODES,
     "music_video": lambda w: w.bg_mode not in CLEAR_MODES,
     "viz_on_video": lambda w: w.music_video and w.bg_mode not in CLEAR_MODES,
     "mv_players": lambda w: w.music_video and w.bg_mode not in CLEAR_MODES,
@@ -924,7 +926,7 @@ _SAVING = "shows when Power saving is not Off"
 DRAWER_WHY = {
     "home_chart": "shows with the Top songs shelf on",
     "backdrop": "shows with a Clear or Framed background",
-    "true_black": _NOT_CLEAR, "music_video": _NOT_CLEAR,
+    "true_black": _NOT_CLEAR, "vignette": _NOT_CLEAR, "music_video": _NOT_CLEAR,
     **{k: _MV_ON for k in ("viz_on_video", "mv_players", "mv_speed", "mv_cuts")},
     **{k: "shows with a Mesh background"
        for k in ("mesh_style", "mesh_tint", "mesh_spread", "mesh_colours")},
@@ -957,6 +959,7 @@ SEARCH_ALSO = {"gpu": "cpu graphics opengl hardware acceleration",
                "frame_ahead": "gpu cpu",
                "vblank": "vsync vertical blank stutter pacing timer windows",
                "memory": "ram low more cache animated cover",
+               "vignette": "dark darken edges corners top bottom shadow gradient fade",
                "discord": "rich presence status activity profile",
                "listen_share": "listen along together party friends invite",
                "listen_join": "listen along together party friends invite",
@@ -1087,7 +1090,7 @@ DRAWER_PAGES = [
                         "hide_gaps", ("rest", "Motion")]),
     ("Look", "Background", [("h", "Wall"), "bg_mode", "backdrop", "mesh_style", "mesh_tint",
                             "mesh_spread", "mesh_colours", *KAWARP_KEYS, "bg_dim",
-                            "true_black", "bg_motion", "bg_fade",
+                            "true_black", "vignette", "bg_motion", "bg_fade",
                             ("h", "Music video"), "music_video", "mv_players", "mv_speed",
                             "mv_cuts", "viz_on_video",
                             ("h", "Visualiser"), "viz_mode", "viz", "viz_dim", "art_halo",
@@ -9331,11 +9334,12 @@ class LyricsView(QWidget):
         self.mesh_colours = int(args.mesh_colours)
         (self.kawarp_blur, self.kawarp_warp, self.kawarp_saturation,
          self.kawarp_scale) = KW.look(args.kawarp_blur, args.kawarp_warp,
-                                      args.kawarp_saturation, args.kawarp_scale)
+                                      args.kawarp_saturation, args.kawarp_scale)[:4]
         self.viz = args.viz
         self.viz_mode = args.viz_mode
         self.bg_dim = args.bg_dim
         self.true_black = bool(args.true_black)
+        self.vignette = getattr(args, "vignette", None) is not False
         # the song's music video as the wall when it has one, over whatever Background is
         self.music_video = bool(args.music_video)
         self.mv_players = args.mv_players if args.mv_players in MV.PLAYERS else MV.PLAYERS[0]
@@ -16084,12 +16088,14 @@ class LyricsView(QWidget):
 
     def _paint_fade(self, p: QPainter) -> None:
         """Wear the vignette, drawing only its two bands."""
+        clear = self.clear_bg()
+        if not self.vignette and not clear:      # in clear mode it is what fades the lines out
+            return
         pm = self.fade_layer()
         k = pm.devicePixelRatio()
         W, H = self.width(), round(pm.height() / k)
         top = min(H, math.ceil(H * 0.26) + 2)
         low = max(top, math.floor(H * 0.74) - 2)
-        clear = self.clear_bg()
         if clear:
             p.setCompositionMode(
                 QPainter.CompositionMode.CompositionMode_DestinationIn)
@@ -16403,7 +16409,7 @@ class LyricsView(QWidget):
     def kawarp_look(self) -> tuple:
         """The Kawarp rows as kawarp.look takes them, clamped."""
         return KW.look(self.kawarp_blur, self.kawarp_warp,
-                       self.kawarp_saturation, self.kawarp_scale)
+                       self.kawarp_saturation, self.kawarp_scale, self.vignette)
 
     def _paint_kawarp(self, p, W: int, H: int, t: float) -> bool:
         """Background ▸ kawarp: the cover warped like a fluid, built a period
@@ -25999,6 +26005,7 @@ class LyricsView(QWidget):
                 "motion_art": bool(self.motion_art),
                 "art_halo": bool(self.art_halo),
                 "true_black": bool(self.true_black),
+                "vignette": bool(self.vignette),
                 "music_video": bool(self.music_video),
                 "mv_players": self.mv_players,
                 "viz_on_video": bool(self.viz_on_video),
@@ -27034,6 +27041,9 @@ def main() -> None:
                     help="let the wall reach pure black where the cover is black: "
                          "no blue-black ink under it, no wash on a black cover "
                          "(default off)")
+    ap.add_argument("--vignette", action=argparse.BooleanOptionalAction, default=None,
+                    help="darken the top and bottom of the window, and a Kawarp wall's "
+                         "corners (default on)")
     ap.add_argument("--music-video", action=argparse.BooleanOptionalAction, default=None,
                     help="show the song's music video as the background when it has one; the "
                          "chosen background otherwise (default off)")
