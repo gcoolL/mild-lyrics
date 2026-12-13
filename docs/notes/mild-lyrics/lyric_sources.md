@@ -2,6 +2,40 @@
 
 Comments lifted out of `mild-lyrics/lyric_sources.py`. Docstrings stayed in the code, and so did tool directives (`noqa`, `pragma`, the shebang).
 
+## 2026-12-12 — Spicy Lyrics only through the relay
+
+Only apps approved on the developer platform get keys now, and copies of a
+key are not allowed, so there is no key here any more: not shipped, not set by
+the user (`SPICY_LYRICS_KEY`, `spicy-key.txt` and the `key` command are gone;
+`SPICY_KEY_FILE` stays only so Settings can forget an old file). Every Spicy
+request goes through the relay instead:
+
+- `SPICY_RELAY_DECISION` answers 428 with an ALTCHA scrypt challenge,
+  `_altcha_solve` finds its counter (about 2-3 s, stdlib only) and the resend
+  gets a relay host and a pass. The pass is bound to this address, this
+  HTTP stack and `mildlyrics-version`, and lasts an hour; it is used for
+  `SPICY_RELAY_KEEP` (55 min) so it is never sent in its last minutes.
+- The pass is kept in `SPICY_RELAY_PASS` in the cache folder, like the
+  Spotify session, so a restart within the hour does not solve again.
+  `spicy_warm` gets one on a thread at start, so the first song does not
+  wait on the challenge.
+- A valid pass is read without the lock; the lock is only held while a new
+  one is decided, so a solve never stalls lookups that already have one.
+- A 409 `relay_redecide` (the address or network changed) replaces the pass
+  once. The retry names the refused pass, so lookups that hit it together
+  share one new decision instead of each making their own.
+- A refused decision holds off deciding for its Retry-After (60 s when it
+  gave none), and every lookup until then gets the same error without asking;
+  the decision counts every request per address. A 429 on the solved resend
+  is waited out (up to 30 s) and the same answer sent again: the limit
+  answered before the server saw it, so it is still unspent.
+- A new pass refused too means something does not match between the decision
+  and the relay; deciding again would loop, so deciding is held off for
+  `SPICY_RELAY_STUCK` (5 min).
+- `_altcha_solve` refuses a malformed challenge and one asking for more than
+  scrypt N=65536, r=32, p=4, as SpicyError("relay_work"), and gives up after
+  `SPICY_RELAY_SOLVE_FOR` (120 s).
+
 ## 2026-11-19 — a three-way blend named for a donor that lent nothing; look-alike letters; QQ untimed
 
 On Foreigner (LEDGER), "Apple+NetEase+Kugou" was listed word-by-word even though NetEase has nothing. Its only pressing (550772034, LEDGER EP) is `uncollected`, with no lrc or yrc, and the cloudsearch API lists no other pressing. `_blend` put the filler's borrowed lines into the lead donor's list, and the start and end checks then credited them to "qq" (the lead donor) rather than "spare". The blend's `_via` named NetEase for Kugou's words. Those checks now credit "spare" for borrowed lines. `_blended` also drops a three-way whose words did not come from both donors (`_both_used`), because that is just the two-way blend under the wrong name.
@@ -628,17 +662,6 @@ Docstrings shortened in `mild-lyrics/lyric_sources.py` on 2026-10-25. The full t
 > `code` is the service's own machine-readable error where it gave one
 > ("lyrics_not_found", "rate_limited", "key_revoked", ...), `status` the
 > HTTP status, and `after` the seconds it asked to be left alone for.
-
-### `set_spicy_key`
-
-**line 1008** — from the docstring, `def set_spicy_key(value: str) -> pathlib.Path:`
-
-> Keep a key for next time, readable only by its owner.
->
-> In the config directory rather than this tree: a secret key that lands in
-> a working copy is one `git add -A` away from being published, and no
-> permission on the file prevents that. A publishable one belongs in
-> SPICY_SHIPPED_KEY instead, where it ships.
 
 ### `spotify_web_search`
 
@@ -4430,13 +4453,14 @@ Comments lifted out of `mild-lyrics/lyric_sources.py` on 2026-09-26; the line nu
 
 > Every mark that can open a word, the ambiguous " and ' among them.
 
-**line 1008** — before `SPICY_BASE = (os.environ.get("SPICY_LYRICS_API")`
+**line 963** — before `SPICY_RELAY_DECISION = "https://api.spikerko.org/relays/svc/decision"`
 
 > Spicy Lyrics.
 >
 > The source this project was built around, and now an ordinary provider in
-> this file with the other ten: one HTTP request, a key, the same timeout, the
-> same trouble reporting, the same cache rules. It reads by Spotify track id
+> this file with the other ten: asked through the Spicy Lyrics relay (see
+> 2026-12-12 above), the same timeout, the same trouble reporting, the same
+> cache rules. It reads by Spotify track id
 > rather than by title and artist, which is the one thing that makes it
 > different in kind -- and is why it can be asked before the rest and its
 > answer handed to them as the document already in hand; see _walk's lead.
@@ -4455,15 +4479,6 @@ Comments lifted out of `mild-lyrics/lyric_sources.py` on 2026-09-26; the line nu
 > keeps a fetch made today comparable with a snapshot taken last year.
 > "unknown" becomes no source at all, which is what an unattributed document
 > has always looked like downstream -- and what the terms require it be called.
-
-**line 1036** — before `SPICY_SHIPPED_KEY = "sl_pk_2fyQ-sFN0OnWEjG9WmusHHY9vS8Re7zHj3kSbJncHbM"`
-
-> The key that ships. Public by design: a publishable key travels in the
-> program and anyone can read it, which is exactly why a SECRET key must never
-> be put here. This one is issued with the "no Origin header" allowance, which
-> is what a desktop client needs -- nothing here is a browser, so no Origin is
-> ever sent and an allowlist would refuse every request made from here.
-> Verified against the live API on 2026-09-20 with no Origin header sent.
 
 **line 1047** — before `SPICY_DIR = _cache_root() / "spicy"`
 

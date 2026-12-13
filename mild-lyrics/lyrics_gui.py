@@ -9938,6 +9938,8 @@ class LyricsView(QWidget):
         threading.Thread(target=self._watch_device, name="lyrics-output",
                          daemon=True).start()
         threading.Thread(target=LS.sweep, daemon=True).start()
+        if self.src_on("spicy"):
+            threading.Thread(target=LS.spicy_warm, name="spicy-pass", daemon=True).start()
 
         self._ahead_at = 0.0
 

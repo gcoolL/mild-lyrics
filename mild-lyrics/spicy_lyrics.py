@@ -55,7 +55,6 @@ Formats:
           writes into it; nothing else discarded
 
 Usage:
-    ./spicy_lyrics.py key sl_sk_...               # keep a key of your own
     ./spicy_lyrics.py get <trackid>               # any track, plain text
     ./spicy_lyrics.py get                         # whatever Spotify is playing
     ./spicy_lyrics.py get --format elrc           # word-synced (A2)
@@ -70,8 +69,9 @@ Usage:
     ./spicy_lyrics.py watch --split long          # also break up held words
     ./spicy_lyrics.py watch --no-karaoke          # plain line-at-a-time
 
-A key ships with the program, so none of that needs setting up; see
-LS.SPICY_SHIPPED_KEY for what kind of key it has to be and why. Asking what is
+None of that needs a key: Spicy Lyrics is asked through its relay (see
+LS._spicy_relayed), which spends a few seconds on a proof of work about once
+an hour. Asking what is
 playing, and following it, still wants Spotify started with a DevTools port --
 or, on Linux, nothing at all, since the session bus answers the same question:
 
@@ -3022,10 +3022,6 @@ def main() -> None:
 
     sub.add_parser("keys", help="track ids fetched to this machine so far")
 
-    k = sub.add_parser("key", help="keep an API key for next time")
-    k.add_argument("value", nargs="?", help="sl_pk_... or sl_sk_... (omit to "
-                                            "show where the key comes from)")
-
     g = sub.add_parser("get", help="lyrics for a track")
     g.add_argument("track", nargs="?", help="track id (default: currently playing)")
     g.add_argument("--format", choices=["text", "lrc", "elrc", "ttml", "json"], default="text")
@@ -3062,21 +3058,7 @@ def main() -> None:
     cdp = None
     said: set = set()
     try:
-        if a.cmd == "key":
-            if a.value:
-                where = LS.set_spicy_key(a.value)
-                print(f"kept in {where}", file=sys.stderr)
-            got = LS.spicy_key()
-            if not got:
-                sys.exit("no key: set SPICY_LYRICS_KEY, or "
-                         "`spicy_lyrics.py key sl_pk_...`")
-            src = next((n for n in LS.SPICY_KEY_ENV
-                        if (os.environ.get(n) or "").strip()), "")
-            print(f"{got[:8]}… from " + (f"${src}" if src else
-                  (str(LS.SPICY_KEY_FILE) if LS.SPICY_KEY_FILE.exists()
-                   else "SPICY_SHIPPED_KEY")))
-
-        elif a.cmd == "keys":
+        if a.cmd == "keys":
             for k_id in LS.spicy_ids():
                 print(k_id)
 
