@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import pathlib
 import re
 import shutil
@@ -20,8 +21,14 @@ import frame_clock as FCK
 import noconsole
 import yt_captions as YC
 
-FMT = "bestvideo[height<=720][vcodec^=avc1]/bestvideo[height<=720]/best[height<=720]"
-WIDE = 640                 # frames are kept this wide: the wall is drawn smaller still, and soft
+
+def _fmt(h: int) -> str:
+    return f"bestvideo[height<={h}][vcodec^=avc1]/bestvideo[height<={h}]/best[height<={h}]"
+
+
+FMT = _fmt(720)
+WIDE = 640                 # frames and song files are kept this wide at most: set_width()
+NVIDIA = sys.platform.startswith("linux") and os.path.exists("/proc/driver/nvidia/version")
 KEEP_FOR = 7 * 86400       # which video a song has, kept this long
 KEEP_NONE = 86400          # ...and that it has none: a wrong "none" heals in a day
 PICK_V = 13                # picks made by an older pick() are asked again (v1 took fan lyric videos,
@@ -421,6 +428,15 @@ RATE: dict = {}             # vid -> rate_of() its picture stream, from the same
 _STREAM_LOCK = threading.Lock()
 
 
+def set_width(wide: int) -> None:
+    """Keep frames `wide` across, fetching a video tall enough for that."""
+    global WIDE, FMT
+    if wide == WIDE:
+        return
+    WIDE, FMT = wide, _fmt(1080 if wide > 1280 else 720)
+    _STREAMS.clear()                     # the links kept are the old size's
+
+
 def stream(vid: str, fresh: bool = False) -> tuple[str, float]:
     """(picture-only stream link, seconds long) for a video; its caption links go to YC.LINKS.
     Kept until ten minutes before the link expires, so the player and the Store share one lookup
@@ -451,7 +467,11 @@ def stream(vid: str, fresh: bool = False) -> tuple[str, float]:
         if sound:
             AUDIO[vid] = min(sound, key=lambda f: float(f.get("abr") or f.get("tbr") or 1e9))["url"]
         url, length = info.get("url") or "", float(info.get("duration") or 0)
-        RATE[vid] = rate_of(info, length)
+        # SLIDES was measured on 720p H.264, so that stream is the one rated, whatever is fetched
+        usual = [f for f in info.get("formats") or [] if str(f.get("vcodec") or "").startswith("avc1")
+                 and str(f.get("protocol")).startswith("http") and 0 < (f.get("height") or 0) <= 720]
+        RATE[vid] = rate_of(max(usual, key=lambda f: (f["height"], f.get("tbr") or 0)) if usual else info,
+                            length)
         exp = re.search(r"[?&]expire=(\d+)", url)
         if url:
             _STREAMS[vid] = (url, length, float(exp.group(1)) if exp else time.time() + 3600)
@@ -721,12 +741,13 @@ def _np():
 
 def _rgb(kind: str, w: int, h: int, planes: list):
     """NV12 / I420 planes as a QImage, BT.709 limited range (what HD video is); halved when
-    wider than WIDE (a song-clock file is WIDE already)."""
+    wider than WIDE (a song-clock file is WIDE already). In 16-bit fixed point: in floats a
+    1080p frame took 40ms, too slow to keep up."""
     from PyQt6.QtGui import QImage
     np = _np()
     s, hc, wc = (2 if w > WIDE else 1), (h + 1) // 2, (w + 1) // 2
     (yb, ys) = planes[0]
-    y = np.frombuffer(yb, np.uint8)[: ys * h].reshape(h, ys)[:h:s, :w:s].astype(np.float32)
+    y = np.frombuffer(yb, np.uint8)[: ys * h].reshape(h, ys)[:h:s, :w:s]
     h2, w2 = y.shape
     if kind == "nv12":
         ub, us = planes[1]
@@ -736,15 +757,21 @@ def _rgb(kind: str, w: int, h: int, planes: list):
         (ub, us), (vb, vs) = planes[1], planes[2]
         u = np.frombuffer(ub, np.uint8)[: us * hc].reshape(hc, us)[:, :wc]
         v = np.frombuffer(vb, np.uint8)[: vs * hc].reshape(hc, vs)[:, :wc]
-    if s == 1:                                           # chroma is half size: each sample twice
-        u, v = (c.repeat(2, 0).repeat(2, 1) for c in (u, v))
-    u, v = u[:h2, :w2].astype(np.float32), v[:h2, :w2].astype(np.float32)
-    y, u, v = (y - 16.0) * 1.164, u - 128.0, v - 128.0
-    rgb = np.empty((h2, w2, 3), np.float32)
-    rgb[..., 0] = y + 1.793 * v
-    rgb[..., 1] = y - 0.213 * u - 0.533 * v
-    rgb[..., 2] = y + 2.112 * u
-    out = np.ascontiguousarray(np.clip(rgb, 0, 255).astype(np.uint8))
+    u, v = u.astype(np.int16) - 128, v.astype(np.int16) - 128
+    terms = (v * 57 + 16, 16 - u * 7 - v * 17, u * 68 + 16)
+    out = np.empty((h2, w2, 3), np.uint8)
+    for a in range(0, h2, 120):          # in strips that stay in cache: twice as fast as whole
+        luma = y[a:a + 120].astype(np.int16)
+        luma -= 16
+        luma = luma * 37 + (luma >> 2)                   # 1.164, in 32nds
+        for i, c in enumerate(terms):
+            if s == 1:                                   # chroma is half size: each sample twice
+                c = c[a // 2:a // 2 + 60].repeat(2, 0).repeat(2, 1)
+            else:
+                c = c[a:a + 120]
+            t = luma + c[:len(luma), :w2]
+            t >>= 5
+            out[a:a + 120, :, i] = np.clip(t, 0, 255, out=t)
     return QImage(out.data, w2, h2, w2 * 3, QImage.Format.Format_RGB888).copy()
 
 
@@ -1254,7 +1281,6 @@ def song_key(title: str, artist: str) -> str:
 
 
 # ------------------------------------------------------------ the video on the song's clock
-SONG_W = 640               # song-clock files are this wide at most (frames are kept WIDE anyway)
 REFILL = 1.5               # a hole between stretches this short is filled with footage shown twice, not faded
 HEAD = 64 * 1024           # first ask for a video's head: its moov and segment index (sidx)
 GROUP = 8 * 2 ** 20        # needed segments next to each other are asked for together, up to this
@@ -1413,7 +1439,8 @@ def clip(ps: list, a: float, b: float) -> list:
 
 
 def plan_key(vid: str, ps: list) -> str:
-    return f"{vid}-" + hashlib.sha1(json.dumps(ps).encode()).hexdigest()[:8]
+    made = ps if WIDE == 640 else [WIDE, ps]             # a file built smaller is not this one
+    return f"{vid}-" + hashlib.sha1(json.dumps(made).encode()).hexdigest()[:8]
 
 
 _TOOLS: dict = {}
@@ -1470,7 +1497,7 @@ def _rate(fps: str) -> float:
 def build_args(src, ps: list, out, w: int, h: int, fps: str, codec: str = "libx264") -> list[str]:
     """ffmpeg's arguments for a song-clock file: each stretch cut exactly out of `src`, black
     where the video has nothing, one after the other for the song's whole length."""
-    ow = max(2, min(SONG_W, w) // 2 * 2)
+    ow = max(2, min(WIDE, w) // 2 * 2)
     oh = max(2, round(h * ow / w / 2) * 2)
     args, graph, labels, k = [_tool("ffmpeg") or "ffmpeg", "-v", "error", "-y"], [], [], 0
     for i, (a, b, d) in enumerate(ps):
@@ -1482,9 +1509,11 @@ def build_args(src, ps: list, out, w: int, h: int, fps: str, codec: str = "libx2
             k += 1
         labels.append(f"[p{i}]")
     graph.append("".join(labels) + f"concat=n={len(ps)}:v=1:a=0[o]")
-    enc = (["-c:v", "libx264", "-preset", "veryfast", "-crf", "26"] if codec == "libx264"
-           else ["-c:v", "mpeg4", "-q:v", "5"])
-    return args + ["-filter_complex", ";".join(graph), "-map", "[o]", *enc,
+    enc = {"h264_nvenc": ["-preset", "p4", "-rc", "vbr", "-cq", "23", "-b:v", "0", "-bf", "0",
+                          "-maxrate", str(ow * oh * 3), "-bufsize", str(ow * oh * 6)],
+           "libx264": ["-preset", "veryfast", "-crf", "26"],
+           "mpeg4": ["-q:v", "5"]}[codec]
+    return args + ["-filter_complex", ";".join(graph), "-map", "[o]", "-c:v", codec, *enc,
                    "-g", str(max(1, round(_rate(fps)))), "-an", "-threads", "2",
                    "-movflags", "+faststart", "-f", "mp4", noconsole.real_path(out)]
 
@@ -1495,7 +1524,8 @@ def build(src, ps: list, out) -> bool:
     if got is None or not covered(ps):
         log("build-error", why="probe" if got is None else "not covered")
         return False
-    for codec in ("libx264", "mpeg4"):                   # (an ffmpeg built without x264)
+    # (Fedora's ffmpeg is built without x264)
+    for codec in (*(("h264_nvenc",) if NVIDIA else ()), "libx264", "mpeg4"):
         try:
             r = subprocess.run(build_args(src, ps, out, *got, codec=codec), capture_output=True,
                                timeout=600, **_quiet())
@@ -1538,8 +1568,13 @@ class Store(QObject):
             self.lengths = {}
         threading.Thread(target=self._run, daemon=True, name="video-store").start()
 
+    def _whole(self, vid: str, end: str = "mp4") -> pathlib.Path:
+        """The whole video's file, by size: a copy fetched smaller is not the sharp one, and a
+        part download resumes by its length."""
+        return self.folder / (f"{vid}.1080.{end}" if WIDE > 1280 else f"{vid}.{end}")
+
     def path(self, vid: str) -> pathlib.Path | None:
-        p = self.folder / f"{vid}.mp4"
+        p = self._whole(vid)
         return p if vid and p.exists() else None
 
     def length(self, vid: str) -> float:
@@ -1774,7 +1809,7 @@ class Store(QObject):
         if not url:
             return False
         self.folder.mkdir(parents=True, exist_ok=True)
-        part = self.folder / f"{vid}.part"
+        part = self._whole(vid, "part")
         have = part.stat().st_size if part.exists() else 0
         total, retried = None, False
         with open(part, "ab") as out:
@@ -1812,7 +1847,7 @@ class Store(QObject):
                             time.sleep(ahead)    # the cap: never faster than speed MB/s
                 if have >= (total or 0) and total:
                     break
-        part.rename(self.folder / f"{vid}.mp4")
+        part.rename(self._whole(vid))
         self.lengths[vid] = length
         try:
             (self.folder / "index.json").write_text(json.dumps(self.lengths), encoding="utf-8")
@@ -1836,10 +1871,11 @@ class Store(QObject):
         files = sorted((p for p in self.folder.iterdir() if p.name.endswith((".mp4", ".frags", ".part"))
                         and not p.name.endswith(".tmp.mp4")), key=lambda p: p.stat().st_mtime)
         size = sum(used(p) for p in files)
+        limit = KEEP_BYTES * (3 if WIDE > 640 else 1)    # sharper files are over twice the size
         with self._cv:
             keep = {self._key(i) for i in self.want} | {i if isinstance(i, str) else i[0] for i in self.want}
         for p in files:
-            if size <= KEEP_BYTES:
+            if size <= limit:
                 break
             stem = p.name.split(".")[0]
             if stem not in keep:

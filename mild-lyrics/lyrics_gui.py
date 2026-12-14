@@ -14861,6 +14861,14 @@ class LyricsView(QWidget):
         self.glow_cache.clear()
         self._pix_bytes = self._glow_bytes = 0
 
+    def video_width(self) -> int:
+        """How wide music video frames are kept: the screen's width up to 1920, or the old
+        640 where Memory use is saving or no NVIDIA card does the re-encoding."""
+        scr = self.screen() or QApplication.primaryScreen()
+        if scr is None or not MV.NVIDIA or MM.pick(self.memory) in ("minimal", "low"):
+            return 640
+        return max(640, min(1920, int(scr.geometry().width() * scr.devicePixelRatio()) & ~1))
+
     def apply_memory(self, first: bool = False) -> None:
         """Put Memory use's budgets in force (memory_mode.PROFILES). The
         offload worker count follows the mode at launch only."""
@@ -14876,6 +14884,7 @@ class LyricsView(QWidget):
         PO.budgets(*prof["overlay"])
         self._lean_lines = prof["lean"]
         MM.mmap_threshold(prof["mmap_threshold"])
+        MV.set_width(self.video_width())
         self.motion.stream = prof["motion"] == "stream"
         self.motion.ahead_max = prof["motion_ahead"]
         self.motion.keep_memo = not prof["lean"]
@@ -15211,7 +15220,7 @@ class LyricsView(QWidget):
         self._scene_vgen = vgen
         if (self.bg_fade > 0 and self._scene_pm is not None
                 and self._scene_key is not None and key != self._scene_key
-                and (sw, sh) == (self._scene_pm.width(), self._scene_pm.height())):
+                and self._scene_key[:2] == key[:2]):    # same window; a video's wall is sharper
             self._scene_old, self._scene_from = self._scene_pm, now
             self._scene_old_clear = self._scene_clear
             old_key = self._scene_key
@@ -15356,7 +15365,7 @@ class LyricsView(QWidget):
         pm = self.scene_layer()
         mix = self.scene_mix()
         old = self.scene_prev()
-        small = pm.width() < W                  # scene_div: filter it up
+        small = pm.width() < W or (old is not None and old.width() < W)   # scene_div: filter it up
         if small:
             p.save()
             p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
@@ -15384,6 +15393,8 @@ class LyricsView(QWidget):
         GPU, which filters it back up for nothing. It is all soft gradients;
         see docs/notes/mild-lyrics/memory_mode.md (2026-10-17)."""
         lean = MM.profile(self.memory)["lean"]
+        if MV.WIDE > 640 and self.video_wall():
+            return 1                                    # a video is not a soft gradient
         if lean and self.scene_flat():
             return max(1, self.width(), self.height())   # one pixel: a fill
         # Minimal pays ~0.65ms a frame to filter it up on the CPU (2026-10-17).
