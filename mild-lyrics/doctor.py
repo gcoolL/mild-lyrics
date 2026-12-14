@@ -140,55 +140,6 @@ def check_spotify() -> None:
         f"nothing on 127.0.0.1:{PORT}", fix)
 
 
-def check_spicy_key() -> None:
-    """Whether there is a key to ask Spicy Lyrics with, and where it came from.
-
-    The one thing that can switch off the source this program was built
-    around, and it fails quietly: without a key the walk simply goes on to the
-    next provider, so the lyrics are somebody else's and nothing says why.
-    """
-    try:
-        sys.path.insert(0, str(HERE))
-        import lyric_sources as LS
-    except Exception:                                    # noqa: BLE001
-        return
-    got = LS.spicy_key()
-    if not got:
-        say(WARN, "Spicy Lyrics key", "none",
-            "One ships with the program, so this means it has been emptied or\n"
-            "overridden with a blank. Without a key Spicy Lyrics' own syncs --\n"
-            "the community's hand-timed ones -- are skipped and another source\n"
-            "answers instead. Put one back with:\n"
-            f"    {sys.executable} {HERE / 'spicy_lyrics.py'} key sl_sk_...\n"
-            "A publishable key for a desktop program has to be issued with\n"
-            "the 'no Origin header' allowance: nothing here is a browser.")
-        return
-    where = next((n for n in LS.SPICY_KEY_ENV
-                  if (os.environ.get(n) or "").strip()), "")
-    where = f"${where}" if where else (
-        str(LS.SPICY_KEY_FILE) if LS.SPICY_KEY_FILE.exists() else "built in")
-    kind = ("publishable" if got.startswith("sl_pk_") else
-            "secret" if got.startswith("sl_sk_") else "unrecognised")
-    # A secret key of YOUR OWN, kept in the settings directory or the
-    # environment, is the documented way to spend your own budget. A secret
-    # key in the SOURCE is a different thing entirely: everything that ships
-    # is public the moment the repository is, so this is the one arrangement
-    # worth stopping on rather than reporting.
-    if kind == "secret" and where == "built in":
-        say(BAD, "Spicy Lyrics key", "a SECRET key is built into the source",
-            "sl_sk_ is the whole application's budget, and it is readable by\n"
-            "anyone who can read this program. Take it out of\n"
-            "SPICY_SHIPPED_KEY, put a publishable sl_pk_ one there instead,\n"
-            "and keep the secret one where it is not shipped:\n"
-            f"    {sys.executable} {HERE / 'spicy_lyrics.py'} key sl_sk_...")
-        return
-    say(OK if kind != "unrecognised" else WARN, "Spicy Lyrics key",
-        f"{kind}, from {where}",
-        "" if kind != "unrecognised" else
-        "A key is sl_pk_... or sl_sk_.... This one is neither, and the\n"
-        "service will refuse it.")
-
-
 def check_spicetify() -> None:
     exe = shutil.which("spicetify")
     if not exe:
@@ -1032,7 +983,6 @@ def main() -> int:
     check_files()
     check_spotify()
     check_spicetify()
-    check_spicy_key()
     check_player()
     check_extras()
     check_caches()

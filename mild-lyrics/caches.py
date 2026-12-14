@@ -119,7 +119,7 @@ def _token_in(path: pathlib.Path) -> str:
 
 def credentials() -> list[dict]:
     """What this copy holds that identifies somebody: the Genius token, a
-    secret Spicy key, the Apple key. None is ever in the
+    Spicy key an older version kept, the Apple key. None is ever in the
     program files."""
     cfg, token = _config_files()[0], ""
     for path in _config_files():
@@ -137,9 +137,12 @@ def credentials() -> list[dict]:
         dict(key="genius", label="Genius API token", path=cfg,
              present=bool(token),
              note=""),
-        dict(key="spicy", label="Spicy Lyrics key", path=spicy,
+        dict(key="spicy", label="Spicy Lyrics key (an older version's)", path=spicy,
              present=spicy.exists(),
              note=""),
+        dict(key="spicy_relay", label="Spicy Lyrics relay pass",
+             path=LS.SPICY_RELAY_PASS, present=LS.SPICY_RELAY_PASS.exists(),
+             note="Lets Mild Lyrics ask Spicy Lyrics for an hour."),
         dict(key="spotify_session", label="Spotify session token",
              path=LS.SPOTIFY_SESSION, present=LS.SPOTIFY_SESSION.exists(),
              note="From your Spotify app, for Spotify lookup."),
@@ -168,7 +171,9 @@ def forget() -> tuple[int, list[str]]:
             continue
         except Exception as exc:                         # noqa: BLE001
             said.append(f"could not clear the Genius token in {cfg.name}: {exc}")
-    for path, label in ((LS.SPICY_KEY_FILE, "Spicy Lyrics key"),
+    LS.spicy_relay_drop()
+    for path, label in ((LS.SPICY_KEY_FILE, "Spicy Lyrics key (an older version's)"),
+                        (LS.SPICY_RELAY_PASS, "Spicy Lyrics relay pass"),
                         (LS.SPOTIFY_SESSION, "Spotify session token"),
                         (LS.config_root() / "lastfm.json", "Last.fm session"),
                         (cache_dir() / "apple-token.json", "Apple Music key"),
