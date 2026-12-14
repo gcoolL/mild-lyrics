@@ -20,7 +20,7 @@ import genius_roman as GR       # noqa: E402
 import lyric_sources as LS      # noqa: E402
 import lyrics_gui as L          # noqa: E402
 import local_align as LA        # noqa: E402
-import spicy_lyrics as SL       # noqa: E402
+import lyric_doc as SL       # noqa: E402
 
 from . import model as M        # noqa: E402
 

@@ -15274,3 +15274,273 @@ max 2/255, 14% of pixels off by 1 (the mesh drawn at device resolution rather th
 What is left on that bench is mostly the out-of-focus lines: dpr-1 blurred pictures under the amll line
 scale, about 2 M device pixels a frame filtered. That's the look on the CPU, and the GPU canvas
 draws it for next to nothing, which is why Windows' GPU auto now picks the GPU (gpu_canvas.md).
+
+## 2026-12-03: Spotify unpause, the sound restarts where it was cut
+
+Measured over the port against Spotify's own sink-input monitor. Two runs, 12 unpauses, positions matched to a 15 s reference stretch by cross-correlation:
+
+- Spotify cuts its sound about 0.26 s after the pause command and freezes its clock 10–60 ms later. The clock agrees with the sound right up to the cut (−27..+39 ms).
+- On play the sound restarts within 15 ms of where it was cut, 32–41 ms after the engine's own restart stamp.
+- The engine restarts 19–239 ms *past* the cut, and the paused position it publishes is −0.21..+0.13 s from the sound. After a seek followed by a quick pause it publishes the seek target, then leaps about +0.28 s on play.
+- Net result: after an unpause the words ran 57–379 ms ahead of the voice and stayed there until the next seek. Plain seeks were within ±20 ms. Spicy Lyrics reads the same engine and shows the same drift.
+
+This refutes the earlier rule that a step in the engine's clock is the sound moving and must not be undone.
+
+What Clock does now, for the port only ("engine"/"control"):
+- `_stop` keeps the place of the last playing reading. While paused, the words wait there, unless the paused reading is more than STOP_NEAR away, which means a seek.
+- On resume the step is measured from `_stop`, using the engine's own restart stamp (`since`) plus RESUME_START (Linux, 35 ms; 0 on other platforms, which are unmeasured).
+- The measuring window closes on a hand seek, a pause, a jump or a new track. Before this, a line clicked within 2 s of an unpause got the old hold back.
+- A reading under the step floor leaves the hold as it is. Before, jitter flipped it between 0 and the measurement.
+- `_pin` does not fire while a stop is held.
+
+Replaying run 2 through the real CdpTransport.read + Clock.apply: words vs sound after an unpause went from 142 ms mean (worst 273) to 14 ms (worst 26). RESUME_START was fitted on the same run. Leads above the `unpause_delay` ceiling (0.25 s by default) keep the excess. Bench: memory/bench/resume.
+
+The same day, the first build of this pushed the words 0.25 s *ahead* live, after a seek while paused followed by play. Two Spotify behaviours the driven runs had not covered:
+- After a seek while paused, play reports "Playing" for ~0.2 s while the engine is still at rate 0. The engine stamps its real restart only when the rate turns 1. CdpTransport now marks those readings `held`. Clock treats "Playing but held since a pause" (`_starting`) as not yet moving, so the stop, the resume and `_played_at` wait for the real start.
+- During play, Spotify jumped back 0.5 s and rebuffered at rate 0, half a second after a resume. The measuring window read that as a −0.5 s leap. Now any held reading over the port drops the hold and closes the window. A mid-play stall (a seek buffering) is the ordinary audio hold, not a pause.
+
+Replaying the live readings: the hold was −250 ms before and is 0 after, and the words track the engine. Run 2 is still at 14 ms.
+
+**A click followed by a pause, inside the jump's buffering.** If the pause lands 0.07–0.15 s after the seek, before Spotify's engine has run at rate 1, Spotify reports the new place but plays the *old* buffer on resume for ~0.75 s before it switches. This was reproduced once in a driven run (sending seek and pause together). Spotify's own reported state never shows it. Clock now tracks a hand seek as `_landing` until a reading past the seek guard shows it running. A pause before that sets `_reseek`, and the first Playing reading sends the seek again (`_resend`, off the reading thread; logged as `clock-reseek`). Replays: it fires on all four quick click-pauses in the live log, on the reproduced failure, and in two driven cases where it wasn't needed (there a re-seek costs a ~0.1 s rebuffer). Whether the re-seek clears the old buffer in the failing case is not yet confirmed by ear.
+
+The bug is Spotify's own: a line clicked in Spotify or Spicy Lyrics and paused just as fast plays the old part too. Any mid-play reading that is held over the port (Spotify rebuffering a jump, whoever made it) now arms `_landing` as well. The live log's Spotify-side jump-then-pause gets its re-send; jumps that were heard running before the pause get none.
+
+**Line clicks.**
+- *Previous line.* A click showed the end of the previous line. `active_indices` keeps a line live while `pos <= until`, and Spicy lines often end exactly where the next begins. On top of that, `(start + offset) − offset` can round below `start`, and `CdpTransport.seek` truncated to whole ms. Line jumps now go through `jump_to_line`, and the seek rounds. A first build landed 2 ms inside the line, but AMLL fills a word from `pos > start` with a soft edge, so the first word showed a sliver of "playing" for the whole wait. The jump now lands LINE_EARLY (1 µs) *before* the start. AMLL's own click pin (`Amll._clicked`, within 50 ms of a line's start) keeps the clicked line in focus. While the jump is held, a held reading within 10 ms of the waiting place does not move it, so Spotify's whole-ms report cannot tip it past the start.
+- *First word started twice.* After a click, Spotify's first readings sit at the target at rate 0 while the words had already run on, so they stepped back 35–263 ms (live log: 11 of 12 clicks). Over the port, a hand seek now holds the words at the target until Spotify is heard playing it (`_audio_held`, as `holds_seeks` does for Mild's own player). The seek guard also rejects engine readings stamped before the seek. In the replay, 10 of 12 clicks step back 0 ms; the rest step back at most 8.6 ms.
+- *Re-send target.* The re-send now goes to the stop (the clicked place), not to Spotify's resume reading, which can already have leapt 0.28 s.
+- *Opened already paused.* When the first reading Mild sees over the port is paused, the first play re-sends the seek: a jump stuck before Mild was running can't be seen any other way.
+
+## 2026-12-05: the freeze 1.5s after launch (font fallback), and a faster start
+
+Bug: on Windows the window froze for about a second shortly after it appeared. stalls.log had nothing, since its threshold is 2s. A scratchpad harness launched the real app, recorded every event-loop gap over 40ms with all threads' stacks, and ran cProfile on the GUI thread for the first 5s. It found 1.05s in `warm_drawer`, 0.92s of it in `drawText` of the close button's "✕".
+
+What it costs. The first character a weight of Outfit lacks ("✕", kana, Cyrillic, ♪, ▸...) makes Qt load system fonts. With FreeType (`platform_args`, since 2026-12-04) that is ~0.4s per weight: 400 and 700 each cost 415-477ms. DirectWrite costs 0.22s. Later fallbacks at that weight cost 0-5ms. Naming Segoe UI Symbol outright costs 330-380ms cold too, against 16ms for Outfit itself, so the time goes into loading a big system font, not the search. When it isn't the drawer, it is a song's first lyrics: a Japanese song's first `layout_line` spent 1.06s in `horizontalAdvance`.
+
+What did not work:
+- A Python thread drawing "✕" into a QImage. PyQt holds the GIL through `drawText`, so `Thread.start()` itself waited the whole 1.1-1.9s and nothing else in Python ran. The first version of this fix did exactly that before the build: the window came 0.75s later, and the freeze was gone only because the cost moved there. Started after the window was up, it froze the window 0.9-1.6s. An earlier test that "the GUI drew under 1ms meanwhile" timed only the draws after `start()` returned.
+- `QImage.loadFromData` of an SVG: the GIL stays held (952ms stall).
+- `QFont.insertSubstitutions(Outfit, [Segoe UI, Segoe UI Symbol, Segoe UI Emoji])` halves the cold cost, but changes glyphs: ✕ ★ ▶ move from MS UI Gothic to Segoe UI Symbol, and ⏸ loses its colour emoji.
+- Drawing the drawer's ✕ ⌕ ▾ as shapes removed the drawer's need, but the lyrics still paid it.
+
+Fix: `early_start.py`, called by mild-lyrics.pyw before `lyrics_gui` is imported, on Windows. It makes the QApplication (which `main()` then takes via `QApplication.instance()`), registers the downloaded fonts (`gpu_canvas.register_fonts`, each file once), and loads a small SVG (cache/fonts/fallback-warm.svg) with "✕" in each family (downloaded ones, the Font setting's, Segoe UI) at 400 and 700. `QImage.load` from a file releases the GIL, so the search runs inside Qt beside the import. The main thread's worst stall was 1ms during an 856ms load, and its fallbacks afterwards took 0.1-4.5ms at 400, 700 and 800. Interleaved, 4 launches each, on a busy machine:
+- no warm-up: first paint at 2.77-4.02s (process age), then a 1.2-2.7s freeze;
+- warm-up on the GUI thread before the build: paint at 4.55-6.25s, worst hitch after 0.37-0.82s;
+- early_start: paint at 1.91-3.95s, worst hitch after 0.25-0.76s, no slow `drawText` (the search took 1.0-1.9s on its thread).
+
+The same module starts the Spotify debug-port probe on a thread (`spotify_dom.look_early`). With Spotify closed it waits out its 0.25s timeout, which `make_transport` paid on the GUI thread during the build. The first `_listening` takes that answer if it is under 3s old.
+
+Smaller, same day:
+- `voice.py` imported numpy at module level (listen_along → listen_voice → voice), 120ms of every launch. It is now `_LazyNumpy`, loaded on first use.
+- `LiveLink._maybe_announce` runs every 50ms once anything has connected (the editor, the Discord helper). It found sockets with `findChildren(QObject)`, ~3.5ms a call, and now reads `_conns` (`_live_socks`).
+- `_flog_caller` used `traceback.extract_stack`, which reads each file's source (lyrics_gui.py's 1.3MB the first time) for lines it never shows. It now walks the frames directly; same output.
+
+Left: ~0.2-0.3s right after the loop starts, mostly native (the first GL frames), and the drawer warm-up's own 0.1-0.2s. Unrelated, and already failing before all this: test_clock_continuity `test_pause_discards_previous_slew` (10.35 != 10.4).
+
+## 2026-12-08: visualiser layer, hush band, and the two Performance settings
+
+Measured in the perf pass (overview: performance.md; harness: what to remind myself of/perf).
+
+- `_viz_hush` dimmed the whole visualiser layer with DestinationIn, though its gradient is
+  full alpha outside 26-74% of the height. It now fills only that band (one pixel spare each
+  side for rounding). Same pixels; lines 14.5 -> 13.1 ms a frame, halo 20.3 -> 19.2 ms.
+- `viz_layer` made a new window-sized QPixmap every frame for the CPU-drawn modes (bars,
+  lines, halo, prism, confetti, pulse at their divisors). It now draws into two kept ones
+  by turns (`_viz_pool`): the frame on screen may still be the other one's, so they
+  alternate rather than reuse one. They are remade when the size changes. QPixmap's
+  cacheKey changes on each fill and paint, so the GL texture is uploaded as before.
+- Visualiser frame rate (`viz_fps`, perf_opts.py): with a rate set, `viz_layer` returns the
+  previous picture until `_viz_pace` is due, and `ncs_picture` asks the NCS process for a
+  new sphere only when `_ncs_pace` is due (the asked-for frame changes every frame, so
+  without this it asked for every one). 0 keeps the old behaviour.
+- GPU anti-aliasing (`gpu_msaa`): sets `gpu_canvas.SAMPLES` at start; a change remakes the
+  window (`_remake_window`), since the GL surface format is fixed when it is made.
+- The pool measured: lines 13.1 -> 12.0 ms (59 -> 62 fps), halo 19.2 -> 18.2 ms (42 -> 46),
+  bars 5.8 -> 4.6 ms against the old code; GPU memory a flat ~9 MB higher while a CPU-drawn
+  visualiser shows (one more picture held, 5.8 MB for bars at 1600x900). Kept.
+- `_viz_drop` (called from `viz_face` once the off-fade has run out): `_viz_pm`, `_viz_key`
+  and the pool are let go when the visualiser is turned off. Before, the last picture stayed
+  for the rest of the session (and with the pool it would have been two).
+
+## 2026-12-08: fonts in every weight; long words hyphenated; watchdog and Spotify fixes
+
+**Fonts.** Two faults, one fix (`fetch_weights`, with gpu_canvas.register_fonts):
+* A static web font (Poppins, Comic Neue, Caveat…) was downloaded as one file, one weight; every
+  other weight was faked from it (Poppins 400/600/700/900 drew 3802/3802/5747/5747 units of ink).
+* On Linux, Outfit drew bolder than asked (their screenshots: lyrics, the editor toolbar, the
+  settings, Font "Outfit:600"). A variable font the app registers itself is just its default
+  face to fontconfig; Outfit's is Thin (weight 100), and FreeType thickens any weight from 700 up
+  over the axis already set, because the file says it is light. Windows lists the named
+  instances, so it never showed there.
+A family that wants them (`GC.singles_wanted`: any static family; on Linux every family) gets its
+single weights from Google's CSS API (one static TrueType file per weight, with FONT_SUBSETS
+asked so they keep every script: unasked Google sends basic Latin only) into fonts/weights/, on a
+worker after startup (`_font_weights_due`) or when the font is chosen, then `on_font_ready`
+registers them in place of the family file. Google's single files each name a family of their
+own ("Poppins SemiBold", even "Outfit Thin" for Outfit's regular), so `_named` rewrites their
+name IDs 1, 2, 4, 6, 16, 17 into one family and fixes the checksums (checked with fontTools'
+strict reader). A family with one weight, or whose single files would lose over a fifth of the
+glyphs (FONT_KEEPS), keeps its file (marked `<name>.none`). Windows, offscreen: Poppins now
+3802/5723/6689/8180; Outfit from its single weights 3478/4722/5337/6483 against 3477/4720/
+5338/6483 from the variable file. Outfit's single files lack 24 of its 360 characters (combining
+marks, arrows, ✓, fi/fl): those come from the fallback font. Not tried on Linux itself.
+
+**Long words.** A word wider than the column was cut between two letters with nothing to show it
+("Supercalifragil" / "istic"). `_greedy_chunks` now leaves room for a hyphen and `split_to_fit`
+draws one (HYPHEN) where a cut falls between two letters of Latin, Greek or Cyrillic
+(`_hyphenates`); a cut after a hyphen, dash or slash is still preferred, and CJK, Thai and digits
+break unmarked as before. The hyphen is drawn, not timed: wrap_shape's chunk lengths leave it
+out (its `part` is HYPHENATED), so the words' timing is unchanged.
+
+**Watchdog toast.** After a restart the toast says the window "stopped responding" when the
+watchdog ended a hang (supervise.md), not "closed unexpectedly".
+
+**Open Spotify.** The two CDP probes in `_launch_spotify` were never closed; `_cdp_answers`
+drops each after asking.
+
+## 2026-12-10: an animated cover from another cut of the song (`MOTION_RULES` 2)
+
+Dua Lipa's "Illusion" showed the animated cover of "Illusion (Creepy Nuts Remix) - Single"
+(Creepy Nuts' name printed on it). The single's still cover was on screen, so `motion_url` was
+asked by title. Apple's plain "Illusion - Single" has no animated cover, and the album search
+also keeps every hit whose name merely *contains* the title (`_loose`, rank 2), so it went on
+down the remix singles (The Blaze, Logic1000, Creepy Nuts, ...) until one had a video.
+
+- **`_other_cut(name, theirs)`**: a hit is skipped when its name has a word from `OTHER_CUT`
+  (remix, mix, live, acoustic, sessions, sped, slowed, instrumental, cover, piano, demo, ...)
+  that the name asked for lacks. Editions still pass (Deluxe, Remastered, Taylor's Version,
+  Anniversary). EDITION alone would not do: it strips "(Acoustic Version)" to the plain name.
+  Asking for the remix itself ("Illusion (Creepy Nuts Remix)") still finds the remix's video.
+- **None for "could not ask"**: the finders now raise. `motion_url` returns None when a
+  request failed and nothing was found. `_frames` keeps nothing for None and asks again next
+  play, where before a failed lookup was kept as a miss for `MOTION_MISS_TTL` (30 days).
+- **An exact name beats a loose one across finders**: a rank-2 hit's video (the name only
+  contains this one) no longer ends the search. The web finder is still asked for a rank 0/1
+  hit. The Search API lists only "Meteora" for "Meteora 20th Anniversary Edition", while the web
+  search has "Meteora (20th Anniversary Edition)" with its own animation.
+- **Covers found before**: known.json entries now carry `"rules"`. A hit without
+  `MOTION_RULES` is looked up once more when it is next played (the still shows a second or
+  two longer, once), as `motion_url(..., old=url)`. `_kept_motion` keeps `old` unless one of
+  the pages skipped as another cut serves it. A plain "is it still Apple's answer" check
+  would also drop good covers: Apple's search varies between requests ("Thriller 25 Super
+  Deluxe Edition" matched in one run and not the next), and M83's "Hurry Up, We're Dreaming"
+  page has since lost its video. A dropped cover's frames are deleted and the new answer
+  (usually none) is kept. None leaves it to the next play.
+- **Discord** (`DP.Covers(..., rules)`): the same for discord.json. A stale `on_host` cover is
+  queued again by `want`. `_one` asks `find(..., old=source)`: the same keeps the GIF, another
+  clears `on_host` and makes the new GIF, None raises so `failed_at` retries in 10 minutes.
+- **Checked on the saved covers** (166 in known.json): the recheck changes 2, both other
+  cuts. Illusion (the Creepy Nuts remix single) and Linkin Park's "Unshatter" (a 2025 studio
+  single, which had the 2026 "Unshatter Film Soundtrack (Live in São Paulo)" animation) both
+  get none. The other 164 keep theirs. Lookups took 1.3 s on average, 5.5 s at most. Offline
+  tests with a fake Apple covered the cache paths (same, other, none, no answer, fresh) in
+  both caches.
+
+## 2026-12-10: a second source with the same words is a retime
+
+Reported on "Throne" (Bring Me The Horizon), uncached: lrc.red's copy of Apple's sync, then
+Spicy's, and the lyrics played their "appeared" animation again. `same_lyric` compares every
+time exactly, and the two copies differ by about 20 ms on every syllable, so the swap was a new
+document. Even the exact path reset the picture: the credits row names the source, so
+`rebuild_lines()` ran, and it cleared `activation` (the line being sung faded in again).
+
+- `words_key` / `same_words`: the lines' words as said (`words_said`: NFKC, curly quotes and
+  dashes folded, case folded), with the background flag and the romanisation; times, syllables
+  and the duet side left out. Same words: the swap is logged `lyrics-retimed`, not
+  `lyrics-rebuilt`, and `carry_lines` moves `activation` and the renderer's per-line state
+  onto the new indices (`line_map`: a gap marker that came or went with the new times does not
+  shift every later line). The offset is still measured again: the times did change.
+- `rebuild_lines(keep_activation=True)` for the credits-only rebuild.
+- renderers.py: `Spicy.frags_of` copies the words' springs onto rebuilt fragments when the words
+  are the same (`_carry_frags`); `Spicy.remap_lines` and `Amll.remap_lines` move per-line state.
+
+Not reproduced with Throne itself (not cached on this machine). Reproduced offscreen with the
+same document under another source: before, the current line went `{3: 1.0} -> {} ->` fading back;
+now it stays. Tests: tests/test_quiet_swap.py (14).
+
+## 2026-12-10: playback controls on the lyrics page
+
+Settings ▸ Layout ▸ Controls ▸ **Playback controls** (`transport`, `--controls`):
+shuffle · previous · play/pause · next · repeat · like · up next · volume.
+"now playing" (the default) draws them in the panel, under the card's progress or in the bar
+(the header and the backdrop have no room and use the hover pill); "bottom on hover" and
+"bottom" are a glass pill at the bottom of the lyrics; "off". The toast and Resume move above
+the pill (`_pill_top`).
+
+The row (after a first look, same day): previous, play/pause (a plain icon, no disc) and next at
+full size in the middle, shuffle and repeat smaller beside them; the heart at the left end, up
+next and volume at the right, as small as shuffle (`transport_parts`, `_t_span`). In the card
+and the bar the times go under the progress bar while the buttons are there (`_paint_progress`,
+as the panel already had them), not beside it.
+
+Second look: previous, play and next bigger (icons 0.52h and 0.72h of the row). A bare volume
+line (panel, bar, header, backdrop) has a speaker in front of it that mutes (`_paint_volume_marked`,
+"mute" in transport_rects); the card keeps its "Vol". The bottom pill sits above what the layout
+draws along the bottom (`_np_floor`: the bar's dock, the backdrop's progress line, the header's
+line), as do Resume and the toast. The waveform scrub bar gets its room above the bar in the card
+and the bar (`wave_room`, kept from the song's start so nothing jumps when the bars come;
+`_paint_progress(rise=)`): it ran into the artist's name.
+
+The bar, third look: laid out as a player's own bar. The buttons, with the progress and its times
+under them, in a column centred on the window (38% of the bar, 240-620 px); the song to its left
+with the heart just after its words; up next and the volume at the right, on the bar's middle
+line. Without the buttons the bar is as before. "now playing" stays the default (the user's pick).
+
+Fourth look: in the bar only, the heart moved from beside the song to the right, just before
+up next (`_paint_dock` draws it against them). The panel, the card and the pill keep it at the
+row's left end.
+
+- A button the player has no use for is left out (`transport_buttons`): shuffle and repeat
+  where the player does not say them (radio, Mild Connect, the editor's clock, macOS, an MPRIS
+  player without the properties, a Windows session that does not offer them), the skips on a
+  station. The volume button (mute, its slider on hover, the wheel) only where no slider is
+  drawn beside it.
+- Shuffle / Repeat per player: Spotify's port (`getShuffle`/`getRepeat`/`getHeart` in
+  JS_STATE; `toggleShuffle`/`toggleRepeat`), MPRIS (`Shuffle`, `LoopStatus` read from GetAll
+  and set as properties), Windows (`_loops_of`; `try_change_shuffle_active_async`,
+  `try_change_auto_repeat_mode_async`, the enum rebuilt as pywinrt's IntEnum type), the local
+  player (`set_shuffle`). Repeat steps off -> all -> one on all of them. A press shows its new
+  state at once (`held_ctl`, CTL_HOLD 2.5 s) until the player says the same.
+- Like: `Home.like` (the library, and Spotify for a Spotify song), starting from what the heart
+  showed: Spotify's own heart over the port where it says it, else the library. Held LIKE_HOLD
+  (10 s) for Spotify's copy of a like made over the web API.
+- local_player.py `set_shuffle`: shuffle turned on mid-queue now shuffles what is still to come
+  (the song playing stays); off puts back the order from before, where the queue is still the
+  same songs. Home's shuffle button uses it too.
+- A quick second click on a button is a press (it came as a double click, which on the panel
+  toggled full screen). Video export sets `transport` off.
+
+Tests: tests/test_transport_controls.py (28). Pictures (offscreen, 1280x800) were made for the
+four placements; not yet tried against a live Spotify, MPRIS player or Windows session.
+
+## 2026-12-10: follow.log rows for the Linux timing reports
+
+Spotify on Linux (debug port, perhaps the Flatpak) played off-sync by an amount the offset could
+not fix, new after each pause or seek. Rows only, no behaviour change, to tell the three
+suspects apart (the engine's stamp refused, the restart delay not RESUME_START, the port failing
+over to MPRIS):
+
+- `clock-resume`: source, fixed, since, stamp_age, gap, step, lead, bias, start, floor.
+- `clock-resume-settled`: the bias once RESUME_MEASURE has passed.
+- `clock-stamp-rejected`: age, engine_at, at; at most one per 10 s. CdpTransport.read now
+  returns `stamp_age`, `stamp_ok` and `engine_at` for it.
+- `clock-seek-landed`: pos, to, after, source, since, stamp_age.
+- `spotify-env`, once a run when the port connects: Spicetify.Platform.version and the user
+  agent; on Linux Flatpak/Snap (`_linux_spotify_env`: the processes' command lines) and
+  pactl's server and default sink.
+
+Tests: tests/test_sync_log.py (8).
+
+## 2026-12-12: lyrics copy from a Spicy Lyrics sync
+
+A Spicy Lyrics API sync used to refuse every copy (`spicy_kept`, citing its terms, section 5). Now one line copies from any sync: C, the lyric's right-click "Copy line" and "Copy with timestamp", and the Song page's "Copy line". Later the same day, copy all (Shift+C, "Copy all lyrics", the Song page's "Copy lyrics") was opened up too. Only the review copy and the share pictures are still refused for a Spicy sync. Backups: `.before-1212spicyline`.
+
+## 2026-12-13: from PRs #11, #12 and #13 (TheX24), taken by hand
+
+The three GitHub PRs were built on an older `main`, so the parts the user wanted were copied into this tree rather than merged. Backups are `.before-1213prs`.
+
+**Vignette (#13).** With Vignette off, Clear and Framed still wear the top/bottom bands, because there they are the mask that fades lines out. Before, off removed that fade too and lines cut off hard at the edges. `vignette_on()` = `vignette or clear_bg()`. `_paint_fade` and the held pinned credits (renderers.py) both go by it. The row is hidden in Clear modes, with a reason in `DRAWER_WHY`. Search words were added. Off also drops a Kawarp wall's corner darkening: `kawarp_look()` carries `vignette` as the 5th item, so the scene key changes and the wall rebuilds.
+
+**Animated covers (#11).** Frames are sorted by number (`frame_files`), because as text `f_1000` came before `f_101`. `best_variant` prefers avc1 over HEVC (Fedora's ffmpeg-free has no HEVC decoder). `whole_file` hands ffmpeg the single mp4 behind a byte-range playlist, which otherwise stopped after the first segment. `MOTION_SECS` is 35 → 60. `MOTION_MISS_SINCE` is bumped so old misses retry. **Not taken:** keeping an undecodable url as "found", because it would be retried on every play. Also not taken: streaming from disk at normal Memory use, so long covers are still thinned to `MOTION_BUDGET`. Note that at 60 s the thinning step roughly doubles against 35 s.
+
+**Music video (#12).** The new Settings ▸ Background ▸ **Video sharpness** (`mv_sharpness`: 640 / 720p / 1080p / match screen; default 640) replaces the PR's NVIDIA-only switch. `video_width()` gives 640 whenever Memory use is low or minimal. It is pushed to `MV.set_width` from apply_memory and from the music-video tick. A sharper video wall is drawn at scene_div 1. The crossfade compares window sizes, not pixmap sizes. Notes are in music_video.md.

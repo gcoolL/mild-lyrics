@@ -39,6 +39,15 @@ _pool = concurrent.futures.ThreadPoolExecutor(max_workers=2,
                                               thread_name_prefix="plugin-image")
 
 
+def _named_exe(role: str) -> str:
+    """The interpreter named for `role` in Task Manager (procname.py), or this one."""
+    try:
+        import procname
+        return procname.exe(role)
+    except Exception:                                       # noqa: BLE001
+        return sys.executable
+
+
 def _log(*bits) -> None:
     print("[plugins]", *bits, file=sys.stderr, flush=True)
 
@@ -54,7 +63,7 @@ def _decode(spec):
     data = snapshot(spec["image"], spec["root"])
     worker = pathlib.Path(__file__).with_name("plugin_image_worker.py")
     flags = 0x08000000 if sys.platform == "win32" else 0
-    with subprocess.Popen([sys.executable, "-I", "-B", str(worker)],
+    with subprocess.Popen([_named_exe("plugin-images"), "-I", "-B", str(worker)],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, creationflags=flags) as proc:
         try:

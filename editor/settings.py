@@ -29,6 +29,43 @@ ROMAN = [
 ]
 ROMAN_DEFAULTS = {key: default for _l, key, _k, _s, default, _n in ROMAN}
 
+# The output the editor's audio goes to, which "out_delay_ms" is kept for: set
+# by the app (Editor._hand_sync), which also keeps that key at its entry in
+# out_delay_by.
+OUT_NAME = ""
+# A "delay" spec is a "num" one; the row also has a Calibrate button.
+HAND_SPEC = (-100.0, 800.0, 5.0, 0, " ms")
+# Taps only, any source; a calibrated output delay already holds the hand's
+# own timing, so it is for Spotify, which that delay does not touch.
+TAP_LAG_NOTE = "Moves taps earlier. For Spotify; 0 once calibrated."
+
+
+# What a number row shows at 0 instead of "0", as the player's ZERO_WORD.
+ZERO_WORD = {"fps_cap": "screen", "fps_cap_play": "same"}
+FPS_SPEC = (0.0, 240.0, 5.0, 0, " fps")         # the player's Frame rate cap
+
+
+def fps_caps(cfg: dict) -> tuple[float, float]:
+    """(the frame rate cap, the cap while the song plays), in frames a
+    second, 0 for none ("screen"): what the editor's FrameClock is given.
+    The playing one at 0 ("same") is the other's."""
+    def hz(v) -> float:
+        try:
+            return max(0.0, float(v))
+        except (TypeError, ValueError):
+            return 0.0
+    cap = hz(cfg.get("fps_cap", 0.0))
+    return cap, (hz(cfg.get("fps_cap_play", 0.0)) or cap)
+
+
+def hand_note() -> str:
+    """Which output the number is for: the device part of Windows' "Kind
+    (Device)" names, which are long for a note."""
+    out = OUT_NAME or "this output"
+    if out.endswith(")") and " (" in out:
+        out = out[out.index(" (") + 2:-1]
+    return f"Per output. Now: {out}."
+
 
 def roman(key: str):
     """One romanisation setting, as it is now."""
@@ -100,8 +137,7 @@ def sections(classic: bool = True) -> list[tuple[str, list[tuple]]]:
              "Hold Shift to place freely."),
             ("Tap lag", "tap_lag_ms", "num",
              (-500.0, 500.0, 10.0, 0, " ms"), 0.0,
-             "Your reaction time. Tapped times are moved earlier by this "
-             "much."),
+             TAP_LAG_NOTE),
             ("Snap taps to vocal attacks", "tap_attack_snap", "bool", None,
              False,
              "With the vocal view on, F, G and H land on a clear attack "
@@ -125,6 +161,12 @@ def sections(classic: bool = True) -> list[tuple[str, list[tuple]]]:
              "wrongly."),
             ("Output delay", "out_delay", "choice", list(OD.MODES), "auto",
              f"Audio latency of local files. Auto: {OD.said()}."),
+            ("Extra output delay", "out_delay_ms", "delay", HAND_SPEC, 0.0,
+             hand_note()),
+            ("Audio engine", "play_engine", "choice", ["ffmpeg", "Qt"],
+             "ffmpeg",
+             "ffmpeg is harder to starve, so fewer dropouts. Qt is the "
+             "player used before. Applies after a restart."),
             ("Replay lead-in", "drag_preroll", "num",
              (0.0, 10.0, 0.5, 1, " s before"), 1.5,
              "How long before a line a replay starts."),
@@ -151,6 +193,12 @@ def sections(classic: bool = True) -> list[tuple[str, list[tuple]]]:
             ("Remember the speed", "rate_keep", "bool", None, False, ""),
             ("Remember the volume", "volume_keep", "bool", None, True,
              "Local files only."),
+            ("Hear audio while scrubbing", "scrub_audio", "bool", None, True,
+             "Dragging the playhead on the waveform plays the song under it, "
+             "at the speed you drag. Local files only."),
+            ("Scrubbing keeps the pitch", "scrub_pitch", "bool", None, True,
+             "Off: the pitch rises and falls with the drag's speed, like "
+             "tape."),
         ]),
         ("Saving", [
             ("TTML on one line", "save_compact", "bool", None, False, ""),
@@ -160,7 +208,15 @@ def sections(classic: bool = True) -> list[tuple[str, list[tuple]]]:
         ]),
         ("Display", [
             ("GPU drawing", "gpu", "choice", ["auto", "on", "off"], "auto",
-             "Auto uses the GPU on Wayland."),
+             "Auto uses the GPU on Wayland and Windows."),
+            ("Frame rate cap", "fps_cap", "num", FPS_SPEC, 0.0,
+             "Lower uses less CPU. Screen = no cap."),
+            ("Frame rate cap while playing", "fps_cap_play", "num", FPS_SPEC,
+             0.0, "Same = the cap above."),
+            ("Waveform scrolling", "wave_scroll", "choice",
+             ["sharp", "smooth", "redraw"], "sharp",
+             "Sharp moves by whole pixels; smooth glides, a little soft. "
+             "Redraw draws every word every frame: most CPU."),
         ]),
         ("Discord", discord_rows()),
         ("Voice chat", [
@@ -284,18 +340,25 @@ class SettingsDialogue(QDialog):
             w.setCurrentText(str(value))
             if w.currentIndex() < 0:
                 w.setCurrentText(str(default))
-        elif kind == "num":
+        elif kind in ("num", "delay"):
             low, high, step, places, suffix = spec
             w = QDoubleSpinBox()
             w.setRange(float(low), float(high))
             w.setSingleStep(float(step))
             w.setDecimals(int(places))
             w.setSuffix(str(suffix))
+            if key in ZERO_WORD:            # shown at the minimum, 0
+                w.setSpecialValueText(ZERO_WORD[key])
             w.setValue(float(value))
             w.setKeyboardTracking(False)
         else:
             w = QLineEdit(str(value or ""))
         self.rows[key] = w
+        if kind == "delay":
+            # Into this window's own Tap lag box: kept on Ok, like the rest.
+            return _with_calibrate(w, w.value, w.setValue, lambda: (
+                self.rows["tap_lag_ms"].setValue(0.0)
+                if "tap_lag_ms" in self.rows else None))
         return w
 
     def _defaults(self) -> None:
@@ -307,7 +370,7 @@ class SettingsDialogue(QDialog):
                 w.set_code(str(default))
             elif kind == "choice":
                 w.setCurrentText(str(default))
-            elif kind == "num":
+            elif kind in ("num", "delay"):
                 w.setValue(float(default))
             else:
                 w.setText(str(default or ""))
@@ -323,11 +386,44 @@ class SettingsDialogue(QDialog):
                 out[key] = w.code()
             elif kind == "choice":
                 out[key] = w.currentText()
-            elif kind == "num":
+            elif kind in ("num", "delay"):
                 out[key] = round(float(w.value()), 4)
             else:
                 out[key] = w.text().strip()
         return out
+
+
+def calibrate_button(get, put, zero_lag=None) -> QPushButton:
+    """Calibrate…, for a "delay" row: `get` reads the control, a result is put
+    in with `put` (both settings windows keep it as from the control), and
+    `zero_lag` sets the window's Tap lag to 0 when the person asks."""
+    b = QPushButton("Calibrate…")
+    b.setToolTip("Tap along to a click to find this output's delay.")
+
+    def go(_c=False):
+        from . import calibrate
+        got = calibrate.run(b, float(get()))
+        if got is None:
+            return
+        ms, zero = got
+        put(max(HAND_SPEC[0], min(HAND_SPEC[1], ms)))
+        if zero and zero_lag is not None:
+            zero_lag()
+    b.clicked.connect(go)
+    return b
+
+
+def _with_calibrate(ctl, get, put, zero_lag=None) -> QWidget:
+    """`ctl` with Calibrate… after it (the classic dialogue has the room; the
+    drawer puts it under the slider, see glass.Drawer._control)."""
+    from PyQt6.QtWidgets import QHBoxLayout
+    box = QWidget()
+    lay = QHBoxLayout(box)
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.setSpacing(T.px(10))
+    lay.addWidget(ctl)
+    lay.addWidget(calibrate_button(get, put, zero_lag))
+    return box
 
 
 def ask(parent, section: str = "") -> dict | None:

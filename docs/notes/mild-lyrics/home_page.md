@@ -5,6 +5,14 @@
 history), `local_player.py` (files played here), `home_icons.py` (Lucide).
 Built from the "Mild Lyrics Home Redesign" design, v4.
 
+## 2026-12-09 — videos watched in a browser are not songs
+
+Case: On Repeat played "When Stupid Cops Arrest An FBI Agent" (Caught on Tape, 41 min) in Mild Lyrics' player after a STARSET song. It had been watched four times on YouTube in Firefox. Since YouTube subtitles stand in for lyrics (`yt_subs`), such videos are followed and were logged as plays, with kind "w". So they counted like songs: On Repeat (two of its 50), Recently played, top artists, the mixes and the heard sets.
+
+`play_log.watched(r)`: a row from a web browser (`BROWSERS`, matched as words of the player's name) with no album, uri or path. A song a browser plays wears its album once the catalogue names it (`LyricsView.on_card` dresses it), so no album means no catalogue knew it. `PlayLog.load()` keeps such rows out of `rows`. It also drops every row with the same title and artist, which removes the video's replay in Mild Lyrics' own player. `add()` still writes them to the file but keeps them out of memory, so nothing on disk changed and the filter can be undone. On the real log: 22 of 624 rows went (21 Firefox videos and the one replay), and no song rows. A song on youtube.com that no catalogue names is left out too; Mild Lyrics' player could only have played the same upload anyway.
+
+Not covered: queues saved before the fix (`player-earlier.json` still holds the old On Repeat queue, video included).
+
 ## 2026-11-15 — the buttons over the lyrics as one family
 
 Case: Home, Search, the Sing pill and the settings sliders sat in one row and looked like four different things: two dark pills, a pill filled solid with the cover's accent, and a bare icon at another size and margin.
@@ -347,6 +355,19 @@ songs by them, interleaved one-to-two with their Deezer radio ranked by
 artists come from the play log, then liked songs. Deezer's own "popular
 playlists" are no longer shown as picks. `mild:mix:<key>` playlists, built
 once a session (`_mixes`), shown and played like any playlist.
+
+2026-12-06, the mixes were "meh": the artist mix was one Deezer radio
+(~25-40 rows, two per artist: ~15 songs) and opened on your most-played song
+every day; Something New was your top artist's neighbours and little else
+(candidates went in taste-artist order), took 4 asks per related artist (~190,
+most missing at MIX_PATIENCE), and said artists you play were new when their
+names had accents (log names raw, catalogue names norm'd). Now: the artist mix
+fuses its radio with three related artists' radios (0.45 each) and takes a
+day's 12 of your top 24 by them (plays and likes) in a day's order; Something
+New ranks related artists by RRF across your top 5 (near several of yours
+leads), takes 24 of them by `top:` (one ask), puts each one's best song before
+anyone's second, and leaves out the last 200 plays. `related_of`/`top_of`
+use a held artist page first; a failed read counts as empty, not waited on.
 
 **Apple Music's names for streamed songs.** Deezer and YouTube often leave
 featured artists off ("Muffin" by Badboyhalo; Apple and Spotify have "Muffin
@@ -1777,3 +1798,27 @@ Home, and one for the playlists list (`home_side_<key>`, `HP.SIDE_KEYS`). All on
 Later the same day: below the top buttons the sidebar scrolls (the wheel over it), library and
 playlists together, with a thin bar while there is more. Clicks and drops are clipped to the part
 that shows (`Home.hit` under `_hit_clip`), so a row scrolled up never answers under Queue or Charts.
+
+## 2026-12-08: measured loudness for Even out volume
+
+`measure_loudness(file)` is the player's `measure` (local_player.md): a file's loudness read with
+smart_fade.loudness on a worker, kept in cache/home/measured-loudness.json (not with
+--no-persist), for songs Deezer has no loudness for. Made on first use; nothing without ffmpeg
+or with Even out volume off.
+
+## 2026-12-12: lyrics copy from a Spicy Lyrics sync
+
+A Spicy Lyrics API sync used to refuse every copy (`spicy_kept`, citing its terms, section 5). Now one line copies from any sync: C, the lyric's right-click "Copy line" and "Copy with timestamp", and the Song page's "Copy line". Later the same day, copy all (Shift+C, "Copy all lyrics", the Song page's "Copy lyrics") was opened up too. Only the review copy and the share pictures are still refused for a Spicy sync. Backups: `.before-1212spicyline`.
+
+## 2026-12-13: play counts tell a feat. version from the solo one
+
+`plays_of(..., line=)` takes the song's whole artist line. When given, a play
+counts only if `one_song()` matches: the title without its feat clause, plus
+the guests (names in the feat clause and every artist after the first). So
+"Barely Breathing" alone and "Barely Breathing (feat. Against The Current)"
+are two songs, whether the guest is written in the title or listed as a
+second artist. Every caller passes it: the song page's "played N times", the
+artist page's per-song plays, and the home page's "N plays" reasons. The
+guest sets must be equal, not just overlap, so each Take Me to the Beach cut
+(solo, Ado, Baker Boy, Jungeli, Ernia) keeps its own count, as
+Resolver.key and release_of already do (stream_source.md, 2026-11-02).

@@ -26,3 +26,15 @@ Docstrings shortened in `editor/stem/__init__.py` on 2026-10-25. The full text o
 > starved for all of them. The count is put back when the body is done, and
 > is only ever lowered, so a machine with few cores is not asked for more
 > than torch would have used.
+
+## 2026-12-10: torchaudio is no longer needed
+
+On EndeavourOS (system torch 2.15.0, torchaudio 2.11.0) the vocal view refused to load and asked
+for `pip install torchaudio==2.15.0`, which does not exist: torchaudio stopped following torch's
+version numbers after 2.11, so `torch_clash()` would refuse every torch from 2.12 on. The vocal
+view only used two pure-torch pieces of it, now in `editor/stem/dsp.py`: `resample`
+(sinc_interp_hann, lowpass width 6, rolloff 0.99) and `MelSpectrogram` (HTK mel, no norm).
+Both are bit-identical to torchaudio 2.5.1's (`torch.equal`), so saved vocal maps stay valid.
+`available()` no longer asks for torchaudio, `torch_clash()` and the editor's `_torch_broken` box
+are gone, and mild-setup.py no longer installs it. Tests: tests/test_stem_dsp.py (5).
+Not yet run on the Linux install itself.

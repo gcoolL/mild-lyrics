@@ -6,7 +6,7 @@ Storage → **Memory use**: auto / low / normal / more. Auto is low on a machine
 
 | | low | normal | more |
 |---|---|---|---|
-| animated cover | `MotionStream`: read off disk ~3 frames ahead | frames held, 192MB budget | frames held, 512MB budget |
+| animated cover | `MotionStream`: read off disk ~3 frames ahead | `MotionStream` (frames held, 192MB budget, until 2026-12-10) | frames held, 512MB budget |
 | next album's animation | — | — | decoded while the track before plays (`motion_ahead`, up to Fetch ahead) |
 | drawn lines / glows | 32 / 8MB | 96 / 16MB | 256 / 48MB |
 | word pictures / still cards / thumbnails | 4 / 8 / 12MB | 8 / 16 / 32MB | 32 / 64 / 96MB |
@@ -108,3 +108,72 @@ Decided after the above: read a song in one pass and let the readers go with it.
 Measured, against the same songs read in-process (equal results on all four): 182-204ms per song in the job, while in-process cold is 138ms and warm 2-4ms. While the job runs, own memory is +57MB for Chinese and +33MB for Japanese, gone when it exits. `hold_ceiling` skips a check that lands while a job runs (`offload.busy()`), so that brief rise is not shed against.
 
 The 100-track cycle, which includes the Chinese song that took own memory to 199MB: 135MB at song 40, 132 at 60, 136 at 100, flat (the harness's 7.9MB render target included). pypinyin was never in the player's modules.
+
+## 2026-12-05 — Windows, GPU drawing: own memory grew with every page browsed
+
+Reported: the more song, artist and album pages looked at (maybe lyrics and covers too), the higher own memory went, and it did not come back. Their machine: Windows 11, Intel Iris Xe (integrated: graphics memory is ordinary RAM and counts as own), GPU drawing on, Memory use auto (= normal). None of the Linux measures above apply there: `trim_heap_soon`, `mmap_threshold` and `arena_max` are glibc-only.
+
+**Measured** with a walk through real pages (Deezer, Spotify off), the real window drawn by its own GL canvas (`grabFramebuffer`; a window parked off-screen is not always exposed on Windows and then draws nothing), own memory = PrivateUsage. Harness kept by the user, outside the repo ("what to remind myself of/": `browse_walk.py`/`walk_impl.py`, `vm_map.py`, and the stand-alone tests below).
+
+- Pages 20 → 120 on the GPU: own +150MB; Python and live QPixmaps/QImages flat (the 32MB cover cache full the whole time). The same pages drawn by the CPU (same number of covers met): about half the growth. An earlier "the CPU levels off" was a walk that met fewer new covers.
+- Each step on its own does not leak: downloading covers (600, six threads), making SSL contexts (1000), decoding and scaling on threads (4000), drawing ever-new fixed-size pixmaps on a QOpenGLWidget (2000), the album page's motion cover (60 switches). `_heapmin` + `HeapCompact` gave back 0-1MB.
+- `vm_map.py` (committed private memory by heap, direct VirtualAlloc size, write-combined, DLL data; lock-free: HeapLock/HeapWalk from inside hung the player) showed where: blocks of exactly 4MB+64KB, PAGE_WRITECOMBINE, partly committed — the Intel driver's pool for textures. Write-combined 102MB at page 20, +25MB over pages 20 → 60. The CRT heap grew too (+17MB), on the CPU as well.
+- Stand-alone on the same GPU, 32MB of covers in a pool: one texture size, the driver holds 87MB and stays there; mixed sizes, 355MB. Covers forced to five fixed sizes in the app changed nothing: covers are mostly 320px already, and the GL canvas also uploads logos, glyph caches and other pictures of every size.
+- UMDH was tried and recorded no stacks on this Windows build (gflags +ust, all BackTrace0, "database full" even at /tracedb 1024).
+
+**Done:**
+- `LyricsView._browse_layer`: on the GPU canvas, browse pages are painted by the CPU into one window-sized picture and drawn as one image, so the driver sees a single texture size there. The lyrics view is unchanged. Partial updates keep their clip. The picture goes when browse is left.
+  Measured, the same 60 pages on the GPU: own 438 → 342MB at page 60; write-combined 102 → 46MB at page 20, and +8MB rather than +25MB from page 20 to 60. A frame of an artist page through the layer looks as before.
+- `artist_logo` kept every artist's wordmark for the session, the cache's copy and the tinted one (~1.5MB an artist, and again as a texture). Now the last `LOGOS_KEPT` (4).
+
+- `trim_heap_soon` on Windows now calls `HeapSetInformation(NULL, HeapOptimizeResources)`, the nearest to malloc_trim there: 1-6MB a call. It runs where the trim already ran (track changes, the tray, minimal's and low's chores), not on a timer in normal.
+
+The CRT heap's remaining growth is fragmentation, not a leak: with covers off, from page 20 to 50 the bytes in use stayed at 120-121MB (`HeapSummary`) while committed went 149.5 → 158.5MB, about 0.3MB a page. The step at the first album page is the motion cover's FFmpeg, once.
+
+Not a leak either: each song page starts a `credits` thread (`stream_source._mb`), and MusicBrainz is asked once a second at most, so browsing quickly queues waiting threads (37 → 44 over nine song pages) that drain as it is answered.
+
+### 2026-12-06 — song changes in the lyrics view
+
+The walk's song mode (`WALK_SONGS=N`: the clock set by hand, each song's lyrics, cover, wall and animated cover as a song change brings them, ~4s of frames each), GPU, normal:
+- 40 songs: own 364 → 520MB over songs 10 → 40, ~5MB a song. Animated covers off (`--no-motion-art`): 330 → 407MB, ~2.5MB a song. So about half comes with the animated cover; the rest is the CRT heap (+36MB over 30 songs), the GPU driver's write-combined pool (+22MB) and direct blocks over 16MB (+40MB).
+- With animated covers, direct blocks of 4-16MB grew +48MB over songs 25 → 40; without, not at all. Not yet traced: the frames are replaced per song (`on_motion`), so it is something else on that path (the decoder's buffers are the first guess).
+- Python: ~0.25MB a song. `wrap_shape`'s memo on the face metrics kept every line of every song (bounded now, `SHAPES_KEPT`). Records read from the lyrics cache do not stay (12 roots, ~1200 objects alive after 8 songs).
+
+
+## 2026-12-08: own memory counts the child processes on Windows
+
+`own_memory` read only the window's own process on Windows, leaving out the visualiser and the
+worker (~80 MB here), so the HUD and Minimal's ceiling undercounted. It now sums the process tree
+through `proc_stats.tree_memory(pid)`: a Toolhelp snapshot walked from the window, each child
+kept only if it started after its parent (pids are reused), the tree kept for TREE_KEPT (10 s)
+and only its known pids re-read in between. The old single-process read stays as the fallback.
+
+## 2026-12-10 — normal streams the animated cover too
+
+The user saw own memory climb about 1 MB a second through each song, from about 430 to 730 MB, and fall back 10-15s after the next one started. About 70% of it was GPU memory. It stopped when they turned animated covers off. On the GPU canvas a held frame costs twice. There is its QPixmap, and once drawn Qt's texture cache also keeps a texture for it for as long as the pixmap lives. On Iris Xe that texture is RAM too. The +136MB measured on 2026-10-16 was offscreen, with no GPU canvas.
+
+Measured with one song held in the lyrics view: In the End (Hybrid Theory, 295 frames, cap 486 = 148 held at 15 fps). The real window was parked offscreen at 1885x960, with the user's look: mesh, bloom visualiser, MSAA 4x, HUD off. Frames went through the GL path via `grabFramebuffer`, at ~27/s. Own memory (PrivateUsage) and GPU shared usage (the GPU Process Memory counter):
+
+    t (s)                     20    60   100   140   180
+    frames held   own        664   729   807   817   818    GPU 457 -> 543
+    covers off    own        303   361   451   456     -    GPU 232 -> 348
+    streamed      own        313   379   455   465   468    GPU 242 -> 329
+
+So normal now streams, as low does: `PROFILES["normal"]["motion"] = "stream"`. That is about 350MB less while an animated cover shows, within ~12MB of covers off. It plays every frame at 30 fps, where held frames thinned long loops to fit the budget. The first frame also comes sooner. "More" still holds frames.
+
+The ~280MB that all three runs gain over the first ~100s is not the cover. It is the normal profile's caches filling (pix 96, glow 16, still 16, words 8MB) plus a texture for each picture once drawn, and then it holds. In the user's own session with covers off, it stayed at 475-522MB across five song changes.
+
+The price is the stream's decoding: a frame every 33ms on its thread. It measured 7.6ms a frame on 2026-12-10, not the 1.8ms above. That was on AC, with Discord using ~1.9 cores at the same time. `motion_stream.decode` now has the JPEG reader scale while it decodes (`QImageReader.setScaledSize`). Timed interleaved over 885 frames: 7.57 -> 5.35ms (-29%), and no difference to see (1.2/255 on average). That is about 16% of one core on a background thread while an animated cover plays, under that load. On the GUI thread, a new frame costs `QPixmap.fromImage` (0.02ms) and one texture upload. Drawing ever-new fixed-size pixmaps on the GL canvas was shown not to leak on 2026-12-05.
+
+## 2026-12-12: proc_stats and mem_report on Linux
+
+`proc_stats` was Windows only, so on Linux the HUD's process rows were empty and
+`LyricsView._mem_mb` (follow.log memory/rest, mem_report's first line) read 0. It now reads
+/proc: stat for the tree, CPU (in Windows' 100 ns units, so the sampler is shared) and threads;
+smaps_rollup for private (Private_Clean + Private_Dirty, as own_memory) and resident;
+`tree_memory` is own_memory's walk. GPU from the DRM fdinfo (drm-engine-* ns between samples
+for the busiest engine, drm-resident-* for memory), one count per drm-client-id; only the
+family's fds are read. `mem_report` gains glibc's totals (mallinfo2: in use, arena, free in the
+arenas, mapped alone) where Windows has HeapSummary, its `_qt_probe` reads glibc's in-use bytes,
+and the census counts native threads (/proc/self/status) and open fds as handles.
+tests/test_proc_stats_linux.py.

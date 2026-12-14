@@ -125,6 +125,7 @@ class MarketTab:
         # The list.
         top = y + 26 * u
         area = QRectF(body.x(), top, body.width(), body.bottom() - top)
+        v.dr_list_rect = QRectF(area)
         p.fillRect(QRectF(body.x(), top - 1, body.width(), 1), v.W(0.06))
         got = (ST.shown(items, self.query.text, self.show, SORTS[self.sort])
                if ST._index is not None else [])

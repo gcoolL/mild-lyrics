@@ -78,3 +78,37 @@ does not change the overlap.
 follow.log's `local-fade` row carries `skip`, and the Crossfade row says
 "… s of silence skipped". The spare is sought while paused, then played.
 Tests: `test_smart_fade.py` (59). Not heard.
+
+## 2026-12-08: where a fade-out begins; failed reads tried again; loudness
+
+Three of the bugs the test pass flagged (performance.md):
+
+* **Gentle fade-outs read short.** `out` was measured from the last frame within NEAR (14 dB)
+  of the body, so a fade that is slow at first (squared, a dB-linear one) read as its last
+  steep part: a 6 s squared fade-out read 2.3 s, "in between". `_fade_start` walks back from
+  that frame in FADE_HOP (0.5 s) steps over the loudness smoothed by FADE_SMOOTH (1 s, a
+  trailing mean: a centred one reached past the last sound and made every hard stop look like
+  the start of a fall) while each step falls by FADE_STEP (0.25 dB), and keeps the walk only
+  if it covers FADE_DROP (3 dB). Only for an ending that falls to nothing over HARD or longer;
+  one that stops while still loud stays a hard ending.
+  On synthetic tails: squared 6 s 2.30 -> 4.85 s, linear-amplitude 6 s 1.45 -> 5.50,
+  10 s 2.85 -> 8.90, dB-linear 2.55 -> 3.60 (all now "fade-out"); a hard stop, a 1.2 s
+  ring-out, a quieter outro and a slow decrescendo unchanged. On 85 kept songs: 10 move from
+  "in between" to "fade-out", none in any other direction.
+* **A failed read was kept forever.** A song whose ends could not be read (ffmpeg missing,
+  the file still being written) was stored without ends and never asked again while the file
+  stayed the same. It is tried again after RETRY (600 s).
+* **Old readings.** Stored readings carry `r`, the rule they were read by (READ_REV, now 2).
+  One read by an older rule is given while it is read again on the worker, then replaced; a
+  re-read that fails keeps the old reading.
+
+`loudness(path)` (new): a file's integrated loudness in LUFS (ffmpeg's ebur128), `{"lufs": x}`.
+`Edges(path, reader=loudness, need="lufs")` keeps those the same way; the home page uses it
+for Even out volume (local_player.md). Deezer's gain and the measured LUFS of the same songs
+differ by under 1.6 dB; a song takes ~0.3 s to measure.
+
+**Writing.** Every song's read rewrote the whole file (up to 5000 songs: ~4.7 ms a song, 11 ms
+when it trimmed, holding the GIL on the worker). Readings are now written SAVE_AFTER (30 s)
+after a read, the reads since gathered into one write, and at exit (`save`, through atexit,
+which the window's exit runs). A read now costs 0.02 ms here. A crash loses at most 30 s of
+readings, which are read again.

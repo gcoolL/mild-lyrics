@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import collections
 import concurrent.futures
+import hashlib
 import importlib.util
 import itertools
 import io
@@ -16,6 +17,7 @@ import queue
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -25,7 +27,8 @@ import zipfile
 
 import plugin_scene as PS
 
-API_VERSION = 6        # 3: api.listener(); 4: api.renderer(); 5: api.overlay(); 6: api.player()
+API_VERSION = 8        # 3: api.listener(); 4: api.renderer(); 5: api.overlay(); 6: api.player();
+                       # 7: api.audio_source(); 8: api.audio_effect()
 KINDS = ("bool", "choice", "num", "text", "secret", "action")
 # Keys the menu knows a plugin's rows by: "plug.<id>" is its switch,
 # "plug.<id>.<key>" one of its settings.
@@ -35,7 +38,9 @@ HOST_KEYS = ("plugins_browse", "plugins_folder", "plugins_install",
 ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
 VERSION_RE = re.compile(r"[0-9A-Za-z.+-]{1,32}")
 SITE_RE = re.compile(r"(\*\.)?([a-z0-9-]+\.)+[a-z]{2,63}")
-PERMISSIONS = ("network", "player", "spotify", "listen", "folders", "media")
+PERMISSIONS = ("network", "player", "spotify", "listen", "folders", "media", "audio",
+               "home_servers", "audio_effect")
+HOME = "_home"             # a plugin's Home servers switch: "plug.<id>._home", values["_home"]
 # Left out of a plugin's zip, whoever makes it.
 PACK_SKIP_DIRS = {"__pycache__", ".git", "tests"}
 PACK_SKIP_ENDS = (".pyc", ".pyo")
@@ -57,6 +62,15 @@ CONTROLS = ("PlayPause", "Next", "Previous", "seek", "volume", "open")
 _serials = itertools.count(1)       # Plugin objects, for overlay cache keys
 CORNERS = ("bottom-right", "bottom-left", "top-right", "top-left")
 OVERLAY_MAX = 16 * 1024 * 1024
+
+
+def _named_exe(role: str) -> str:
+    """The interpreter named for `role` in Task Manager (procname.py), or this one."""
+    try:
+        import procname
+        return procname.exe(role)
+    except Exception:                                       # noqa: BLE001
+        return sys.executable
 
 
 def _log(*bits) -> None:
@@ -121,7 +135,7 @@ def _check_permissions(m: dict, keys: set) -> None:
     if not isinstance(sites, list) or not all(
             isinstance(s, str) and SITE_RE.fullmatch(s) for s in sites):
         raise ValueError("network lists sites, like example.com or *.example.com")
-    for k in ("player", "spotify", "listen", "media"):
+    for k in ("player", "spotify", "listen", "media", "audio", "home_servers", "audio_effect"):
         if not isinstance(perms.get(k, False), bool):
             raise ValueError(f"permission {k} is true or false")
     for f in perms.get("folders") or []:
@@ -189,6 +203,8 @@ def permissions(m: dict) -> dict:
     return {"network": sorted(p.get("network") or []),
             "player": bool(p.get("player")), "spotify": bool(p.get("spotify")),
             "listen": bool(p.get("listen")), "media": bool(p.get("media")),
+            "audio": bool(p.get("audio")), "home_servers": bool(p.get("home_servers")),
+            "audio_effect": bool(p.get("audio_effect")),
             "folders": list(p.get("folders") or [])}
 
 
@@ -208,6 +224,15 @@ def describe(m: dict) -> list[str]:
     if p["media"]:
         out.append("Tell Mild Lyrics what another music player is playing, "
                    "and pass that player play, pause, skip and seek")
+    if p["audio"]:
+        out.append("Hand Mild Lyrics the audio to play for songs it streams, "
+                   "from the sites or folders listed here")
+    if p["audio_effect"]:
+        out.append("Change the sound of the songs Mild Lyrics plays, as a stage of its "
+                   "Stereo Enhancer, once you add it on the Sound page")
+    if p["home_servers"]:
+        out.append("Reach music servers on your home network (http too, any port), "
+                   "but only while you switch on “Home servers” in its tab")
     for f in p["folders"]:
         where = f["path"].replace("config:", "your config folder/").replace(
             "home:", "~/")
@@ -329,6 +354,11 @@ class Plugin:
         self.renderers = PS.names(m)
         self.scenes: dict = {}              # renderer name -> api.renderer()'s scene
         self.player: dict | None = None     # what api.player() last said, checked
+        self.audio = False                  # api.audio_source() is set (API 7)
+        self.effect: dict | None = None     # api.audio_effect() is set: {"latency": s} (API 8)
+        self.fx_sock = None                 # our end of its audio effect's channel
+        self._asks: dict = {}               # audio asks waiting: id -> [Event, answer]
+        self._ask_ids = itertools.count(1)
         self.proc = None
         self._lock = threading.Lock()
         self._inbox: collections.deque = collections.deque()
@@ -350,7 +380,7 @@ class Plugin:
         if not isinstance(got, dict):
             got = {}
         out = {"on": got.get("on") is True}         # never the manifest's say
-        for k in ("_granted", "_unguarded"):
+        for k in ("_granted", "_unguarded", HOME):
             if k in got:
                 out[k] = got[k]
         for k, s in self.settings.items():
@@ -384,6 +414,11 @@ class Plugin:
         self.send(t="changed", key=key, value=value)
 
     # -- what it is allowed
+    def home_on(self) -> bool:
+        """Whether it may reach the home network now: it asks to, and the person's
+        Home servers switch is on (off until they turn it on)."""
+        return bool(permissions(self.manifest)["home_servers"] and self.values.get(HOME) is True)
+
     def granted(self) -> bool:
         return self.values.get("_granted") == permissions(self.manifest)
 
@@ -433,6 +468,7 @@ class Plugin:
         self._overlay_epoch += 1
         self.scenes = {}
         self.player = None
+        self.audio = False
         if not self.allowed():
             self.error = "needs your OK · switch it off and on"
             return
@@ -460,10 +496,11 @@ class Plugin:
                   "SYSTEMROOT", "WINDIR", "LC_ALL", "PATH"):
             if k in os.environ:
                 env[k] = os.environ[k]
-        if perms["network"]:
+        if perms["network"] or perms["home_servers"]:
             import plugin_proxy as PX
             self._proxy = PX.admit(self.id, perms["network"],
-                                   lambda why: _log(self.id, "network refused:", why))
+                                   lambda why: _log(self.id, "network refused:", why),
+                                   home=self.home_on)
             walls["proxy_port"] = PX.port()
             for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
                 env[k] = self._proxy
@@ -472,7 +509,7 @@ class Plugin:
         # a listener, made here, that other apps on this computer can reach.
         handed, keep = [], []
         if os.name == "posix":
-            if perms["network"] and kernel_walls():
+            if (perms["network"] or perms["home_servers"]) and kernel_walls():
                 mine, theirs = socket.socketpair()
                 walls["bridge_fd"] = theirs.fileno()
                 handed.append(theirs)
@@ -481,6 +518,12 @@ class Plugin:
                 lst = socket.create_server(("127.0.0.1", 0))
                 walls["listener_fd"] = lst.fileno()
                 handed.append(lst)
+        fx_theirs = None
+        if perms["audio_effect"]:               # the Stereo Enhancer's blocks, there and back
+            self.fx_sock, fx_theirs = socket.socketpair()
+            if os.name == "posix":
+                walls["fx_fd"] = fx_theirs.fileno()
+                handed.append(fx_theirs)
         spec = {"id": self.id, "dir": str(self.dir), "data": str(data),
                 "api_version": API_VERSION, "values": self.settings_values(),
                 "perms": perms, "walls": walls, "kernel": kernel_walls(),
@@ -488,27 +531,33 @@ class Plugin:
         flags = 0x08000000 if sys.platform == "win32" else 0     # CREATE_NO_WINDOW
         try:
             self.proc = subprocess.Popen(
-                [sys.executable, "-I", "-B", str(RUNNER)], stdin=subprocess.PIPE,
+                [_named_exe("plugins"), "-I", "-B", str(RUNNER)], stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=str(data),
                 env=env, close_fds=True, creationflags=flags,
                 **({"pass_fds": [h.fileno() for h in handed]} if handed else {}))
+            if fx_theirs is not None and os.name != "posix":
+                import base64                   # Windows: the socket shared with that process
+                walls["fx_share"] = base64.b64encode(fx_theirs.share(self.proc.pid)).decode("ascii")
+                fx_theirs.close()
             self.proc.stdin.write((json.dumps(spec) + "\n").encode("utf-8"))
             self.proc.stdin.flush()
         except OSError as e:
             self.error = f"could not start: {e}"
             self._forget_proxy()
-            for h in handed + keep:
+            for h in handed + keep + [x for x in (fx_theirs, self.fx_sock) if x is not None]:
                 h.close()
+            self.fx_sock = None
             return
         finally:
             for h in handed:
                 h.close()                       # the plugin's now, not ours
         self._inbox = collections.deque()       # this process's own: an old one's
         self._wants, self._lyrics_key = set(), None   # last words can't land here
+        self._asks = {}                         # and its answers can't either
         self._out = queue.Queue(maxsize=256)
         self.running = True
         proc = self.proc
-        threading.Thread(target=self._read, args=(proc, self._inbox), daemon=True,
+        threading.Thread(target=self._read, args=(proc, self._inbox, self._asks), daemon=True,
                          name=f"plugin-{self.id}-out").start()
         threading.Thread(target=self._read_err, args=(proc,), daemon=True,
                          name=f"plugin-{self.id}-err").start()
@@ -520,7 +569,7 @@ class Plugin:
         _log(self.id, "started", self.version)
 
     @staticmethod
-    def _read(proc, inbox: collections.deque) -> None:
+    def _read(proc, inbox: collections.deque, asks: dict) -> None:
         for raw in proc.stdout:
             if len(raw) > MAX_LINE:
                 continue
@@ -529,6 +578,14 @@ class Plugin:
             except ValueError:
                 continue
             if isinstance(msg, dict):
+                if msg.get("t") == "audio_reply":
+                    # answered here, not at the GUI thread's tick: a resolver
+                    # thread is waiting on it
+                    slot = asks.get(msg.get("id"))
+                    if slot is not None:
+                        slot[1] = msg.get("data")
+                        slot[0].set()
+                    continue
                 if msg.get("t") == "player":
                     msg["_at"] = time.perf_counter()    # frame_clock.mono: heard, not handled
                 inbox.append(msg)
@@ -594,6 +651,18 @@ class Plugin:
             overlay.sync(overlays())
         self.scenes = {}
         self.player = None
+        self.audio = False
+        self.effect = None
+        sock, self.fx_sock = self.fx_sock, None
+        if sock is not None:
+            st = _STAGES.get(self.id)
+            if st is not None:
+                with st.lock:                   # never closed under a block on its way
+                    sock.close()
+            else:
+                sock.close()
+        for slot in list(self._asks.values()):
+            slot[0].set()                       # nobody waits on a stopped plugin
         proc, out = self.proc, self._out
         self._out = None
         if out is not None:
@@ -683,6 +752,13 @@ class Plugin:
             except (ValueError, TypeError, OverflowError) as e:
                 self.player = None
                 _log(self.id, "player refused:", e)
+        elif t == "audio_source":
+            self.audio = bool(perms["audio"] and msg.get("on"))
+        elif t == "audio_effect":
+            lat = msg.get("latency")
+            ok = perms["audio_effect"] and msg.get("on") and self.fx_sock is not None
+            self.effect = {"latency": max(0.0, min(1.0, float(lat)))
+                           if isinstance(lat, (int, float)) and math.isfinite(lat) else 0.0} if ok else None
         elif t == "overlay":
             try:
                 self.overlay = overlay_spec(self, msg.get("data"))
@@ -745,6 +821,36 @@ class Plugin:
             except Exception as e:                       # noqa: BLE001
                 reply(ok=False, kind="script", error=str(e))
         _pool.submit(run)
+
+    def find_audio(self, track: dict, timeout: float):
+        """Its api.audio_source()'s answer for `track`, checked (audio_answer);
+        SLOW when it did not answer within `timeout`; None when it has none or
+        answers wrong. Blocks: call it from a resolver thread, never the GUI's."""
+        if not (self.running and self.audio and permissions(self.manifest)["audio"]):
+            return None
+        asks, out = self._asks, self._out
+        if out is None:
+            return None
+        rid = next(self._ask_ids)
+        slot = asks[rid] = [threading.Event(), None]
+        try:
+            try:
+                out.put_nowait({"t": "audio", "id": rid, "track": track})
+            except queue.Full:
+                return SLOW                     # backed up: as good as no answer in time
+            if not slot[0].wait(timeout):
+                return SLOW
+            if slot[1] is None:
+                return None
+            if not self.running or self._asks is not asks:
+                return None                     # switched off (or off and on) meanwhile
+            try:
+                return audio_answer(self, slot[1])
+            except (ValueError, TypeError, OverflowError, OSError) as e:
+                _log(self.id, "audio refused:", e)
+                return None
+        finally:
+            asks.pop(rid, None)
 
     def said(self) -> str:
         """What the switch's row reads beside on/off."""
@@ -873,6 +979,40 @@ def _uri(raw, look: bool = True) -> str:
         return ""
 
 
+PLAYER_ART: pathlib.Path | None = None     # players' cover files, kept by content (the window sets it)
+_kept_art: dict = {}
+
+
+def _keep_art(uri: str) -> str:
+    """A player's local cover file, copied under its content's hash. MusicBee hands over a temp
+    file it rewrites for each song: one address for many covers, so caches keyed by it showed
+    the first picture, and the play log's rows pointed at the newest (2026-12-02)."""
+    if PLAYER_ART is None or not uri.startswith("file:"):
+        return uri
+    try:
+        import urllib.parse, urllib.request
+        path = pathlib.Path(urllib.request.url2pathname(urllib.parse.urlparse(uri).path))
+        st = path.stat()
+        key = (str(path), st.st_mtime_ns, st.st_size)
+        if key in _kept_art:
+            return _kept_art[key]
+        if not 0 < st.st_size <= 32 << 20:
+            return uri
+        raw = path.read_bytes()
+        out = PLAYER_ART / (hashlib.sha1(raw).hexdigest() + (path.suffix.lower() or ".jpg"))
+        if not out.exists():
+            PLAYER_ART.mkdir(parents=True, exist_ok=True)
+            part = out.with_name(out.name + ".part")
+            part.write_bytes(raw)
+            part.replace(out)
+    except (OSError, ValueError):
+        return uri
+    if len(_kept_art) > 256:
+        _kept_art.clear()
+    _kept_art[key] = out.as_uri()
+    return _kept_art[key]
+
+
 def player_spec(p: Plugin, data, at) -> dict | None:
     """api.player()'s reading, checked; None takes the player away (API 6)."""
     if data is None:
@@ -888,7 +1028,7 @@ def player_spec(p: Plugin, data, at) -> dict | None:
     out["playing"] = bool(data.get("playing"))
     vol = data.get("volume")
     out["volume"] = None if vol is None else _num(data, "volume", 0.0, 1.0, None)
-    out["art"], out["url"] = _uri(data.get("art")), _uri(data.get("url"))
+    out["art"], out["url"] = _keep_art(_uri(data.get("art"))), _uri(data.get("url"))
     out["path"], out["mt"] = "", 0.0          # the song's own file, for Identify songs
     if out["url"].startswith("file:"):
         try:
@@ -955,6 +1095,114 @@ def player_command(who: str, name: str, value=None) -> None:
     p.send(t="command", name=str(name), value=value)
 
 
+# ------------------------------------------------------------ audio sources
+AUDIO_URL_MAX = 8000
+AUDIO_KEEP = 3600.0         # how long an answer's link is used when it gives no `expires`
+AUDIO_KEEP_MAX = 7 * 86400.0
+SLOW = "slow"               # Plugin.find_audio: no answer in time (asked again next time, unlike None)
+
+
+def _audio_file(p: Plugin, raw: str) -> str:
+    """A local file an audio answer names, as a file:// address: only inside
+    the plugin's own folders or a folder it was granted."""
+    import urllib.parse
+    import urllib.request
+    if raw.lower().startswith("file:"):
+        parts = urllib.parse.urlsplit(raw)
+        if parts.netloc not in ("", "localhost"):
+            raise ValueError("a file:// address on another computer is refused")
+        raw = urllib.request.url2pathname(parts.path)
+    if os.name == "nt":
+        # never resolve a UNC or device path a plugin names: opening one can
+        # reach out over the network
+        win = pathlib.PureWindowsPath(raw)
+        if raw.startswith(("\\", "/")) or not win.drive or not win.is_absolute():
+            raise ValueError("network, device and relative paths are refused")
+    path = pathlib.Path(raw)
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError("a file is given by its absolute path")
+    real = pathlib.Path(os.path.realpath(path))
+    homes = [p.dir, p._file.parent]
+    for f in permissions(p.manifest)["folders"]:
+        try:
+            homes.append(grant_path(f, p.values))
+        except ValueError:
+            pass
+    if not any(real.is_relative_to(pathlib.Path(os.path.realpath(h))) for h in homes):
+        raise ValueError(f"{raw} is outside the folders it may read")
+    if not real.is_file():
+        raise ValueError(f"{raw} is not a file")
+    return real.as_uri()
+
+
+def audio_answer(p: Plugin, data) -> dict | None:
+    """api.audio_source()'s answer, checked: {"url", "len", "expires",
+    "source"}, or None for no answer. An https link must be on a site its
+    network permission lists; a file, in a folder it may read. Runs off the
+    GUI thread (it looks at the disk)."""
+    if data is None:
+        return None
+    if not isinstance(data, dict):
+        raise ValueError("an audio answer is an object, or None")
+    raw = str(data.get("url") or "").strip()
+    if not raw:
+        return None
+    if len(raw) > AUDIO_URL_MAX or any(c in raw for c in "\0\r\n"):
+        raise ValueError("an unreadable url")
+    if raw.lower().startswith(("https://", "http://")):
+        import urllib.parse
+        import plugin_proxy as PX
+        parts = urllib.parse.urlsplit(raw)
+        # no user@ and no backslashes: one host, however the player reads it
+        try:
+            port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+        except ValueError:
+            raise ValueError("an unreadable port") from None
+        if "@" in parts.netloc or "\\" in raw or not parts.hostname:
+            raise ValueError("a link names its site plainly")
+        listed = parts.scheme.lower() == "https" and port == 443 \
+            and PX.allowed(parts.hostname, permissions(p.manifest)["network"])
+        if not listed:
+            if not p.home_on():
+                raise ValueError(f"{parts.hostname} is not a site its network permission lists"
+                                 + (" (Home servers is off)" if permissions(p.manifest)["home_servers"] else ""))
+            if not PX.home_only(parts.hostname, port):
+                raise ValueError(f"{parts.hostname} is not on the home network")
+        url = raw
+    elif re.match(r"[a-z][a-z0-9+.-]*:", raw, re.I) and not re.match(r"(file:|[a-z]:[\\/])", raw, re.I):
+        raise ValueError("a link is https:// (http:// on a home server), or a local file")
+    else:
+        url = _audio_file(p, raw)
+    now = time.time()
+    expires = _num(data, "expires", 0.0, 1e11, 0.0) or now + AUDIO_KEEP
+    return {"url": url, "len": _num(data, "length", 0.0, 86400.0, 0.0),
+            "expires": min(expires, now + AUDIO_KEEP_MAX), "source": f"plugin:{p.id}"}
+
+
+def audio_sources() -> list[str]:
+    """The running plugins that offer audio, as "plugin:<id>", in load order."""
+    return [f"plugin:{p.id}" for p in list(_PLUGINS.values())
+            if p.running and p.audio and permissions(p.manifest)["audio"]]
+
+
+def find_audio(track: dict, timeout: float, passed=lambda: False) -> tuple[dict | None, tuple]:
+    """(the first audio a running plugin offers for `track`, or None; the
+    sources that did not answer within `timeout`, as "plugin:<id>"). Asked in
+    load order, each given `timeout` seconds; `passed()` true stops the asking:
+    the song was skipped past. Blocks; never on the GUI thread."""
+    slow = []
+    for p in list(_PLUGINS.values()):
+        if passed():
+            break
+        got = p.find_audio(track, timeout)
+        if got is SLOW:
+            _log(p.id, f"audio: no answer within {timeout:g}s")
+            slow.append(f"plugin:{p.id}")
+        elif got:
+            return got, tuple(slow)
+    return None, tuple(slow)
+
+
 def overlays() -> list[dict]:
     """What the running plugins show over the lyrics, in load order."""
     return [p.overlay for p in _PLUGINS.values() if p.running and p.overlay]
@@ -995,6 +1243,135 @@ def attach(state, toast, control=None, spotify=None, lyrics=None) -> None:
 
 def plugins() -> list[Plugin]:
     return list(_PLUGINS.values())
+
+
+# ---------------------------------------------------------------- audio effects (API 8)
+class _Stage:
+    """One plugin's api.audio_effect() as a stage of the Stereo Enhancer's chain (enhancer.
+    STAGE_SOURCE), run on the player's writer thread. A block goes to the plugin over its
+    socket and must come back within DEADLINE of the block's own time; else it passes by
+    untouched (counted in missed), and nothing more is sent until the late answer is in."""
+    DEADLINE = 0.5
+    HEAD = struct.Struct("<IIII")       # sequence, frames, rate, flags (1: reset)
+
+    def __init__(self, pid: str) -> None:
+        self.id = pid
+        self.lock = threading.Lock()
+        self.seq = 0
+        self.waiting: int | None = None # a sequence sent and not yet answered
+        self.buf = bytearray()
+        self.flags = 1
+        self.missed = 0
+        self.done = 0
+
+    def _plugin(self):
+        p = _PLUGINS.get(self.id)
+        return p if p is not None and p.running and p.effect is not None and p.fx_sock is not None else None
+
+    def live(self) -> bool:
+        return self._plugin() is not None
+
+    @property
+    def latency_s(self) -> float:
+        p = self._plugin()
+        return float(p.effect["latency"]) if p is not None else 0.0
+
+    def reset(self) -> None:
+        self.flags = 1
+
+    def _answer(self, sock, until: float) -> tuple | None:
+        """(sequence, data) of the next answer, read by `until`; None when not all in by then."""
+        while True:
+            if len(self.buf) >= self.HEAD.size:
+                seq, frames, _r, _f = self.HEAD.unpack_from(self.buf)
+                need = self.HEAD.size + frames * 8
+                if len(self.buf) >= need:
+                    data = bytes(self.buf[self.HEAD.size:need])
+                    del self.buf[:need]
+                    return seq, data
+            sock.settimeout(max(0.0, until - time.monotonic()))   # past it: one look, not blocking
+            try:
+                got = sock.recv(1 << 16)
+            except (socket.timeout, BlockingIOError, InterruptedError):
+                return None
+            if not got:
+                raise OSError("the plugin closed its audio channel")
+            self.buf += got
+
+    def __call__(self, x):
+        import numpy as np
+        p = self._plugin()
+        if p is None:
+            return None
+        n, rate = len(x), 48000
+        with self.lock:
+            sock = p.fx_sock
+            if sock is None:
+                return None
+            try:
+                if self.waiting is not None:            # a late one: in now, or still passed by
+                    got = self._answer(sock, time.monotonic())
+                    if got is None:
+                        self.missed += 1
+                        return None
+                    self.waiting = None
+                rate = int(getattr(self, "rate", rate))
+                self.seq = (self.seq + 1) & 0xFFFFFFFF
+                sock.settimeout(0.05)
+                sock.sendall(self.HEAD.pack(self.seq, n, rate, self.flags)
+                             + np.ascontiguousarray(x, np.float32).tobytes())
+                self.flags = 0
+                got = self._answer(sock, time.monotonic() + max(0.002, n / rate * self.DEADLINE))
+                if got is None:
+                    self.waiting, self.missed = self.seq, self.missed + 1
+                    return None
+                seq, data = got
+                if seq != self.seq or len(data) != n * 8:
+                    return None
+                self.done += 1
+                return np.frombuffer(data, np.float32).reshape(n, 2)
+            except OSError:
+                self.missed += 1
+                return None
+
+
+_STAGES: dict[str, _Stage] = {}
+
+
+def effect_stages(ids: list, rate: int) -> list:
+    """The Stereo Enhancer's plugin stages for `ids`, in order (enhancer.STAGE_SOURCE). One stage
+    per plugin, kept: a plugin started later is taken up by the stage already in the chain."""
+    out = []
+    for pid in ids:
+        st = _STAGES.get(pid)
+        if st is None:
+            st = _STAGES[pid] = _Stage(pid)
+        st.rate = rate
+        out.append(st)
+    return out
+
+
+def effects() -> list[tuple[str, str, bool]]:
+    """(id, name, running with an effect) of every installed plugin that may be one."""
+    return [(p.id, p.name, p.running and p.effect is not None) for p in _PLUGINS.values()
+            if permissions(p.manifest)["audio_effect"]]
+
+
+def effect_stats(pid: str) -> tuple[int, int]:
+    """(blocks done, blocks passed by) of a plugin's stage."""
+    st = _STAGES.get(pid)
+    return (st.done, st.missed) if st is not None else (0, 0)
+
+
+def _hook_enhancer() -> None:
+    try:
+        import enhancer
+        enhancer.STAGE_SOURCE[0] = effect_stages
+    except Exception:                                       # noqa: BLE001
+        pass
+
+
+_hook_enhancer()
 
 
 def renderers() -> list[str]:
@@ -1067,6 +1444,9 @@ def menu_sections(taken: set) -> tuple[list, dict]:
             _notes[name] = str(p.manifest["note"])
         rows = [(p.name, PREFIX + p.id, "bool", None)]
         keys = [PREFIX + p.id]
+        if permissions(p.manifest)["home_servers"]:
+            rows.append(("Home servers", f"{PREFIX}{p.id}.{HOME}", "bool", None))
+            keys.append(f"{PREFIX}{p.id}.{HOME}")
         for s in p.manifest.get("settings") or []:
             if "heading" in s:
                 keys.append(("h", str(s["heading"])))
@@ -1114,6 +1494,8 @@ def value(key: str):
         return None
     if sub is None:
         return p.values["on"] and not p.error
+    if sub == HOME:
+        return p.home_on()
     s = p.settings.get(sub)
     return None if s is None or s["kind"] == "action" else p.values.get(sub)
 
@@ -1150,6 +1532,11 @@ def change(key: str, value) -> None:
         else:
             p.error = ""
             p.stop()
+        return
+    if sub == HOME:
+        if permissions(p.manifest)["home_servers"]:
+            p.values[HOME] = bool(value)        # the proxy and audio_answer ask at each use
+            p.save()
         return
     if sub in p.settings:
         p.put(sub, value)

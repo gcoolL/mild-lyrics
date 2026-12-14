@@ -66,6 +66,55 @@ def lan_ip(toward: str) -> str:
         s.close()
 
 
+# ---------------------------------------------------------------- the Stereo Enhancer, for the device
+FX_KEEP = 6             # rendered songs kept (a song cast again, a preset back and forth)
+
+
+def fx_dir() -> str:
+    import tempfile
+    d = os.path.join(tempfile.gettempdir(), f"mild-lyrics-cast-{os.getuid() if hasattr(os, 'getuid') else 'me'}")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def render_fx(src: str, state, rate: int = 48000) -> str:
+    """`src` (a file or the loopback relay's link) through the enhancer's ffmpeg graph, as a FLAC
+    a device can fetch and seek in like any file: 3-5 s for a 4-minute song (12-13, i7-1255U),
+    on the cast worker. Cached by song and settings; the oldest dropped past FX_KEEP."""
+    import hashlib
+    import json
+    import shutil
+    import subprocess
+    import enhancer
+    d = fx_dir()
+    key = hashlib.sha1(json.dumps([src, state.to_dict(), rate], sort_keys=True).encode()).hexdigest()[:20]
+    out = os.path.join(d, f"fx-{key}.flac")
+    if os.path.exists(out):
+        os.utime(out)
+        return out
+    extra, fc = enhancer.ffmpeg_graph(state, rate, d)
+    tmp = f"{out}.{os.getpid()}-{threading.get_ident()}.part"     # two at once never share one
+    r = subprocess.run([shutil.which("ffmpeg") or "ffmpeg", "-nostdin", "-v", "error", "-y", "-i", src, *extra,
+                        "-filter_complex", fc, "-map", "[fx]", "-map_metadata", "-1", "-ar", str(rate),
+                        "-c:a", "flac", "-compression_level", "1", "-f", "flac", tmp],
+                       capture_output=True, timeout=600)
+    if r.returncode != 0 or not os.path.exists(tmp):
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise OSError("the enhancer's render failed: " + r.stderr.decode("utf-8", "replace")[-200:])
+    os.replace(tmp, out)
+    old = sorted((f for f in os.listdir(d) if f.startswith("fx-") and f.endswith(".flac")),
+                 key=lambda f: os.path.getmtime(os.path.join(d, f)))
+    for f in old[:-FX_KEEP]:
+        try:
+            os.remove(os.path.join(d, f))
+        except OSError:
+            pass
+    return out
+
+
 # ---------------------------------------------------------------- the song, served to the device
 class _Serve(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -425,6 +474,7 @@ class CastPlayer(QObject):
         self._jobs: list = []
         self._wake = threading.Event()
         self._closed = False
+        self.fx = None                      # the Stereo Enhancer (enhancer.State, on) or None: rendered for the device
         self._polled.connect(self._took)
         threading.Thread(target=self._work, name="cast-device", daemon=True).start()
         self._timer = QTimer(self, interval=POLL_MS, timeout=lambda: self.ask("poll"))
@@ -448,6 +498,8 @@ class CastPlayer(QObject):
                         t = time.monotonic()
                         got = self.dev.poll()
                         self._polled.emit((got, (t + time.monotonic()) / 2))
+                    elif what == "load_src":
+                        self._load_src(*args)
                     else:
                         getattr(self.dev, what)(*args)
                         self._fails = 0
@@ -488,11 +540,51 @@ class CastPlayer(QObject):
             ext = os.path.splitext(src)[1].lower() if self._src.isLocalFile() else ""
             title, artist, art = self.meta()
             self._loaded_at = time.monotonic()
-            self.ask("load", self.lan.url_for(src), MIME.get(ext, "audio/mp4"), title, artist, art)
+            if self.fx is not None:
+                self.ask("load_src", src, title, artist, art, 0.0)
+            else:
+                self.ask("load", self.lan.url_for(src), MIME.get(ext, "audio/mp4"), title, artist, art)
         else:
             self.ask("play")
         self._at = time.monotonic()
         self._set(None, QMediaPlayer.PlaybackState.PlayingState)
+
+    def set_fx(self, state) -> None:
+        """The enhancer on (a State) or off (None). Mid-song the song is rendered again and loaded
+        where it is; a drag's run of changes makes one render, of the last."""
+        import copy
+        self.fx = copy.deepcopy(state) if state is not None and state.on else None
+        if not self._want_play or self._src.isEmpty():
+            return
+        if any(j[0] == "load_src" for j in self._jobs):
+            return                          # the waiting one reads self.fx when it runs
+        src = self._src.toLocalFile() if self._src.isLocalFile() else self._src.toString()
+        title, artist, art = self.meta()
+        self.ask("load_src", src, title, artist, art, None)
+
+    def _load_src(self, src: str, title: str, artist: str, art: str, at) -> None:
+        """On the worker: the song as it is to be heard (rendered when the enhancer is on), loaded;
+        `at` None: where it has got to now (a change mid-song), the render's time included."""
+        fx = self.fx
+        if fx is not None:
+            url, mime = self.lan.url_for(render_fx(src, fx)), "audio/flac"
+        else:
+            ext = os.path.splitext(src)[1].lower() if not src.startswith("http") else ""
+            url, mime = self.lan.url_for(src), MIME.get(ext, "audio/mp4")
+        if at is None:
+            at = self.position() / 1000.0
+        self._loaded_at = time.monotonic()
+        self.dev.load(url, mime, title, artist, art)
+        if at > 1.0:
+            until = time.monotonic() + 6.0  # a device seeks once it plays the new link
+            while time.monotonic() < until and not self._closed:
+                if self.dev.poll()[0] == "playing":
+                    break
+                time.sleep(0.2)
+            self.dev.seek(at)
+            self._seek_at = time.monotonic()
+        if self._state == QMediaPlayer.PlaybackState.PausedState:
+            self.dev.pause()
 
     def pause(self) -> None:
         self._pos, self._at = self.position() / 1000.0, time.monotonic()

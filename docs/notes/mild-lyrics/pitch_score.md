@@ -72,3 +72,36 @@ In the test, a 220 Hz tone at 0.006 amplitude, with breath noise at 40% of
 it, gave no pitch through the reference's gate. Through the mic's gate,
 more than 60% of frames read the right note.
 Tests: test_pitch_score 30. Still never run with a real microphone.
+
+## 2026-12-10 — scoring while the vocal is still being split
+
+Shift+K answered "the vocal is still being split" until the whole
+`<key>_vocal.flac` was written. On the CPU that took 167 s for one song in
+the log. All that time Sing already had the vocal out where it played,
+because the split runs from the playing position. The flac was there and
+scoring started at once only when the split had finished.
+
+Now Shift+K starts as soon as any chunk is split (`Separator.peek` finds
+the song's Voice without asking for a split). `Run` follows the Voice
+instead of the file: every 0.25 s it looks at `ready`, and makes the
+readings whose 40 ms window, plus the low-pass's reach, lies wholly in
+split chunks. `span16k` reads just that part of the memory map. It gives
+the same samples as `to_mono16k` on the whole (that is now built on it),
+so the readings match the finished file's. A line joins the scorer once
+all its syllables are read, so `Scorer.judged` is kept by lyric line,
+not row position. A line that joins after it was sung is judged on what
+was heard (kept from the start). Until a line is there the lane says "the
+notes come as the vocal is split…".
+
+The file is still used when it is there. With no Voice at all it still
+says "still being split". A failed split now says why, and a stream not
+saved yet says "Sing is still fetching this song" instead.
+
+Cost: 1000 readings (10 s) at a time; one 5.8 s chunk is about 30 ms
+`span16k` + 140 ms `yin` (noise, busy machine), on the reference thread
+as before. Total work is the same as reading the finished file.
+
+Tested in a scratch script (no audio out, no microphone): chunks landing
+from 12 s in, lines joining in that order, the notes equal to the
+whole-file targets, judging by line, a failed split, and `pitch_refused`
+in each state.

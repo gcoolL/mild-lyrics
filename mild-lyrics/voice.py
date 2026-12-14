@@ -16,8 +16,21 @@ import sys
 import time
 from collections import deque
 
-import numpy as np
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
+
+
+class _LazyNumpy:
+    """numpy on first use: imported here it was 120ms of every launch (listen_along ->
+    listen_voice -> voice), where lyrics_gui loads it later on a thread. Annotations are
+    strings (__future__), so only calls reach it. 2026-12-05."""
+
+    def __getattr__(self, name):
+        import numpy
+        globals()["np"] = numpy
+        return getattr(numpy, name)
+
+
+np = _LazyNumpy()
 
 MAGIC = b"\x00MLV"        # never a QUIC packet (fixed bit clear), a punch or STUN
 RATE = 16000

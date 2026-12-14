@@ -1,6 +1,6 @@
 """Every lyric provider: Spicy Lyrics, asked first and alone by track id, then
 the chain (amll-ttml-db, blends, NetEase, Kugou, QQ, Kuwo, lrc.red, LRCLIB,
-Genius). All converted to spicy_lyrics.timeline()'s shape."""
+Genius). All converted to lyric_doc.timeline()'s shape."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 
 import offload
-import spicy_lyrics as SL
+import lyric_doc as SL
 
 if os.name == "nt":
     # Windows' proxy bypass check resolves the host (getfqdn) on every
@@ -105,6 +105,7 @@ CACHE_DIR = _cache_root() / "sources"
 COMMUNITY_TTL = 3 * 86400.0
 MISS_TTL = 6 * 3600
 HIT_TTL = 30 * 86400
+SPICY_MAX_AGE = 28 * 86400.0   # Spicy's terms: refetch or discard within 30 days of fetching
 SWEEP_EVERY = 86400
 
 RANK = {"none": 0, "static": 1, "line": 2, "syllable": 3}
@@ -361,7 +362,8 @@ def _hush_from(url: str, e) -> None:
                                time.monotonic() + min(after, _HUSH_MAX))
 
 
-def _get(url: str, accept: str = "*/*") -> bytes | None:
+def _get(url: str, accept: str = "*/*", body: bytes | None = None) -> bytes | None:
+    """The URL's answer, or None; `body` makes it a POST of that JSON."""
     if not _walking():
         return None
     if _hushed(url):
@@ -369,7 +371,10 @@ def _get(url: str, accept: str = "*/*") -> bytes | None:
         return None
     host = urllib.parse.urlsplit(url).hostname or ""
     ua = LRCRED_UA if any(host == h or host.endswith("." + h) for h in BINI_HOSTS) else UA
-    req = urllib.request.Request(url, headers={"User-Agent": ua, "Accept": accept})
+    heads = {"User-Agent": ua, "Accept": accept}
+    if body is not None:
+        heads["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=body, headers=heads)
     wait = _patience(url)
     with _gate(url):
         if not _walking():
@@ -966,13 +971,21 @@ SPICY_RELAY_SOLVE_FOR = 120.0
 SPICY_RELAY_STUCK = 300.0
 SPICY_RELAY_PASS = _cache_root() / "spicy-relay-pass.json"
 
-SPICY_KEY_FILE = config_root() / "spicy-key.txt"
+SPICY_KEY_FILE = config_root() / "spicy-key.txt"   # an older version's key: only cleared now
 
 SPICY_DIR = _cache_root() / "spicy"
-SPICY_REV = 1
+SPICY_REV = 2            # 2: the document is stored as the API sent it (see _spicy_docked)
 
 _spicy_hushed = 0.0
 _spicy_hushed_why = ""
+
+SPICY_RETIRED = ("sdk_only", "approved_only")
+
+# The client SDK's own refusals that no retry fixes; it reports them with
+# status 0, which would otherwise read as an outage. "bridge_missing" is ours:
+# the helper that hosts the SDK cannot start here (see spicy_bridge).
+SPICY_SDK_FINAL = ("invalid_argument", "not_browser", "destroyed", "frame_blocked",
+                   "sdk_outdated", "bridge_missing", "sdk_key_missing")
 
 SPICY_LIMIT: dict = {}
 
@@ -994,7 +1007,7 @@ class SpicyError(Exception):
         so "Upstream lyrics access is temporarily unavailable" said on the
         screen is news about somebody else's server and nothing to act on.
         """
-        return (not self.key_fault
+        return (not self.key_fault and self.code not in SPICY_SDK_FINAL
                 and (self.status == 0 or self.status >= 500
                      or self.status == 429 or self.status == 408
                      or self.code.startswith("upstream")
@@ -1012,8 +1025,25 @@ class SpicyError(Exception):
                           "missing_scope", "origin_not_allowed",
                           "origins_not_configured", "application_paused",
                           "application_suspended", "application_deleted",
-                          "user_suspended"))
+                          "user_suspended", "sdk_only", "approved_only",
+                          "not_approved", "wrong_app_type", "endpoint_disabled",
+                          "sdk_key_missing"))
 
+    @property
+    def retired(self) -> bool:
+        """Whether /v1 refuses this key for good: Spicy's move to approved
+        apps, where a client key works only through its browser SDK
+        (`sdk_only`) or not at all (`approved_only`)."""
+        return self.code in SPICY_RETIRED
+
+
+
+_spicy_fault: list = [None]      # the last answer, where it refused the key
+
+
+def spicy_fault() -> SpicyError | None:
+    """Whether Spicy's last answer refused (a key_fault): that refusal, else None."""
+    return _spicy_fault[0]
 
 
 # --------------------------------------------------------------------------
@@ -1220,13 +1250,16 @@ def _spicy_budget(headers) -> None:
 
 
 def _spicy_ask(path: str, timeout: float = TIMEOUT) -> dict:
-    """One GET of the API through its relay (path with its query): the envelope of
-    a 200; any other answer raises SpicyError, and a 429 hushes every Spicy request
-    for its wait."""
+    """One GET of the API (path with its query), always through the Spicy
+    Lyrics relay (_spicy_relayed). The envelope of a 200; any other answer
+    raises SpicyError, and a 429 hushes every Spicy request for its wait."""
     left = _spicy_hushed - time.monotonic()
     if left > 0:
         raise SpicyError(f"{_spicy_hushed_why or 'asked to wait'}; "
                          f"{left:.0f}s left", code="rate_limited", after=left)
+    low = _spicy_reserved()
+    if low is not None:
+        raise low
     return _spicy_relayed(path, timeout)
 
 
@@ -1237,6 +1270,7 @@ def _spicy_open(req: urllib.request.Request, base: str, timeout: float) -> dict:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 raw = r.read()
                 _spicy_budget(r.headers)
+                _spicy_fault[0] = None
                 return _spicy_envelope(raw, r.status)
     except urllib.error.HTTPError as exc:
         try:
@@ -1249,6 +1283,8 @@ def _spicy_open(req: urllib.request.Request, base: str, timeout: float) -> dict:
         bad = _spicy_refused(exc.code, body, wait)
         if exc.code == 429 and bad.code in ("rate_limited", ""):
             _spicy_hush(wait, str(bad) or "rate limited")
+        if bad.key_fault:
+            _spicy_fault[0] = bad
         raise bad from None
     except urllib.error.URLError as exc:
         raise SpicyError(f"could not reach {base} ({exc.reason})") from None
@@ -1463,6 +1499,37 @@ def _spicy_relayed(path: str, timeout: float) -> dict:
 
 
 SPICY_RESERVE = 10        # of the window, kept for lyrics: a look-ahead search waits below it
+# The relay's window is small (30 a minute, shared by everything on this machine), so
+# every request made off the screen (spicy_background) stops at SPICY_RESERVE too, not
+# only look-ahead searches: fetch-ahead spent it, and the song on screen got another
+# source first and Spicy only after the window reset (2026-12-13).
+_spicy_bg = threading.local()
+
+
+class spicy_background:
+    """`with LS.spicy_background():` -- Spicy requests made in it on this thread
+    leave SPICY_RESERVE of the window for the song on screen."""
+
+    def __enter__(self):
+        self.was = getattr(_spicy_bg, "on", False)
+        _spicy_bg.on = True
+        return self
+
+    def __exit__(self, *_exc):
+        _spicy_bg.on = self.was
+        return False
+
+
+def _spicy_reserved() -> SpicyError | None:
+    """The refusal for a background request while the window is low, else None."""
+    if not getattr(_spicy_bg, "on", False):
+        return None
+    lim = SPICY_LIMIT
+    reset_in = float(lim.get("reset") or 0) - (time.time() - float(lim.get("at") or 0))
+    if lim.get("limit") and lim.get("left", 0) < SPICY_RESERVE and reset_in > 0:
+        return SpicyError(f"{lim['left']} of the window left, kept for the song on screen",
+                          code="reserved", after=reset_in)
+    return None
 SPICY_SAME_CUT = 2.0      # seconds: another exact result this close is the same cut, pressed again
 _found: dict = {}         # (title, artist, album, sec) -> results, this run
 _found_failed: dict = {}  # the same key -> (until, SpicyError), as spicy_lyrics keeps them
@@ -1493,7 +1560,7 @@ def spicy_search(title: str, artist: str = "", album: str = "", sec: float = 0.0
     try:
         got = _spicy_ask(path, timeout)
     except SpicyError as exc:
-        if exc.temporary:
+        if exc.temporary and exc.code != "reserved":
             if len(_found_failed) > 256:
                 _found_failed.clear()
             _found_failed[key] = (time.monotonic() + max(exc.after, SPICY_FAIL_WAIT), exc)
@@ -1509,18 +1576,54 @@ def spicy_search(title: str, artist: str = "", album: str = "", sec: float = 0.0
 def spicy_track_id(title: str, artist: str, album: str = "", sec: float = 0.0,
                    clean: bool = False, look_ahead: bool = False) -> str:
     """The Spotify id Spicy's search names `exact` first, "" where none is; the explicit
-    pressing of that cut where another exact result is one (the clean one with `clean`)."""
-    rows = spicy_search(title, artist, album, sec, look_ahead)
+    pressing of that cut where another exact result is one (the clean one with `clean`).
+
+    Asked without the album: an edition's name ("Hot Fuss (Deluxe Edition)") makes the
+    search miss the song outright. The album is only sent where the name alone is
+    ambiguous -- releases with the same title and artists (featured ones included) that
+    differ in length -- and only taken where that search names one of them exact."""
+    rows = spicy_search(title, artist, "", sec, look_ahead)
     if not rows or rows[0].get("tier") != "exact":
         return ""
     top = rows[0]
+    if (album or "").strip() and _releases_differ(top, rows):
+        try:
+            named = spicy_search(title, artist, album, sec, look_ahead)
+        except SpicyError:
+            named = []
+        if named and named[0].get("tier") == "exact" and _same_release(named[0], top):
+            return _pressing(named[0], named, clean)
+    return _pressing(top, rows, clean)
+
+
+def _pressing(top: dict, rows: list, clean: bool) -> str:
+    """`top`'s id, or the explicit (clean with `clean`) pressing of the same cut."""
     if bool(top.get("explicit")) == (not clean):
         return top["id"]
-    for r in rows[1:]:
-        if (r.get("tier") == "exact" and bool(r.get("explicit")) == (not clean)
+    for r in rows:
+        if (r is not top and r.get("tier") == "exact" and bool(r.get("explicit")) == (not clean)
                 and abs(float(r.get("duration") or 0) - float(top.get("duration") or 0)) <= SPICY_SAME_CUT):
             return r["id"]
     return top["id"]
+
+
+def _plain_name(s) -> str:
+    return " ".join(str(s or "").lower().split())
+
+
+def _same_release(a: dict, b: dict) -> bool:
+    """The same title (a "(feat. ...)" in it counts) by the same artists, featured ones included."""
+    return (_plain_name(a.get("title")) == _plain_name(b.get("title"))
+            and {_plain_name(x) for x in a.get("artists") or []}
+            == {_plain_name(x) for x in b.get("artists") or []})
+
+
+def _releases_differ(top: dict, rows: list) -> bool:
+    """Whether `rows` hold releases of `top`'s name and artists whose lengths are not one cut."""
+    lengths = [float(d or 0) for r in rows if _same_release(r, top)
+               for d in [r.get("duration")] + [v.get("duration") for v in r.get("variants") or []]]
+    lengths = [d for d in lengths if d > 0]
+    return len(lengths) > 1 and max(lengths) - min(lengths) > SPICY_SAME_CUT
 
 
 def _spicy_fetch(track: str, timeout: float = TIMEOUT) -> dict | None:
@@ -1533,29 +1636,50 @@ def _spicy_fetch(track: str, timeout: float = TIMEOUT) -> dict | None:
     try:
         got = _spicy_ask(f"/v1/lyrics/{tid}", timeout)
     except SpicyError as bad:
-        if bad.status == 404 and bad.code in ("lyrics_not_found", "not_found", ""):
+        if bad.status == 404 and bad.code in ("lyrics_not_found", "track_not_found",
+                                              "not_found", ""):
             return None
         raise
     doc = got.get("Body")
     if not isinstance(doc, dict):
         raise SpicyError("the answer carried no document", status=200)
-    return _spicy_docked(doc, tid)
+    return doc
 
 
-def _spicy_docked(doc: dict, tid: str) -> dict:
-    """A Spicy document as this project keeps it: zero-width spaces removed,
+def _spicy_docked(doc: dict, tid: str, at: float = 0.0) -> dict:
+    """A Spicy document as this program reads it: zero-width spaces removed,
     the catalogue code renamed, credits under TTMLUploadMetadata, the track
-    id filled."""
+    id filled, and marked as the API's (`_spicy`, fetched `_spicy_at`).
+
+    Applied on every read, never before storing: the terms forbid altering
+    the marks a response carries, so the cache holds what the API sent."""
     out = dict(SL.unzwsp_body(doc))
     was = str(out.get("source") or "")
     if was in SPICY_CODES:
         out["source"] = SPICY_CODES[was]
+    if was in ("", "unknown"):
+        out["_source_unknown"] = True
     credit = out.pop("UploadAttribution", None)
     if isinstance(credit, dict) and credit:
         out.setdefault("TTMLUploadMetadata", credit)
     if not out.get("id"):
         out["id"] = tid
+    out["_spicy"] = True
+    out["_spicy_at"] = float(at or time.time())
     return out
+
+
+def spicy_stale(doc) -> bool:
+    """Whether `doc` holds anything of Spicy's fetched longer ago than the
+    terms let it be kept (SPICY_MAX_AGE). A copy of the API's that cannot
+    say when it was fetched (kept before `_spicy_at` existed) is stale."""
+    if not spicy_made(doc):
+        return False
+    said = SL.payload(doc or {})
+    when = float(said.get("_spicy_at") or 0)
+    if not when:
+        return True
+    return time.time() - when > SPICY_MAX_AGE
 
 
 # --------------------------------------------------------------------------
@@ -1567,7 +1691,8 @@ def _spicy_path(track: str) -> pathlib.Path:
 
 def _spicy_record(track: str, touch: bool = True) -> dict | None:
     """The stored answer for a track, or None: a miss ages from when it was
-    taken (six hours), a hit from when it was last used."""
+    taken (six hours), a hit from when it was last used and, whatever its use,
+    is gone SPICY_MAX_AGE after it was fetched (deleted as it is refused)."""
     path = _spicy_path(track)
     try:
         rec = json.loads(path.read_text(encoding="utf-8"))
@@ -1576,28 +1701,48 @@ def _spicy_record(track: str, touch: bool = True) -> dict | None:
     if not isinstance(rec, dict) or rec.get("rev") != SPICY_REV:
         return None
     at = float(rec.get("at") or 0)
+    now = time.time()
     if not isinstance(rec.get("doc"), dict) or not rec["doc"]:
-        return None if time.time() - at > MISS_TTL else rec
+        return None if now - at > MISS_TTL else rec
+    if now - at > SPICY_MAX_AGE:
+        _unlink(path)
+        return None
     try:
         used = max(at, path.stat().st_mtime)
     except OSError:
         used = at
-    if time.time() - used > HIT_TTL:
+    if now - used > HIT_TTL:
         return None
-    if (str(rec["doc"].get("source") or "") == "spl"
-            and time.time() - at > COMMUNITY_TTL):
+    src = str(rec["doc"].get("source") or "")
+    if SPICY_CODES.get(src, src) == "spl" and now - at > COMMUNITY_TTL:
         return None
     if touch:
         _touch(path)
     return rec
 
 
-def _spicy_keep(track: str, doc: dict | None) -> None:
-    """Remember an answer, a nothing included. Never raises."""
+def _unlink(path: pathlib.Path) -> None:
+    """Delete one cache file. Never raises."""
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def _spicy_doc(rec: dict | None, track: str) -> dict | None:
+    """A stored record's document as the program reads it (_spicy_docked)."""
+    doc = (rec or {}).get("doc")
+    if not isinstance(doc, dict) or not doc:
+        return None
+    return _spicy_docked(doc, track, float(rec.get("at") or 0))
+
+
+def _spicy_keep(track: str, doc: dict | None, at: float = 0.0) -> None:
+    """Remember an answer as the API sent it, a nothing included. Never raises."""
     try:
         SPICY_DIR.mkdir(parents=True, exist_ok=True)
         _spicy_path(track).write_text(
-            json.dumps({"rev": SPICY_REV, "at": time.time(), "doc": doc or None},
+            json.dumps({"rev": SPICY_REV, "at": at or time.time(), "doc": doc or None},
                        ensure_ascii=False), encoding="utf-8")
     except Exception:                                    # noqa: BLE001
         pass
@@ -1610,9 +1755,7 @@ def spicy_held(track: str) -> dict | None:
     and for the ones that must not go to the network at all -- the benchmarks
     and the dataset builders, which walk thousands of ids.
     """
-    rec = _spicy_record(track)
-    doc = (rec or {}).get("doc")
-    return doc if isinstance(doc, dict) and doc else None
+    return _spicy_doc(_spicy_record(track), track)
 
 
 SPICY_FAIL_WAIT = 30.0
@@ -1630,15 +1773,14 @@ def spicy_lyrics(track: str, refresh: bool = False, timeout: float = TIMEOUT):
     if not refresh:
         rec = _spicy_record(track)
         if rec is not None:
-            doc = rec.get("doc")
-            return doc if isinstance(doc, dict) and doc else None
+            return _spicy_doc(rec, track)
     failed = _spicy_failed.get(track)
     if failed and time.monotonic() < failed[0]:
         raise failed[1]
     try:
         doc = _spicy_fetch(track, timeout=timeout)
     except SpicyError as exc:
-        if exc.temporary:
+        if exc.temporary and exc.code != "reserved":
             if len(_spicy_failed) > 256:
                 _spicy_failed.clear()
             _spicy_failed[track] = (time.monotonic()
@@ -1649,8 +1791,9 @@ def spicy_lyrics(track: str, refresh: bool = False, timeout: float = TIMEOUT):
                     return held
         raise
     _spicy_failed.pop(track, None)
-    _spicy_keep(track, doc)
-    return doc
+    at = time.time()
+    _spicy_keep(track, doc, at)
+    return _spicy_docked(doc, track, at) if doc else None
 
 
 def from_spicy(tid: str, meta: dict | None = None, local=None, **_kw):
@@ -1848,10 +1991,16 @@ def community_sync(body) -> bool:
 
 
 def spicy_made(body) -> bool:
-    """Whether the Spicy Lyrics API answered with this, whichever catalogue
-    -- the editor takes none of them in."""
+    """Whether the Spicy Lyrics API answered with this, whichever catalogue.
+    Its terms let these be shown, never downloaded: nothing saves, exports,
+    hands out or edits one -- Apple Music's is offered instead."""
     said = SL.payload(body or {})
-    return (str(said.get("_source") or "") == "spicy"
+    # `_spicy`: stamped on every document the API answered with (_spicy_docked),
+    # whatever its catalogue code says -- an "unknown" one included.
+    # `_alone`: a blend that lent nothing, so Spicy's sync as it came.
+    return (bool(said.get("_spicy"))
+            or str(said.get("_source") or "") == "spicy"
+            or str(said.get("_alone") or "") == "spicy"
             or str(said.get("source") or "") in ("spl", "aml", "spt"))
 
 
@@ -1898,7 +2047,9 @@ def spicy_page(offset: int, limit: int) -> list[dict]:
 
 
 def _sweep_spicy(now: float) -> int:
-    """The Spicy Lyrics cache, aged out by the same rule as the walk's."""
+    """The Spicy Lyrics cache, aged out by the same rule as the walk's, and
+    the twin-pressing ids past SPICY_MAX_AGE."""
+    _sweep_twins(now)
     if not SPICY_DIR.is_dir():
         return 0
     gone = 0
@@ -1911,6 +2062,26 @@ def _sweep_spicy(now: float) -> int:
         except OSError:
             pass
     return gone
+
+
+def _sweep_twins(now: float) -> None:
+    """spicy-twins.json without the entries older than SPICY_MAX_AGE. Never raises."""
+    global _twins
+    with _twins_lock:
+        if _twins is None:
+            try:
+                _twins = json.loads(SPICY_TWINS.read_text(encoding="utf-8"))
+            except Exception:                            # noqa: BLE001
+                return
+        kept = {k: v for k, v in _twins.items()
+                if isinstance(v, dict) and now - float(v.get("t") or 0) < SPICY_MAX_AGE}
+        if len(kept) == len(_twins):
+            return
+        _twins = kept
+        try:
+            SPICY_TWINS.write_text(json.dumps(_twins), encoding="utf-8")
+        except OSError:
+            pass
 
 
 def amll_index() -> dict:
@@ -2497,6 +2668,9 @@ ASIDE_REACH = 2.0
 BLEND_TAIL = 0.35
 BLEND_HOLD = 0.15
 BLEND_NEAR = 0.35
+# A donor that moved a line's start by less than this lent the line nothing (_blend's credit):
+# a blend credited to NetEase for trimming seven line ends was the base's own line sync (2026-12-08).
+BLEND_LENT = 0.1
 BLEND_FAR = 1.5
 BLEND_SAME = 0.55
 BLEND_JUMP = 0.75
@@ -3136,6 +3310,8 @@ def _last_end(ends: list[float]) -> float | None:
 
 def _words_from(doc) -> str:
     """What to call the document the lines were taken from."""
+    if (doc or {}).get("_source_unknown"):
+        return "Spicy Lyrics · source unknown"
     return {"aml": "Apple Music", "spl": "Spicy Lyrics community",
             "spt": "Spotify"}.get(str((doc or {}).get("source") or ""),
                                   "Spicy Lyrics")
@@ -3371,7 +3547,16 @@ def _reworded(donor, base):
         return donor
     doc = SL.payload(donor)
     key = "Content" if isinstance(doc.get("Content"), list) else "Lines"
-    return {**doc, key: out}
+    return {**doc, key: out, **spicy_stamp(base)}
+
+
+def spicy_stamp(src) -> dict:
+    """The keys that say a document carries Spicy's data, copied from `src`
+    where it does ({} where not): for a document made partly out of one."""
+    if not spicy_made(src):
+        return {}
+    said = SL.payload(src or {})
+    return {"_spicy": True, "_spicy_at": float(said.get("_spicy_at") or 0)}
 
 
 def _said(doc) -> str:
@@ -3971,7 +4156,7 @@ def _blend(base: dict, words: str, qq: dict | None, ne: dict | None,
             if who not in starts:
                 continue
             rest = {k: v for k, v in starts.items() if k != who}
-            if not rest or abs(_agree(rest) - start) > 1e-6:
+            if not rest or abs(_agree(rest) - start) >= BLEND_LENT:
                 used.add("spare" if who == "qq" and i in borrowed else who)
 
         asides = _peel_bracket(new, pool, start, _line_end(it), spoken)
@@ -4022,10 +4207,9 @@ def _blend(base: dict, words: str, qq: dict | None, ne: dict | None,
                 ends[who] = e + (start - was)
         end = _last_end(list(ends.values()))
         for who in ("qq", "ne"):
-            if who not in ends:
-                continue
-            rest = [v for k, v in ends.items() if k != who]
-            if not rest or abs((_last_end(rest) or end) - end) > 1e-6:
+            # A donor that only ended the line sooner (the soonest end wins) is not
+            # credited for it; one whose end is the only end there is, is.
+            if who in ends and len(ends) == 1:
                 used.add("spare" if who == "qq" and i in borrowed else who)
         if syls:
             end = max(end, syls[-1]["EndTime"]) if end is not None \
@@ -4233,9 +4417,10 @@ KRC_SLACK = 2.0
 NEAR = 6.0
 
 
-def _json(url: str, accept: str = "application/json"):
-    """A JSON GET that answers None instead of raising, the way _get does."""
-    raw = _get(url, accept)
+def _json(url: str, accept: str = "application/json", body: bytes | None = None):
+    """A JSON GET (a POST with `body`) that answers None instead of raising, the way
+    _get does."""
+    raw = _get(url, accept, body)
     if not raw:
         return None
     try:
@@ -4253,10 +4438,19 @@ def _near(theirs, want: float, slack: float = NEAR) -> bool:
     return not (want > 0 and theirs > 0) or abs(theirs - want) <= slack
 
 
+def _unaccented(s: str) -> str:
+    """Accents taken off letters, for comparing names: Deezer bills the Tattoos-era tracks to
+    "Jason Derülo", Apple to "Jason Derulo" (2026-12-11: Trumpets got no Apple card and played as
+    Derülo). Only the combining accents go; kana and Hangul come back whole (NFC)."""
+    s = re.sub(r"[̀-ͯ]", "", unicodedata.normalize("NFKD", s or ""))
+    return unicodedata.normalize("NFC", s)
+
+
 def _who(text: str) -> list[str]:
-    """A credit line as the names in it, lead first. A leading "The" is dropped: Deezer credits
-    TRANSLATION-era tracks to "The Black Eyed Peas", Apple to "Black Eyed Peas"."""
-    names = (_norm(re.sub(r"^\s*the\s+(?=\S)", "", x, flags=re.I)) for x in NAMES_APART.split(text or ""))
+    """A credit line as the names in it, lead first, accents off. A leading "The" is dropped: Deezer
+    credits TRANSLATION-era tracks to "The Black Eyed Peas", Apple to "Black Eyed Peas"."""
+    names = (_norm(_unaccented(re.sub(r"^\s*the\s+(?=\S)", "", x, flags=re.I)))
+             for x in NAMES_APART.split(text or ""))
     return [n for n in names if n]
 
 
@@ -5486,6 +5680,7 @@ def _kugou(tid: str, meta: dict) -> dict | None:
 
 # --------------------------------------------------------------------------
 QQ_SEARCH = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp"
+QQ_SEARCH_NOW = "https://u.y.qq.com/cgi-bin/musicu.fcg"     # the search QQ's own player uses
 QQ_DOWN = "https://c.y.qq.com/qqmusic/fcgi-bin/lyric_download.fcg"
 QQ_TRIES = 3
 QRC_KEYS = (b"!@#)(NHL", b"123ZXC!@", b"!@#)(*$%")
@@ -5754,13 +5949,40 @@ def _qrc_items(text: str):
                           or QQ_CREDIT.match(body)))
 
 
+def _qq_rows(title: str, artist: str) -> list[dict]:
+    """QQ's search answer as the older anonymous search's rows (songid, songname, singer,
+    interval). Where that search fails -- HTTP 500 to every song for an hour on 2026-12-08,
+    while the rest of QQ answered -- the one QQ's own player uses now is asked instead, and
+    the first one's failure is only filed against the source when both fail."""
+    q = f"{title} {artist}".strip()
+    mine: dict = {}
+    got = _under(getattr(_WALK, "alive", None),
+                 lambda: _json(f"{QQ_SEARCH}?format=json&p=1&n=10&w={urllib.parse.quote(q)}"
+                               "&cr=1&t=0&aggr=1&lossless=0&flag_qc=0"),
+                 faults=mine)
+    if isinstance(got, dict) and not got.get("code"):
+        return ((got.get("data") or {}).get("song") or {}).get("list") or []
+    ask = {"comm": {"ct": 19, "cv": 1859, "uin": "0"},
+           "req": {"module": "music.search.SearchCgiService", "method": "DoSearchForQQMusicDesktop",
+                   "param": {"query": q, "search_type": 0, "num_per_page": 10, "page_num": 1,
+                             "grp": 1}}}
+    now = _json(QQ_SEARCH_NOW, body=json.dumps(ask).encode("utf-8"))
+    req = (now or {}).get("req") if isinstance(now, dict) else None
+    if not isinstance(req, dict) or req.get("code"):
+        outer = getattr(_WALK, "faults", None)
+        if outer is not None:
+            for k, v in mine.items():
+                outer.setdefault(k, v)
+        return []
+    rows = (((req.get("data") or {}).get("body") or {}).get("song") or {}).get("list") or []
+    return [{"songid": r.get("id"), "songname": r.get("name"), "singer": r.get("singer"),
+             "interval": r.get("interval")} for r in rows if isinstance(r, dict)]
+
+
 def _qq_hits(title: str, artist: str, want: float) -> list[tuple]:
-    """(id, QQ's own name and byline) for its likeliest copies via the older
-    anonymous search, checked on title, byline and length."""
-    q = urllib.parse.quote(f"{title} {artist}".strip())
-    got = _json(f"{QQ_SEARCH}?format=json&p=1&n=10&w={q}"
-                "&cr=1&t=0&aggr=1&lossless=0&flag_qc=0")
-    rows = (((got or {}).get("data") or {}).get("song") or {}).get("list") or []
+    """(id, QQ's own name and byline) for its likeliest copies (_qq_rows), checked on
+    title, byline and length."""
+    rows = _qq_rows(title, artist)
     out = []
     for row in rows:
         if not isinstance(row, dict) or not row.get("songid"):
@@ -5794,7 +6016,7 @@ def _qq_head(items: list[dict], name: str, artist: str,
                 and _same_artist(tail, artist)[1]):
             break
         items = items[1:]
-    who = set(_who(artist)) | {_norm(n) for n in (wrote or []) if _norm(n)}
+    who = set(_who(artist)) | {_norm(_unaccented(n)) for n in (wrote or []) if _norm(n)}
     out = []
     for it in items:
         said = QQ_SAYS.match(SL.line_text(it) or "")
@@ -6570,6 +6792,9 @@ def _cached(tid: str, touch: bool = True):
     at = float(rec.get("at") or 0)
     if not rec.get("doc"):
         return None if time.time() - at > MISS_TTL else rec
+    if spicy_stale(rec.get("doc")):
+        _unlink(path)
+        return None
     try:
         used = max(at, path.stat().st_mtime)
     except OSError:
@@ -6606,7 +6831,8 @@ def sweep(force: bool = False) -> int:
             at = float(rec.get("at") or 0)
             miss = "doc" in rec and not rec.get("doc")
             idle = now - max(at, path.stat().st_mtime)
-            stale = (now - at > MISS_TTL) if miss else (idle > HIT_TTL)
+            stale = ((now - at > MISS_TTL) if miss
+                     else (idle > HIT_TTL or spicy_stale(rec.get("doc"))))
         except Exception:
             stale = True
         if not stale:
@@ -8837,6 +9063,8 @@ def uncensor(doc, tid: str, meta: dict, enabled=None, on_skip=None):
         got, mends = _unmask_with(out, lent)
         if mends:
             out = unlump(got)
+            if isinstance(out, dict):
+                out = {**out, **spicy_stamp(lent)}       # Spicy's words are in it now
             if not masked_words(out):
                 return out
     for name in UNMASK_FROM:

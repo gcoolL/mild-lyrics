@@ -11,16 +11,16 @@ import time
 
 import noconsole
 
-from PyQt6.QtCore import QPointF, QRectF, Qt, pyqtSignal
+from PyQt6.QtCore import QPointF, QRectF, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import (QColor, QFont, QFontMetricsF, QLinearGradient,
-                         QPainter, QPainterPath, QPen, QPixmap)
+                         QPainter, QPainterPath, QPen, QPixmap, QRegion)
 from PyQt6.QtWidgets import QWidget
 
 from . import gpu as GPU
 from . import model as M
 from . import theme as T
 from . import vocal_look as VL
-import spicy_lyrics as SL  # noqa: E402  (on the path model.py sets up)
+import lyric_doc as SL  # noqa: E402  (on the path model.py sets up)
 
 def _inks() -> None:
     """The palette, re-read. Called at import and again whenever the
@@ -45,12 +45,25 @@ def _inks() -> None:
 
 _inks()
 EDGE = 4.0
+SCRUB_EVERY = 0.05  # s between seeks while scrubbing a local file (app sets more for Spotify)
 SNAP = 8.0          # px from the playhead that a dragged time lands on it
 LINK = 2.0          # px apart that two edges count as one shared edge
 BEAT, BEAT_ELSE = "#2fb8b0", "#9a7bff"   # beat lines: teal, violet on a teal accent
 SHORTEST = 0.02     # s: no drag leaves a syllable shorter than this
 ANCHOR = 0.35
 SUBROWS = 3
+# Setting "wave_scroll": how the strip moves while it follows the song.
+# "sharp" and "smooth" draw the word blocks once into a picture wider than
+# the strip and slide it, as the envelope always was; sharp by whole pixels,
+# smooth between them (filtered, a little soft) while it moves. "redraw" draws
+# every block every frame, as before 2026-12-09: the most CPU.
+SCROLLS = ("sharp", "smooth", "redraw")
+KEPT = ("sharp", "smooth")
+# Smooth counts the strip as moving this long after its view last moved: a
+# paint in between (a tap, a hover) at the same view must not snap it onto
+# the pixel grid for one frame. Once it has stood still this long, a last
+# paint lays it sharp.
+SETTLE_S = 0.25
 PACE = 0.3          # s a placed syllable lasts, when nothing is timed yet
 
 
@@ -134,7 +147,9 @@ class Wave(QWidget):
     retimed = pyqtSignal(list)          # [(line, voice, syl, start, end)]
     let_go = pyqtSignal()
     picked = pyqtSignal(int, int, int)
-    scrubbed = pyqtSignal(float)
+    scrubbed = pyqtSignal(float)        # the pointer's time, every move of a scrub
+    scrub_began = pyqtSignal(float)
+    scrub_ended = pyqtSignal(float)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -174,6 +189,13 @@ class Wave(QWidget):
         self._lean = None           # Ctrl on a shared edge: (press x,) until it moves
         self._keep = None           # ...then (-1 or 1, the edge's time): its side
         self._seek_on_release = None
+        self._scrub = None          # time under the pointer while scrubbing, else None
+        self._scrub_sent = None     # (when, time) of the last seek sent while scrubbing
+        self.scrub_every = SCRUB_EVERY
+        self.scrub_seeks = True     # seek while scrubbing; a scrub_began slot may say no
+        self._scrub_timer = QTimer(self)
+        self._scrub_timer.setSingleShot(True)
+        self._scrub_timer.timeout.connect(self._scrub_send)
         self._snapped = False
         self._pix = None
         self._pix_at = None
@@ -182,6 +204,17 @@ class Wave(QWidget):
         self.lanes_all = True
         self.show_loose = True
         self.drag_edit = True
+        self.scroll = "sharp"
+        self._smooth_now = False
+        self._last_view = None
+        self._moved_at = -1e9
+        self._settle = QTimer(self)
+        self._settle.setSingleShot(True)
+        self._settle.timeout.connect(self.update)
+        self._blk = None            # the blocks' picture, see _blocks_kept
+        self._blk_at = None
+        self._blk_key = None
+        self._kept_ox = None        # where it was last laid, None if it was not
         self.gl_canvas = GPU.lay_over(self)
 
     def update(self, *a) -> None:
@@ -197,6 +230,25 @@ class Wave(QWidget):
 
     def t_of(self, x: float) -> float:
         return self.view_at + x / max(self.width(), 1) * self.span
+
+    def _on_grid(self, t: float) -> float:
+        """`t` moved to the nearest whole device pixel of the strip's scale:
+        two pictures laid from times on it land on whole pixels together."""
+        ratio = float(self.devicePixelRatioF() or 1.0)
+        px = max(self.span, 0.01) / max(self.width() * ratio, 1.0)
+        return round(t / px) * px
+
+    def _blit(self, p, x: float, pix) -> None:
+        """A kept picture, `x` across: filtered between pixels while smooth
+        scrolling moves it, else on the device pixel it is nearest."""
+        if self._smooth_now:
+            p.save()
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            p.drawPixmap(QPointF(x, 0.0), pix)
+            p.restore()
+            return
+        ratio = float(self.devicePixelRatioF() or 1.0)
+        p.drawPixmap(QPointF(round(x * ratio) / ratio, 0.0), pix)
 
     def centre(self, t: float) -> None:
         """Put `t` on the anchor. Deliberately not clamped at zero.
@@ -214,9 +266,13 @@ class Wave(QWidget):
     def set_pos(self, t: float, playing: bool) -> None:
         """Move the playhead and repaint if that moved anything; an unmoved
         strip still repaints every STILL_REPAINT seconds."""
+        if self._scrub is not None:
+            # Scrubbing: the playhead is the pointer's and the view holds
+            # still, or following would run the strip away under the pointer.
+            t = self._scrub
         was, view = self.pos, self.view_at
         self.pos = t
-        if self.follow and self._grab is None:
+        if self.follow and self._grab is None and self._scrub is None:
             self.view_at = t - self.span * ANCHOR
         if (t == was and self.view_at == view
                 and time.perf_counter() - self._painted_at < self.STILL_REPAINT):
@@ -248,17 +304,39 @@ class Wave(QWidget):
 
     def _paint(self, p: QPainter) -> None:
         self._painted_at = time.perf_counter()
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         W, H = self.width(), self.height()
-        p.fillRect(0, 0, W, H, BG)
-        self._grid(p, W, H)
-        self._envelope(p, W, H)
-        if self.region:
-            a, b = self.region
-            p.fillRect(QRectF(self.x_of(a), 0, self.x_of(b) - self.x_of(a), H),
-                       QColor(80, 200, 140, 28))
-        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        self._blocks(p, H)
+        # Sharp (and smooth, standing still): everything that belongs to the
+        # song is drawn for a view on the pixel grid, so the envelope, the
+        # blocks' picture and the grid step together; the playhead, which is
+        # the anchor's, is drawn for the true view and does not wobble.
+        real = self.view_at
+        kept = self.scroll in KEPT
+        if real != self._last_view:
+            self._moved_at = self._painted_at
+        self._last_view = real
+        self._smooth_now = (kept and self.scroll == "smooth"
+                            and self._painted_at - self._moved_at < SETTLE_S)
+        if self._smooth_now:
+            self._settle.start(int(SETTLE_S * 1000) + 30)
+        if kept and not self._smooth_now:
+            self.view_at = self._on_grid(real)
+        try:
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            p.fillRect(0, 0, W, H, BG)
+            if not kept:            # kept: on the envelope's picture
+                self._grid(p, W, H)
+            self._envelope(p, W, H)
+            if self.region:
+                a, b = self.region
+                p.fillRect(QRectF(self.x_of(a), 0,
+                                  self.x_of(b) - self.x_of(a), H),
+                           QColor(80, 200, 140, 28))
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            self._blocks(p, H)
+            bx = (None if self._beat_hit is None
+                  else self.x_of(self._beat_hit))
+        finally:
+            self.view_at = real
         x = self.x_of(self.pos)
         if -2 <= x <= W + 2:
             for width, alpha in ((7.0, 26), (4.0, 46)):
@@ -267,24 +345,35 @@ class Wave(QWidget):
             p.setPen(QPen(HEAD, 3.0 if self._snapped and self._beat_hit is None
                           else 1.6))
             p.drawLine(QPointF(x, 0), QPointF(x, H))
-        if self._beat_hit is not None:
-            bx = self.x_of(self._beat_hit)
+        if bx is not None:
             hue = BEAT if T.q(T.LEAD).name() != BEAT else BEAT_ELSE
             p.setPen(QPen(T.q(hue, 230), 2.0))
             p.drawLine(QPointF(bx, 0), QPointF(bx, H))
 
-    def _grid(self, p, W: int, H: int) -> None:
+    def _grid(self, p, W: int, H: int, at: float | None = None,
+              span: float | None = None) -> None:
+        """Seconds (or 5s, 15s) marked down the strip, and the time outside the
+        song shaded; for the view, or `at` .. `at` + `span` drawn `W` wide
+        (the kept picture, see _envelope)."""
         step = 1.0 if self.span <= 20 else (5.0 if self.span <= 60 else 15.0)
+        at = self.view_at if at is None else at
+        span = self.span if span is None else span
+        scale = W / max(span, 0.01)
+
+        def x_of(t: float) -> float:
+            # Rounded past float noise: a line on a whole pixel lands on the
+            # same one whichever picture or view it is drawn for.
+            return round((t - at) * scale, 6)
+
         p.setFont(T.font(10, 500, mono=True))
-        for a, b in ((self.view_at, 0.0),
-                     (self.length, self.view_at + self.span)):
+        for a, b in ((at, 0.0), (self.length, at + span)):
             if self.length and b > a:
-                x0, x1 = self.x_of(max(a, self.view_at)), self.x_of(b)
+                x0, x1 = x_of(max(a, at)), x_of(b)
                 if x1 > x0:
                     p.fillRect(QRectF(x0, 0, x1 - x0, H), T.q("#000000", 60))
-        t = step * int(self.view_at / step)
-        while t < self.view_at + self.span:
-            x = self.x_of(t)
+        t = step * int(at / step)
+        while t < at + span:
+            x = x_of(t)
             p.setPen(QPen(GRID, 1))
             p.drawLine(QPointF(x, 0), QPointF(x, H))
             if t >= 0 and (not self.length or t <= self.length):
@@ -329,6 +418,8 @@ class Wave(QWidget):
         every frame."""
         have_vocal = self._picture() is not None
         if W < 2 or (not have_vocal and (self.env is None or not len(self.env))):
+            if self.scroll in KEPT:
+                self._grid(p, W, H)
             p.setPen(QPen(T.q(T.FAINT), 1))
             p.setFont(T.font(12, 500))
             p.drawText(QRectF(0, H * 0.06, W, H * 0.3),
@@ -342,22 +433,31 @@ class Wave(QWidget):
                  bool(self.show_vocal), bool(self.show_marks),
                  self.vocal is not None, bool(self.show_spec),
                  self.spec is not None, self._beat_serial,
-                 bool(self.show_beats), int(self.beat_snap))
+                 bool(self.show_beats), int(self.beat_snap),
+                 self.scroll in KEPT, T.LOOK, T.FAINT, GRID.rgba(),
+                 T.font(10, 500, mono=True).key())
         at = getattr(self, "_pix_at", None)
         stale = (self._pix is None or getattr(self, "_pix_shape", None) != shape
                  or at is None or self.view_at < at
                  or self.view_at + self.span > at + span)
         if stale:
             at = self.view_at - (span - self.span) / 2.0
+            if self.scroll in KEPT:
+                at = self._on_grid(at)
             ratio = float(self.devicePixelRatioF() or 1.0)
             pix = QPixmap(int(wide * ratio), int(H * ratio))
             pix.setDevicePixelRatio(ratio)
             pix.fill(Qt.GlobalColor.transparent)
             q = QPainter(pix)
             q.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            if self.scroll in KEPT:
+                self._grid(q, wide, H, at, span)
             self._paint_envelope(q, wide, H, at, span)
             q.end()
             self._pix, self._pix_at, self._pix_shape = pix, at, shape
+        if self.scroll in KEPT:
+            self._blit(p, -(self.view_at - at) / self.span * W, self._pix)
+            return
         p.drawPixmap(int(round(-(self.view_at - at) / self.span * W)), 0,
                      self._pix)
 
@@ -549,12 +649,15 @@ class Wave(QWidget):
         self._pix = None
         self.update()
 
-    def _visible(self) -> list[int]:
-        """Every line with anything to draw inside the view."""
+    def _visible(self, at: float | None = None,
+                 span: float | None = None) -> list[int]:
+        """Every line with anything to draw inside the view, or inside
+        `at` .. `at` + `span`."""
         st = self._sync()
         if st is None:
             return []
-        a, b = self.view_at, self.view_at + self.span
+        a = self.view_at if at is None else at
+        b = a + (self.span if span is None else span)
         vis = st["vis"]
         lo = bisect.bisect_left(vis, (a - st["longest"],))
         hi = bisect.bisect_right(vis, (b, float("inf")))
@@ -711,33 +814,20 @@ class Wave(QWidget):
         return top, room / max(1, shown)
 
     def _blocks(self, p, H: int) -> None:
+        self._kept_ox = None
         if self.doc is None:
             return
-        fm = QFontMetricsF(self.font())
-        vis = self._visible()
         pack = self._packing()
         total, shown = self.lane_counts(pack)
         top, lane_h = self._bands(H, shown)
         self._drawn = []
-        want = {tuple(x) if isinstance(x, tuple) else (x, 0) for x in self.shown}
-        todo, top_of = [], {}
-        for i in vis:
-            ln = self.doc.lines[i]
-            for voice, g in enumerate(ln.groups()):
-                lane = pack["where"].get((i, voice), 0)
-                if lane >= shown:
-                    continue
-                todo.append((i, voice, g, lane, (i, voice) in want,
-                             ln.agent != "v1"))
-                top_of[self._look_of(i, voice, g, todo[-1])] = len(todo) - 1
-        # A voice drawn exactly like one drawn over it later is hidden by it:
-        # a file of thousands of copies of one line stacked at one time drew
-        # them all, every frame.
-        for n in sorted(top_of.values()):
-            i, voice, g, lane, chosen, duet = todo[n]
-            hh = lane_h * (0.86 if voice == 0 else 0.78)
-            y = top + lane * lane_h + (lane_h - hh) / 2
-            self._group(p, i, voice, g, y, hh, chosen, duet, fm)
+        want = frozenset(tuple(x) if isinstance(x, tuple) else (x, 0)
+                         for x in self.shown)
+        # A block being dragged moves on every pointer move: drawn as it goes.
+        if self.scroll in KEPT and self._grab is None:
+            self._blocks_kept(p, H, pack, shown, top, lane_h, want)
+        else:
+            self._groups(p, pack, shown, top, lane_h, want)
         if (self.show_loose and self.cursor is not None
                 and 0 <= self.cursor[0] < len(self.doc.lines)):
             i = self.cursor[0]
@@ -745,9 +835,139 @@ class Wave(QWidget):
         if total > 1:
             self._lane_tags(p, pack["lanes"][:shown], top, lane_h)
 
-    def _look_of(self, i: int, voice: int, g, item) -> tuple:
-        """Everything `_group` draws a voice from but which line it is."""
-        cur = self.cursor
+    def _groups(self, p, pack: dict, shown: int, top: float, lane_h: float,
+                want: frozenset, at: float | None = None,
+                span: float | None = None, W: float | None = None,
+                keep: list | None = None) -> None:
+        """Every voice's blocks in the view, or in `at` .. `at` + `span` drawn
+        `W` wide. With `keep`, none lit (the kept picture: _blocks_kept), and
+        each block put in `keep` instead of `_drawn`."""
+        todo, top_of = [], {}
+        cur = None if keep is not None else self.cursor
+        for i in self._visible(at, span):
+            ln = self.doc.lines[i]
+            for voice, g in enumerate(ln.groups()):
+                lane = pack["where"].get((i, voice), 0)
+                if lane >= shown:
+                    continue
+                todo.append((i, voice, g, lane, (i, voice) in want,
+                             ln.agent != "v1"))
+                top_of[self._look_of(i, voice, g, todo[-1], cur)] = (
+                    len(todo) - 1)
+        # A voice drawn exactly like one drawn over it later is hidden by it:
+        # a file of thousands of copies of one line stacked at one time drew
+        # them all, every frame.
+        for n in sorted(top_of.values()):
+            i, voice, g, lane, chosen, duet = todo[n]
+            hh = lane_h * (0.86 if voice == 0 else 0.78)
+            y = top + lane * lane_h + (lane_h - hh) / 2
+            self._group(p, i, voice, g, y, hh, chosen, duet, at, span, W,
+                        keep)
+
+    def _blocks_kept(self, p, H: int, pack: dict, shown: int, top: float,
+                     lane_h: float, want: frozenset) -> None:
+        """The blocks from a picture OVERDRAW views wide, drawn once and
+        slid; drawn again only when what is on it changes or the view
+        leaves it. The blocks that light up -- the one being timed, the ones
+        under the playhead -- are cut out of it and drawn over it every frame,
+        each exactly as `_groups` would."""
+        W = self.width()
+        span = self.span
+        ratio = float(self.devicePixelRatioF() or 1.0)
+        wspan = span * self.OVERDRAW
+        f = self._block_font
+        key = (W, H, round(span, 4), ratio, id(self.doc), M.rev(), shown,
+               want, frozenset(self.chosen), self.roman_only, T.LOOK,
+               T.R_CHIP, T.CHIP, T.BACK, T.LEAD, T.LINE, T.DUET, T.TEXT,
+               LEAD.rgba(), LEAD_ON.rgba(), BACK.rgba(), BACK_ON.rgba(),
+               TEXT.rgba(), f.key())
+        at = self._blk_at
+        if (self._blk is None or self._blk_key != key or at is None
+                or self.view_at < at or self.view_at + span > at + wspan):
+            at = self._on_grid(self.view_at - (wspan - span) / 2.0)
+            pix = QPixmap(int(W * self.OVERDRAW * ratio), int(H * ratio))
+            pix.setDevicePixelRatio(ratio)
+            pix.fill(Qt.GlobalColor.transparent)
+            q = QPainter(pix)
+            q.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            items: list = []
+            try:
+                self._groups(q, pack, shown, top, lane_h, want, at, wspan,
+                             W * self.OVERDRAW, items)
+            finally:
+                q.end()
+            by_start = sorted(items, key=lambda it: it[0])
+            self._blk, self._blk_at, self._blk_key = pix, at, key
+            self._blk_items = items                 # in the order drawn
+            self._blk_by_start = by_start
+            self._blk_starts = [it[0] for it in by_start]
+            self._blk_long = max((it[1] - it[0] for it in items), default=0.0)
+            self._blk_of = {it[2:5]: it for it in items}
+        ox = -(self.view_at - at) / span * W
+        if not self._smooth_now:
+            ox = round(ox * ratio) / ratio
+        pos = self.pos
+        lo = bisect.bisect_left(self._blk_starts, pos - self._blk_long)
+        hi = bisect.bisect_right(self._blk_starts, pos)
+        lit = [it for it in self._blk_by_start[lo:hi] if it[1] >= pos]
+        cur = (self._blk_of.get(tuple(self.cursor))
+               if self.cursor is not None else None)
+        if cur is not None and all(it is not cur for it in lit):
+            lit.append(cur)
+        if lit:
+            # A lit block's edge is drawn half outside it, over the blocks it
+            # touches: those come out and go back too, all in the order they
+            # were drawn, so the edges they share overlap as they always did.
+            near = self._touching(lit, W)
+            clip = QRegion(0, 0, W, H)
+            for it in near:
+                clip = clip.subtracted(QRegion(
+                    it[5].translated(ox, 0).toAlignedRect()))
+            p.save()
+            p.setClipRegion(clip)
+            self._blit(p, ox, self._blk)
+            p.restore()
+            bfm = QFontMetricsF(f)
+            p.save()
+            p.translate(ox, 0)
+            for a, b, i, voice, k, r, chosen, duet, s, _n in near:
+                self._box(p, s, i, voice, k, r, (i, voice, k) == self.cursor,
+                          a <= pos <= b, chosen, duet, f, bfm)
+            p.restore()
+        else:
+            self._blit(p, ox, self._blk)
+        self._kept_ox = ox
+
+    def _touching(self, lit: list, W: int) -> list:
+        """`lit` and every kept block within a pixel of one of them, in the
+        order they were drawn."""
+        px = max(self.span, 0.01) / max(W, 1) * 2.0
+        starts, by_start = self._blk_starts, self._blk_by_start
+        got = {it[9]: it for it in lit}
+        for it in lit:
+            box = it[5].adjusted(-1, -1, 1, 1)
+            lo = bisect.bisect_left(starts, it[0] - px - self._blk_long)
+            hi = bisect.bisect_right(starts, it[1] + px)
+            for other in by_start[lo:hi]:
+                if other[9] not in got and other[5].intersects(box):
+                    got[other[9]] = other
+        return [got[n] for n in sorted(got)]
+
+    def _rects(self) -> list:
+        """(line, voice, syl, rect on the strip) for everything the last
+        paint put there, in the order it was drawn."""
+        drawn = list(getattr(self, "_drawn", []))
+        ox = self._kept_ox
+        if ox is None:
+            return drawn
+        return [(it[2], it[3], it[4], it[5].translated(ox, 0))
+                for it in self._blk_items] + drawn
+
+    def _look_of(self, i: int, voice: int, g, item, cur=()) -> tuple:
+        """Everything `_group` draws a voice from but which line it is
+        (with the cursor at `cur`, the strip's own if not given)."""
+        if cur == ():
+            cur = self.cursor
         return (item[3], voice, item[4], item[5],
                 cur[2] if cur is not None and tuple(cur[:2]) == (i, voice)
                 else None,
@@ -796,9 +1016,13 @@ class Wave(QWidget):
         return rows
 
     def _group(self, p, i: int, voice: int, g, y: float, h: float,
-               chosen: bool, duet: bool, fm) -> None:
-        base = LEAD if voice == 0 else BACK
-        lit = LEAD_ON if voice == 0 else BACK_ON
+               chosen: bool, duet: bool, at: float | None = None,
+               span: float | None = None, W: float | None = None,
+               keep: list | None = None) -> None:
+        """One voice's blocks; see _groups for `at`, `span`, `W`, `keep`."""
+        at = self.view_at if at is None else at
+        span = max(self.span if span is None else span, 0.01)
+        W = self.width() if W is None else W
         rows = self._rows(g)
         deep = (max(rows.values()) + 1) if rows else 1
         hh = h / deep
@@ -808,47 +1032,59 @@ class Wave(QWidget):
             if not s.timed:
                 continue
             a, b = s.start, max(s.end or s.start, s.start + 0.03)
-            x0, x1 = self.x_of(a), self.x_of(b)
-            if x1 < -40 or x0 > self.width() + 40:
+            x0, x1 = (a - at) / span * W, (b - at) / span * W
+            if x1 < -40 or x0 > W + 40:
                 continue
-            on = (i, voice, k) == self.cursor
-            live = a <= self.pos <= b
             r = QRectF(x0, y + rows.get(k, 0) * hh, max(2.0, x1 - x0), hh)
-            self._drawn.append((i, voice, k, r))
-            new = T.LOOK == "new"
-            fill = lit if (on or live) else base
-            playing = live and not on
-            if playing:
-                fill = QColor(lit)
-                fill.setAlpha(110)
-            if new and not (on or live):
-                fill = QColor(234, 234, 234, (84 if chosen else 56) if voice == 0
-                              else (60 if chosen else 40))
-            elif not chosen and not (on or live):
-                fill = T.q(T.CHIP if voice == 0 else T.BACK, 150)
-            p.setBrush(fill)
-            p.setPen(QPen(lit, 1.4) if playing else
-                     QPen(T.q(T.LEAD) if on else
-                          T.q(T.DUET, 150) if duet and voice == 0 and not new else
-                          QColor(234, 234, 234, 110 if chosen else 72) if new else
-                          T.q(T.LINE), 1))
-            p.drawRoundedRect(r, *_corner(r))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            if (i, voice, k) in self.chosen and not on:
-                p.setPen(QPen(T.q(T.LEAD), 1.8))
-                p.drawRoundedRect(r.adjusted(0.9, 0.9, -0.9, -0.9),
-                                  *_corner(r))
-            label = s.text
-            if self.roman_only and s.roman.strip() and SL.needs_roman(s.text):
-                label = s.roman.strip()
-            if r.width() > bfm.horizontalAdvance(label) + 6:
-                p.setFont(f)
-                p.setPen(QPen(ON_ACCENT if on else
-                              TEXT if (chosen or new) else
-                              T.q(T.TEXT, 215), 1))
-                p.drawText(r.adjusted(4, 0, -1, 0),
-                           int(Qt.AlignmentFlag.AlignVCenter), label)
-                p.setFont(self.font())
+            if keep is not None:
+                keep.append((a, b, i, voice, k, r, chosen, duet, s, len(keep)))
+                on = live = False
+            else:
+                self._drawn.append((i, voice, k, r))
+                on = (i, voice, k) == self.cursor
+                live = a <= self.pos <= b
+            self._box(p, s, i, voice, k, r, on, live, chosen, duet, f, bfm)
+
+    def _box(self, p, s, i: int, voice: int, k: int, r: QRectF, on: bool,
+             live: bool, chosen: bool, duet: bool, f, bfm) -> None:
+        """One syllable's block at `r`: `on` the one being timed, `live`
+        under the playhead."""
+        base = LEAD if voice == 0 else BACK
+        lit = LEAD_ON if voice == 0 else BACK_ON
+        new = T.LOOK == "new"
+        fill = lit if (on or live) else base
+        playing = live and not on
+        if playing:
+            fill = QColor(lit)
+            fill.setAlpha(110)
+        if new and not (on or live):
+            fill = QColor(234, 234, 234, (84 if chosen else 56) if voice == 0
+                          else (60 if chosen else 40))
+        elif not chosen and not (on or live):
+            fill = T.q(T.CHIP if voice == 0 else T.BACK, 150)
+        p.setBrush(fill)
+        p.setPen(QPen(lit, 1.4) if playing else
+                 QPen(T.q(T.LEAD) if on else
+                      T.q(T.DUET, 150) if duet and voice == 0 and not new else
+                      QColor(234, 234, 234, 110 if chosen else 72) if new else
+                      T.q(T.LINE), 1))
+        p.drawRoundedRect(r, *_corner(r))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        if (i, voice, k) in self.chosen and not on:
+            p.setPen(QPen(T.q(T.LEAD), 1.8))
+            p.drawRoundedRect(r.adjusted(0.9, 0.9, -0.9, -0.9),
+                              *_corner(r))
+        label = s.text
+        if self.roman_only and s.roman.strip() and SL.needs_roman(s.text):
+            label = s.roman.strip()
+        if r.width() > bfm.horizontalAdvance(label) + 6:
+            p.setFont(f)
+            p.setPen(QPen(ON_ACCENT if on else
+                          TEXT if (chosen or new) else
+                          T.q(T.TEXT, 215), 1))
+            p.drawText(r.adjusted(4, 0, -1, 0),
+                       int(Qt.AlignmentFlag.AlignVCenter), label)
+            p.setFont(self.font())
 
     @property
     def _block_font(self):
@@ -926,7 +1162,7 @@ class Wave(QWidget):
         if self.doc is None:
             return None
         point = QPointF(x, y)
-        for i, voice, k, r in reversed(getattr(self, "_drawn", [])):
+        for i, voice, k, r in reversed(self._rects()):
             if not r.adjusted(-1, -1, 1, 1).contains(point):
                 continue
             g = self.doc.group(i, voice)
@@ -947,7 +1183,7 @@ class Wave(QWidget):
         lane, whichever line it is in -- or None."""
         s = self._syl(i, v, k)
         at = None if s is None else (s.start if part == "start" else s.end)
-        drawn = getattr(self, "_drawn", [])
+        drawn = self._rects()
         mine = next((r for li, vo, kk, r in drawn if (li, vo, kk) == (i, v, k)),
                     None)
         if at is None or mine is None:
@@ -1004,7 +1240,7 @@ class Wave(QWidget):
         right = ev.button() == Qt.MouseButton.RightButton
         edge = bool(hit and self.drag_edit and hit[3] in ("start", "end"))
         if right and not edge:
-            self.seeked.emit(max(0.0, self.t_of(x)))
+            self._scrub_start(x)
             return
         if hit:
             i, v, k, part = hit
@@ -1051,11 +1287,68 @@ class Wave(QWidget):
                 self._grab = (i, v, k, "place", 0.0, None)
             self.update()
             return
-        self.seeked.emit(max(0.0, self.t_of(x)))
+        self._scrub_start(x)
+
+    # ------------------------------------------------------------- scrubbing
+    @property
+    def scrub_at(self) -> float | None:
+        """The pointer's time while the playhead is being scrubbed, else None."""
+        return self._scrub
+
+    def _scrub_t(self, x: float) -> float:
+        t = max(0.0, self.t_of(x))
+        return min(t, self.length) if self.length > 0 else t
+
+    def _scrub_start(self, x: float) -> None:
+        """A press off the words: seek there, and keep seeking while held."""
+        self._scrub = self.pos = self._scrub_t(x)
+        self._scrub_sent = None
+        self.scrub_seeks = True
+        self.scrub_began.emit(self._scrub)
+        if self.scrub_seeks:
+            self._scrub_send()
+        self.setCursor(Qt.CursorShape.SizeHorCursor)
         self.update()
+
+    def _scrub_to(self, x: float) -> None:
+        """The playhead follows the pointer at once; seeks go at most every
+        scrub_every seconds, the last one held back until the wait is up."""
+        self._scrub = self.pos = self._scrub_t(x)
+        self.update()
+        self.scrubbed.emit(self._scrub)
+        if not self.scrub_seeks:
+            return
+        if self._scrub_sent is None:
+            self._scrub_send()
+            return
+        wait = self.scrub_every - (time.perf_counter() - self._scrub_sent[0])
+        if wait <= 0:
+            self._scrub_send()
+        elif not self._scrub_timer.isActive():
+            self._scrub_timer.start(max(1, int(wait * 1000)))
+
+    def _scrub_send(self) -> None:
+        if self._scrub is None:
+            return
+        if self._scrub_sent is not None and self._scrub_sent[1] == self._scrub:
+            return
+        self._scrub_sent = (time.perf_counter(), self._scrub)
+        self.seeked.emit(self._scrub)
+
+    def _scrub_end(self) -> None:
+        self._scrub_timer.stop()
+        if self.scrub_seeks:
+            self._scrub_send()      # where it was let go, if not sent yet
+        at = self._scrub
+        self._scrub = self._scrub_sent = None
+        self.scrub_ended.emit(at)
+        self.unsetCursor()
 
     def mouseMoveEvent(self, ev) -> None:                 # noqa: N802 (Qt name)
         x = ev.position().x()
+        if self._scrub is not None:
+            self._scrub_to(x)
+            return
         if self._grab is None:
             hit = self._hit(x, ev.position().y())
             shape = Qt.CursorShape.ArrowCursor
@@ -1139,6 +1432,8 @@ class Wave(QWidget):
         return True
 
     def mouseReleaseEvent(self, _ev) -> None:             # noqa: N802 (Qt name)
+        if self._scrub is not None:
+            self._scrub_end()
         was, self._grab, self._snapped = self._grab, None, False
         self._beat_hit = None
         self._lean = self._keep = None

@@ -177,8 +177,7 @@ def blend(path: str, level: float, say=None) -> str:
     if out.exists():
         return str(out)
 
-    from .stem import audio
-    import torchaudio
+    from .stem import audio, dsp
     tell(f"mixing the vocal up to {level * 100:.0f}%…")
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.with_suffix(".part.flac")
@@ -189,7 +188,7 @@ def blend(path: str, level: float, say=None) -> str:
     voc, vrate = audio.read(str(stem))
     mix, mrate = audio.read(str(path))
     if mrate != vrate:
-        mix = torchaudio.functional.resample(mix, mrate, vrate)
+        mix = dsp.resample(mix, mrate, vrate)
     if mix.shape[0] != voc.shape[0]:
         if mix.shape[0] == 1:
             mix = mix.expand(voc.shape[0], -1)
@@ -447,8 +446,8 @@ class VocalMap:
                         f"your vocal is {abs(gap):.1f}s {'longer' if gap > 0 else 'shorter'}"
                         " than the song, so it is not the same cut")
                 if srate != rate:
-                    import torchaudio
-                    sep = torchaudio.functional.resample(sep, srate, rate)
+                    from .stem import dsp
+                    sep = dsp.resample(sep, srate, rate)
                     srate = rate
                 del wave
                 mono = audio.mono16k(sep, srate)
@@ -456,7 +455,7 @@ class VocalMap:
                 del sep
             elif stems:
                 from .stem import separate
-                sep, srate = separate.vocal(wave, rate, device, tell)
+                sep, srate = separate.vocal_apart(wave, rate, device, tell)
                 del wave
                 mono = audio.mono16k(sep, srate)
                 _keep_stem(path, sep, srate, tell)

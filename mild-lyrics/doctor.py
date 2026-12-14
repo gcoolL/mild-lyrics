@@ -84,7 +84,7 @@ def check_qt() -> None:
 
 
 def check_files() -> None:
-    missing = [n for n in ("lyrics_gui.py", "lyric_sources.py", "spicy_lyrics.py",
+    missing = [n for n in ("lyrics_gui.py", "lyric_sources.py", "lyric_doc.py",
                            "genius_roman.py", "spotify_dom.py", "caches.py",
                            "macplayer.py")
                if not (HERE / n).exists() and not (HERE.parent / n).exists()]
@@ -130,7 +130,7 @@ def check_spotify() -> None:
         f"    open -a Spotify --args --remote-debugging-port={PORT}\n"
         "Nothing here needs it, though: a Mac reads the player through its\n"
         "own now-playing instead. Nothing fetches lyrics through it any\n"
-        "more -- Spicy Lyrics has its own API; see spicy_lyrics.py."
+        "more -- Spicy Lyrics has its own API; see lyric_sources.py."
     ) if MAC else (
         "Spotify is not listening. Restart it with the debug port:\n"
         "    pkill -x spotify\n"
@@ -138,6 +138,11 @@ def check_spotify() -> None:
     )
     say(WARN if MAC else BAD, "Spotify debug port",
         f"nothing on 127.0.0.1:{PORT}", fix)
+
+
+def check_spicy_via() -> None:
+    """How Spicy Lyrics is asked: always through the Spicy Lyrics relay."""
+    say(OK, "Spicy Lyrics via", "relay (api.spikerko.org)")
 
 
 def check_spicetify() -> None:
@@ -592,6 +597,29 @@ def check_extras() -> None:
             "    pip install pykakasi")
 
 
+def check_enhancer() -> None:
+    """The Stereo Enhancer: scipy and ffmpeg for the player, and an ffmpeg whose afir has irnorm
+    (6.1+) for its room on cast and in lyric videos."""
+    try:
+        import enhancer
+    except Exception as e:                                  # noqa: BLE001
+        say(BAD, "Stereo Enhancer", f"would not load: {e}")
+        return
+    why = enhancer.usable()
+    if why:
+        say(WARN, "Stereo Enhancer", why, "Only needed for the Sound page's equaliser and effects.")
+        return
+    room = ""
+    try:
+        got = subprocess.run([shutil.which("ffmpeg"), "-hide_banner", "-h", "filter=afir"],
+                             capture_output=True, text=True, timeout=10).stdout
+        if "irnorm" not in got:
+            room = "; this ffmpeg is older than 6.1, so cast and lyric videos leave the room out"
+    except Exception:                                       # noqa: BLE001
+        pass
+    say(WARN if room else OK, "Stereo Enhancer", "scipy and ffmpeg here" + room)
+
+
 def check_caches() -> None:
     """What the app has left on the disk; a warning at worst."""
     try:
@@ -801,12 +829,17 @@ def trace_genius(title: str, artist: str) -> None:
 
     token = L.load_token()
     if not token:
-        say(BAD, "Genius token", f"none in {L.CONFIG}",
+        say(BAD, "Genius access token", f"none in {L.CONFIG}",
             "Genius will not search without one. Open the player, Settings,\n"
-            "and paste a token from https://genius.com/api-clients -- the\n"
-            "editor reads the same file.")
+            "and paste the client access token from https://genius.com/api-clients\n"
+            "(Generate Access Token) -- the editor reads the same file.")
         return
-    say(OK, "Genius token", f"{len(token)} characters, from {L.CONFIG}")
+    if len(token) > 70:          # an access token is 64 characters, the client secret 86 (2026-12-11)
+        say(BAD, "Genius access token", f"{len(token)} characters, from {L.CONFIG}",
+            "That looks like the client secret, which Genius' API refuses (401).\n"
+            "Paste the client access token from https://genius.com/api-clients instead.")
+        return
+    say(OK, "Genius access token", f"{len(token)} characters, from {L.CONFIG}")
 
     hits = LA._genius_hits(token, title, artist, 8.0)
     if not hits:
@@ -851,8 +884,8 @@ def trace_spicy(track: str) -> None:
     """
     sys.path.insert(0, str(HERE))
     import lyric_sources as LS
-    import spicy_lyrics as SL
-    tid = track if LS.SPICY_ID.match(track or "") else SL.current_track_id()
+    import spotify_dom as SD
+    tid = track if LS.SPICY_ID.match(track or "") else SD.current_track_id()
     if not tid:
         say(BAD, "Spicy Lyrics", "no track to ask about",
             "Pass a Spotify track id as --song (22 characters, the tail of a\n"
@@ -863,6 +896,7 @@ def trace_spicy(track: str) -> None:
         doc = LS.spicy_lyrics(tid, refresh=True)
     except LS.SpicyError as exc:
         say(BAD, "Spicy Lyrics", f"{exc.code or exc.status or 'no answer'}: {exc}",
+            "This key has been moved off /v1 (Spicy Lyrics' SDK move)." if getattr(exc, "retired", False) else
             "A key fault is the likely one; run this without --source to see\n"
             "which key is being sent." if exc.key_fault else "")
         return
@@ -872,7 +906,7 @@ def trace_spicy(track: str) -> None:
             "chain goes on to the next source.")
         return
     whose = {"spl": "community", "aml": "Apple Music", "spt": "Spotify"}.get(
-        str(doc.get("source") or ""), "unattributed")
+        str(doc.get("source") or ""), "unknown" if doc.get("_source_unknown") else "unattributed")
     say(OK, "Spicy Lyrics", f"{LS.quality(doc)}, {len(LS._items(doc))} lines, "
                             f"from the {whose} catalogue")
     who = ", ".join(LS.credited(doc))
@@ -983,8 +1017,10 @@ def main() -> int:
     check_files()
     check_spotify()
     check_spicetify()
+    check_spicy_via()
     check_player()
     check_extras()
+    check_enhancer()
     check_caches()
     check_token()
     if not args.no_shortcut:

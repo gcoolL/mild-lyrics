@@ -610,7 +610,7 @@ class StartPage(QWidget):
         import lyrics_gui as L
         token = L.load_token()
         if not token:
-            self.owner.say(f"no Genius token — put one in the player's "
+            self.owner.say(f"no Genius access token — put one in the player's "
                            f"settings, which are {L.CONFIG}")
             return
         meta = self.meta()

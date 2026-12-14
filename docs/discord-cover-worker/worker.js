@@ -625,6 +625,7 @@ background-image:linear-gradient(90deg,#fff var(--a,-20px),rgba(255,255,255,.32)
    <svg class="hi" viewBox="0 0 24 24"><path d="M3 9h3.2L11 4.8c.6-.5 1.5-.1 1.5.7v13c0 .8-.9 1.2-1.5.7L6.2 15H3a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1zm12.2-.9a.9.9 0 0 1 1.27.1 6 6 0 0 1 0 7.6.9.9 0 1 1-1.37-1.17 4.2 4.2 0 0 0 0-5.26.9.9 0 0 1 .1-1.27zm3.1-2.6a.9.9 0 0 1 1.27.08 10 10 0 0 1 0 12.84.9.9 0 1 1-1.35-1.19 8.2 8.2 0 0 0 0-10.46.9.9 0 0 1 .08-1.27z"/></svg></div>
   <div id="tabs">
    <button class="tb" id="tlyr" type="button" aria-label="Lyrics"><svg viewBox="0 0 24 24"><path d="M5 3h14a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3h-6.6l-4.7 3.6c-.66.5-1.6.03-1.6-.8V18H5a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3zm3.7 4.2c-1.2 0-2 .9-2 2s.8 1.9 1.8 1.9c-.1.8-.6 1.4-1.4 1.7l.4.9c1.8-.5 3-1.9 3-3.8 0-1.6-.8-2.7-1.8-2.7zm6 0c-1.2 0-2 .9-2 2s.8 1.9 1.8 1.9c-.1.8-.6 1.4-1.4 1.7l.4.9c1.8-.5 3-1.9 3-3.8 0-1.6-.8-2.7-1.8-2.7z"/></svg></button>
+   <button class="tb" id="teq" type="button" aria-label="Stereo Enhancer" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></svg></button>
    <button class="tb" id="tque" type="button" aria-label="Playing next"><svg viewBox="0 0 24 24"><path d="M3.5 5h1a1.2 1.2 0 0 1 0 2.4h-1a1.2 1.2 0 0 1 0-2.4zm5 0h12a1.2 1.2 0 0 1 0 2.4h-12a1.2 1.2 0 0 1 0-2.4zm-5 5.8h1a1.2 1.2 0 0 1 0 2.4h-1a1.2 1.2 0 0 1 0-2.4zm5 0h12a1.2 1.2 0 0 1 0 2.4h-12a1.2 1.2 0 0 1 0-2.4zm-5 5.8h1a1.2 1.2 0 0 1 0 2.4h-1a1.2 1.2 0 0 1 0-2.4zm5 0h12a1.2 1.2 0 0 1 0 2.4h-12a1.2 1.2 0 0 1 0-2.4z"/></svg></button>
   </div>
  </div>
@@ -808,6 +809,10 @@ function draw() {
   setArt(st.art && st.art.indexOf("https://") === 0 ? st.art : "");
   if (!vol.held && typeof st.vol === "number") vol.set(st.vol);
   $("volrow").style.visibility = typeof st.vol === "number" ? "" : "hidden";
+  var eq = st.eq && typeof st.eq === "object" ? st.eq : null;   // the Stereo Enhancer (older apps: none)
+  $("teq").hidden = !eq;
+  $("teq").classList.toggle("on", !!(eq && eq.on));
+  $("teq").setAttribute("aria-label", eq ? "Stereo Enhancer: " + (eq.on ? "on, " + (eq.p || "") : "off") : "Stereo Enhancer");
   lyricsMsg();                               // also clears "Finding the lyrics…" once the state names the lyrics held
   wake();
 }
@@ -1320,6 +1325,10 @@ function setMode(m) {
 }
 $("tlyr").onclick = function () { buzz(); setMode(mode === "lyr" ? "now" : "lyr"); };
 $("tque").onclick = function () { buzz(); setMode(mode === "que" ? "now" : "que"); };
+$("teq").onclick = function () {
+  if (!st || !st.eq) return;
+  buzz(); st.eq.on = !st.eq.on; cmd("eq", st.eq.on ? 1 : 0); draw();   // the next state confirms it
+};
 $("mini").onclick = function () { setMode("now"); };
 // How far ahead this phone shows the lyrics, by feel (its screen, its eyes); kept on the phone.
 var lead = 0;

@@ -168,13 +168,40 @@ def q(name: str, alpha: int | None = None) -> QColor:
 _FAMILY: str | None = None
 
 
+def _load_app_fonts() -> None:
+    """The faces Mild Lyrics downloaded (its cache's fonts/), registered here
+    too: where Outfit is not installed (Windows) the stack would otherwise
+    skip to Segoe UI Variable Display."""
+    try:
+        import lyric_sources as LS
+        folder = LS.cache_root() / "fonts"
+        try:
+            import gpu_canvas
+        except Exception:                                # noqa: BLE001
+            gpu_canvas = None
+        if gpu_canvas is not None:
+            # as Mild Lyrics registers them: a family's single weights where it has them
+            # (on Linux a variable file drew its bold too bold: gpu_canvas.singles_wanted)
+            gpu_canvas.register_fonts(folder)
+            return
+        for path in sorted(folder.glob("*.ttf")):
+            QFontDatabase.addApplicationFont(str(path))
+    except Exception:                                    # noqa: BLE001
+        pass
+
+
 def family() -> str:
     """The first face on this machine from the project's own stack, looked up
     once: searching families per font() was a frame's largest cost."""
     global _FAMILY
     if _FAMILY is None:
+        _load_app_fonts()
         have = set(QFontDatabase.families())
-        _FAMILY = next((n for n in FAMILIES if n in have), FAMILIES[-1])
+        try:                            # Mild Lyrics' downloaded copy first (its ALIAS)
+            import gpu_canvas
+            _FAMILY = gpu_canvas.first_family(FAMILIES, have) or FAMILIES[-1]
+        except ImportError:
+            _FAMILY = next((n for n in FAMILIES if n in have), FAMILIES[-1])
     return _FAMILY
 
 
@@ -196,6 +223,12 @@ def font(px: float = 12, weight: int = 500, mono: bool = False,
     if caps:
         f.setCapitalization(QFont.Capitalization.AllUppercase)
         f.setLetterSpacing(QFont.SpacingType.PercentageSpacing, 108)
+    # explicit: the editor sets these as the app font, which the default would come from
+    try:
+        import gpu_canvas
+        gpu_canvas.hinted(f)
+    except ImportError:
+        pass
     return f
 
 

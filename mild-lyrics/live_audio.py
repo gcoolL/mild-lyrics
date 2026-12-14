@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import warnings
 
 from PyQt6.QtCore import QObject, pyqtSignal
@@ -155,6 +156,7 @@ class Live(QObject):
         self.analyse = True             # False: the mixer tap only feeds `raw` (the music video)
         self.raw = None                 # raw(samples at SR, mono at their end), on the tap's thread
         self.ear = None                 # the same, for recognise.Ear
+        self._whole_n = 0               # asks for whole(); only the newest is worked on
 
     def want(self, what: str | None, app: str = "", player=None) -> None:
         """"mine" (with the QMediaPlayer), "mixer" (with the app's name), or None."""
@@ -175,19 +177,41 @@ class Live(QObject):
             threading.Thread(target=self._mixer, args=(app, self._stop),
                              name="live-audio", daemon=True).start()
 
+    WHOLE_SETTLE = 1.0      # seconds a song has to stay before its whole-song analysis starts
+
     def whole(self, src: str) -> None:
         """Analyse the whole song at `src` (a file or a stream URL) on a thread;
-        ffmpeg decodes it in its own process, the numpy lets the GIL go."""
+        ffmpeg decodes it in its own process, the numpy lets the GIL go.
+
+        Only the newest ask is worked on: one starts after WHOLE_SETTLE, so a run
+        of skips does not start a decode per song, and an ask overtaken by a newer
+        one stops -- its ffmpeg killed -- and says None (ten quick skips had six
+        decodes going at once, each up to 9 s, 2026-12-08)."""
         if usable():
             return
+        self._whole_n += 1
+        n = self._whole_n
+        gone = lambda: self._whole_n != n
+
         def job() -> None:
+            got = None
             try:
-                got = AA.song(src)
+                if not self._whole_wait(gone):
+                    got = AA.song(src, stop=gone)
             except Exception as e:                          # noqa: BLE001
                 self._log(f"whole song: {e!r}")
                 got = {}
-            self.analysed.emit(src, got)
+            self.analysed.emit(src, got)                    # None: given way to a newer song
         threading.Thread(target=job, name="song-analysis", daemon=True).start()
+
+    def _whole_wait(self, gone) -> bool:
+        """WHOLE_SETTLE, cut short (True) if a newer song is asked for meanwhile."""
+        end = time.monotonic() + self.WHOLE_SETTLE
+        while time.monotonic() < end:
+            if gone():
+                return True
+            time.sleep(0.05)
+        return gone()
 
     def stop(self) -> None:
         self.what = (None, "")

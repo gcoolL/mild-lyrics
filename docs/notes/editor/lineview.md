@@ -756,3 +756,26 @@ Comments lifted out of `editor/lineview.py` on 2026-08-23, before the work that 
 
 > untimed: an opener comes first, the lead next, the rest
 > after it
+
+## 2026-12-13: Timing/edit modes repaint only the rows whose sung chip changed
+
+Reported on Linux (240Hz, Iris Xe): the editor dropped to 10-15 fps in bursts while tapping. A per-second cProfile of the GUI thread showed that the janky seconds held about 10 line-list paints a second at a median of 13ms (p95 41ms), against 4 in smooth seconds. Outside preview, `set_pos` repainted the whole viewport every time the set of chips being sung changed.
+
+Outside preview the playhead shows only as the "playing" rim on the chips being sung (see `_chip`). So `set_pos` now repaints the rows of the old and new sung chips (`_rows_rect`, split out of `_chips_between`) and leaves the rest. It falls back to a full repaint on the first call and after a mode change. An offscreen check over 32s of the song in timing mode gave 58 partial repaints (0.8ms each, against 4.7ms for a full one offscreen), each one pixel-identical to a full repaint.
+
+Not changed: a tap still repaints the whole list, through `refresh`. Backup: `lineview.py.before-1213listpaint`. This is shared code, so it must go to Windows too.
+
+## 2026-12-13 (later): a tap repaints only the rows it changed — `touch()`
+
+A tap used to repaint the whole list three times over: `refresh()`, then `set_cursor` moving on, then `select` following it. `LineList.touch()` now repaints only:
+- the rows of lines changed since the last call, using its own `M.Changes` reader;
+- the cursor's row, before and after;
+- the rows that entered or left the selection.
+
+It repaints everything when any of these hold:
+- there is no history yet;
+- there is another document, or the document changed shape;
+- anything in `_look_state()` changed: mode, layout key, size, scroll, finds, holds, synced, noted, picking, passes, word selection, editors, drag;
+- the last full repaint was more than a second ago (a safety net).
+
+`select`, `set_cursor` and the app's `refresh(relayout=False)` call it; a structural refresh still repaints in full. Each row draws only from its own line (run bars come from the layout, not the times), which is what makes this exact. In an offscreen check, the real editor tapped through 120 syllables with `fire()` and painted only what it asked for, compared pixel by pixel against a full paint. Across 7 runs (840 taps) there was one unexplained mismatch in the first run, not seen again, hence the one-second net. Partial repaints took 0.9-1.5ms, against 4-7ms for full ones offscreen. The full repaints left (~38 per 120 taps) are scrolls onto the next line. Backup: `lineview.py.before-1213tappaint`.

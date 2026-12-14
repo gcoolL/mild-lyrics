@@ -16,6 +16,7 @@ TABLE = [
         ("speed -/+ 0.05x", [("speed_down", "Ctrl+["), ("speed_up", "Ctrl+]")]),
         ("speed back to 1x", [("speed_reset", "Ctrl+0")]),
         ("Sing (vocals down) / score my pitch", [("sing", "K"), ("pitch", "Shift+K")]),
+        ("Stereo Enhancer on / off, its panel", [("fx", "Shift+E"), ("fx_panel", "Ctrl+Shift+E")]),
         ("loop this line / a marked span", [("loop_line", "J"), ("loop_mark", "Shift+J")]),
         ("seek to a line", "click"),
         ("scrub", "drag bar"),
@@ -133,13 +134,32 @@ def defaults(keymap: dict | None = None) -> dict:
     return out
 
 
+_CURRENT: dict = {}
+
+
 def current(keymap: dict | None) -> dict:
-    """Every slot's key: the default, unless it has been changed."""
-    got = defaults(keymap)
-    for slot, key in (keymap or {}).items():
-        if slot in got and isinstance(key, str):
-            got[slot] = key
-    return got
+    """Every slot's key: the default, unless it has been changed.
+
+    Kept per layout version and keymap: the home pills ask for a key's name
+    every frame while they show, and defaults() reads the whole layout
+    (0.1ms). Every layout change bumps _LAY["version"]. A copy is returned,
+    so a caller changing it cannot change the next answer."""
+    lay = layout()
+    try:
+        key = (_LAY["version"], id(lay), getattr(lay, "group", None),
+               frozenset((keymap or {}).items()))
+    except TypeError:                                       # an unhashable value: work it out
+        key = None
+    got = _CURRENT.get(key) if key is not None else None
+    if got is None:
+        got = defaults(keymap)
+        for slot, k in (keymap or {}).items():
+            if slot in got and isinstance(k, str):
+                got[slot] = k
+        if key is not None:
+            _CURRENT.clear()
+            _CURRENT[key] = got
+    return dict(got)
 
 
 def _resolve(keymap: dict | None) -> dict:

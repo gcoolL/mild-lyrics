@@ -19,7 +19,7 @@ import zlib
 from collections import deque
 
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
-from PyQt6.QtNetwork import QHostAddress, QTcpServer, QTcpSocket, QUdpSocket, QAbstractSocket
+from PyQt6.QtNetwork import QHostAddress, QTcpServer, QTcpSocket, QUdpSocket, QAbstractSocket, QNetworkInterface
 
 import listen_along as LN
 
@@ -120,7 +120,7 @@ def unpack_text(z: str) -> str:
 def doc_meta(body) -> dict:
     """A lyrics document's own fields besides its lines (source, writers, maker, how it was made),
     which TTML does not carry: sent beside it so the other device credits it the same way."""
-    import spicy_lyrics as SPY
+    import lyric_doc as SPY
     out = {}
     for k, v in (SPY.payload(body).items() if body is not None else []):
         if k in ("Content", "Lines") or not isinstance(k, str):
@@ -130,6 +130,12 @@ def doc_meta(body) -> dict:
                 out[k] = v
         except (TypeError, ValueError):
             pass
+    try:
+        import lyric_sources as LS
+        if body is not None and LS.spicy_made(body):
+            out["_spicy"] = True       # the other end keeps Spicy Lyrics' terms too (no export)
+    except Exception:                                    # noqa: BLE001
+        pass
     return out
 
 
@@ -229,6 +235,32 @@ class _Peer:
         self.dialled = 0.0
 
 
+def _ifaces():
+    for i in QNetworkInterface.allInterfaces():
+        f = i.flags()
+        if (f & QNetworkInterface.InterfaceFlag.IsUp and f & QNetworkInterface.InterfaceFlag.CanBroadcast
+                and not f & QNetworkInterface.InterfaceFlag.IsLoopBack):
+            for e in i.addressEntries():
+                if e.ip().protocol() == QAbstractSocket.NetworkLayerProtocol.IPv4Protocol:
+                    yield e
+
+
+def _broadcasts() -> list[str]:
+    """Each IPv4 interface's own broadcast address. 255.255.255.255 leaves Windows by one interface
+    only, the lowest metric, which a VirtualBox or VPN adapter can win over Wi-Fi: the phone then
+    never hears this device (it still hears the phone, so only the phone's beacons made links)."""
+    out = []
+    for e in _ifaces():
+        b = e.broadcast().toString()
+        if b and b != "255.255.255.255" and not b.startswith("169.254.") and b not in out:
+            out.append(b)
+    return out
+
+
+def _own_addresses() -> set[str]:
+    return {e.ip().toString() for e in _ifaces()}
+
+
 class Lan(QObject):
     """Beacons on UDP, one TCP link per peer (the lower id dials), frames sealed with the key."""
     got = pyqtSignal(str, dict)         # peer id, message
@@ -242,6 +274,7 @@ class Lan(QObject):
         self.port = port
         self.hints = list(hints or [])      # extra beacon targets (tests; known addresses)
         self.peers: dict[str, _Peer] = {}
+        self.foreign: set[str] = set()      # addresses heard beaconing under another key (logged once)
         self.server = QTcpServer(self)
         self.server.newConnection.connect(self._accept)
         self.server.listen(QHostAddress.SpecialAddress.AnyIPv4, 0)
@@ -274,7 +307,7 @@ class Lan(QObject):
 
     def beacon(self, to: tuple[str, int] | None = None) -> None:
         data = self._beacon_bytes()
-        targets = [to] if to else [("255.255.255.255", PORT)] + self.hints + [
+        targets = [to] if to else [("255.255.255.255", PORT)] + [(b, PORT) for b in _broadcasts()] + self.hints + [
             (p.addr, PORT) for p in self.peers.values() if p.addr and not p.up]
         for host, port in targets:
             self.udp.writeDatagram(data, QHostAddress(host), port)
@@ -283,7 +316,14 @@ class Lan(QObject):
         while self.udp.hasPendingDatagrams():
             dg = self.udp.receiveDatagram(2048)
             data = bytes(dg.data())
-            if not data.startswith(MAGIC) or data[4:12] != self.tag:
+            if not data.startswith(MAGIC):
+                continue
+            if data[4:12] != self.tag:
+                # Mild Connect under another key (a device paired elsewhere since): said once per address.
+                host = dg.senderAddress().toString().removeprefix("::ffff:")
+                if host not in self.foreign and host not in _own_addresses():
+                    self.foreign.add(host)
+                    note("connect-other-key", addr=host)
                 continue
             m = unseal(self.key, data[12:])
             if not m or not isinstance(m.get("d"), str) or m["d"] == self.me:
@@ -907,7 +947,7 @@ class Connect(QObject):
             return
         if isinstance(body, dict) and meta:
             # The sender's own document fields (its source, writers, maker): TTML has no room for them.
-            import spicy_lyrics as SPY
+            import lyric_doc as SPY
             doc = SPY.payload(body)
             for key, val in meta.items():
                 if isinstance(key, str) and key not in ("Content", "Lines"):
@@ -974,7 +1014,9 @@ class Connect(QObject):
         rows = tuple({"title": r.get("t", ""), "artist": r.get("a", ""), "album": r.get("l", ""),
                       "length": float(r.get("len") or 0.0), "url": "", "art": r.get("art", "")}
                      for r in self.queue_rows)
+        fx = st.get("fx") if isinstance(st.get("fx"), dict) else None
         return {"title": str(st.get("title") or ""), "artist": str(st.get("artist") or ""),
+                "fx": fx,                                       # the playing device's Stereo Enhancer
                 "album": str(st.get("album") or ""), "album_artist": "",
                 "art": str(st.get("art") or ""), "url": "", "length": length, "pos": pos,
                 "playing": playing, "volume": st.get("vol") if isinstance(st.get("vol"), (int, float)) else None,
@@ -986,10 +1028,15 @@ class Connect(QObject):
         if self.active in ("", self.store.me):
             raise RuntimeError("nothing plays on another device")
         c = {"PlayPause": "toggle", "Next": "next", "Previous": "prev",
-             "seek": "seek", "volume": "vol"}.get(name)
+             "seek": "seek", "volume": "vol", "fx": "fx"}.get(name)
         if c is None:
             return
         msg = {"t": "cmd", "c": c, "n": secrets.token_hex(6)}
+        if c == "fx":                   # value: True/False (on, off), or a preset's name (on, with it)
+            if isinstance(value, str):
+                msg["p"] = value[:60]
+                value = 1.0
+            value = 1.0 if value else 0.0
         if value is not None:
             msg["x"] = float(value)
         self._send(self.active, msg)
@@ -1093,11 +1140,33 @@ class Connect(QObject):
             out["art"] = art
         if isinstance(st.get("volume"), (int, float)):
             out["vol"] = round(float(st["volume"]), 3)
+        fx = self._fx_here()
+        if fx is not None:
+            out["fx"] = fx
         lk = self._lyrics_key()
         if lk:
             out["lk"] = lk
         out["qk"] = self._queue_key(lp)
         return out
+
+    def _fx_here(self) -> dict | None:
+        """This device's Stereo Enhancer for the others: on, and the preset's name."""
+        try:
+            fx = self.v.homep().fx
+            return {"on": bool(self.v.fx_on), "p": fx.preset_name()[:60]}
+        except Exception:                                    # noqa: BLE001  (no home page yet)
+            return None
+
+    def _fx_set(self, on: bool, preset: str = "") -> None:
+        """Another device switched this one's enhancer (and maybe picked a preset of this one's)."""
+        try:
+            fx = self.v.homep().fx
+        except Exception:                                    # noqa: BLE001
+            return
+        if on and preset:
+            fx.use_preset(preset)           # one this device has; another name changes nothing
+        if bool(self.v.fx_on) != on:
+            fx.toggle(on)
 
     @staticmethod
     def _card_is(t: dict, st: dict) -> bool:
@@ -1159,7 +1228,7 @@ class Connect(QObject):
         now = time.monotonic()
         last = self._sent
         changed = last is None or any(st.get(k) != last.get(k) for k in
-                                      ("k", "playing", "vol", "lk", "qk", "since", "title"))
+                                      ("k", "playing", "vol", "lk", "qk", "since", "title", "fx"))
         if not changed and last is not None and st["playing"]:
             expect = last["pos"] + (st["at"] - last["at"])
             changed = abs(expect - st["pos"]) > DRIFT
@@ -1179,13 +1248,13 @@ class Connect(QObject):
         self._lk_sent = st["lk"]
         body = getattr(self.v, "body", None)
         try:
-            import spicy_lyrics as SPY
+            import lyric_doc as SPY
             ttml = SPY.render_ttml(body, background=True) if body is not None else ""
         except Exception:                                    # noqa: BLE001
             ttml = ""
         src = ""
         try:
-            src = self.v.source_name(__import__("spicy_lyrics").payload(body)) if body is not None else ""
+            src = self.v.source_name(__import__("lyric_doc").payload(body)) if body is not None else ""
         except Exception:                                    # noqa: BLE001
             pass
         self._broadcast({"t": "lyr", "k": st["k"], "z": pack_text(ttml), "src": src, "meta": doc_meta(body)})
@@ -1249,6 +1318,8 @@ class Connect(QObject):
                 own[1].jump(own[1].idx + 1 + int(x))
         elif c == "rows" and isinstance(m.get("rows"), list):
             self._play_rows(m["rows"], 0.0, True)
+        elif c == "fx" and num:
+            self._fx_set(bool(x), m.get("p") if isinstance(m.get("p"), str) else "")
         self._sent = None
         QTimer.singleShot(300, self.tick)
 

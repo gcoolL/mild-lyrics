@@ -15,10 +15,9 @@ FRAME = HOP * STRIDE / RATE   # 0.02 s -- the resolution of every answer
 
 @functools.lru_cache(maxsize=4)
 def _mel(device: str):
-    import torchaudio
-    return torchaudio.transforms.MelSpectrogram(
-        sample_rate=RATE, n_fft=N_FFT, hop_length=HOP, n_mels=N_MELS,
-        f_min=40.0, f_max=7600.0, power=2.0).to(device)
+    from . import dsp           # torchaudio's own, in torch: see dsp.py
+    return dsp.MelSpectrogram(RATE, N_FFT, HOP, N_MELS, f_min=40.0, f_max=7600.0,
+                              power=2.0).to(device)
 
 
 def mel(wave, device: str = "cpu"):
@@ -69,11 +68,11 @@ def read(path: str):
 
 def mono16k(wave, rate: int):
     """`wave` downmixed to one channel at 16 kHz."""
-    import torchaudio
+    from . import dsp
     if wave.dim() > 1 and wave.shape[0] > 1:
         wave = wave.mean(dim=0, keepdim=True)
     if rate != RATE:
-        wave = torchaudio.functional.resample(wave, rate, RATE)
+        wave = dsp.resample(wave, rate, RATE)
     return wave.reshape(-1)
 
 

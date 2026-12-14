@@ -26,6 +26,15 @@ STRAY_W = 0.25        # such a radio's weight in fusion
 SRC_HALF = 0.5        # a list's weight per skip of its songs beyond those heard through (2026-11-08)
 SRC_SOUR = 2          # ...its heard songs no longer seed at this many net skips
 SRC_OUT = 3           # ...and the list is left out at this many
+SMALL_FANS = 50_000   # an anchor artist with fewer Deezer fans: its YouTube radio pads with others' hits (So Good,
+                      # AL3JANDRO 663 fans: Starboy, Heat Waves; Starset 148k and the rock anchors 540k+ were sound; 2026-12-05)
+FAR_W = 0.1           # ...its rows by artists outside the artist's circle: a 1st there is a 30th of the Deezer radio's
+
+
+def circle(seed_artist: str, artist_radio: list[dict], related: list[dict]) -> set[str]:
+    """Who sounds like a small artist: the artist, its Deezer radio's artists and Deezer's related artists."""
+    return ({norm(seed_artist)} | {artist_of(t) for t in artist_radio}
+            | {norm(a.get("name", "")) for a in related}) - {""}
 
 
 def stray(radio: list[dict], artist_radio: list[dict]) -> bool:

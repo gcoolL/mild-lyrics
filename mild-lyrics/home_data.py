@@ -111,6 +111,7 @@ JS_ALBUM = "(async () => { try {" + _PRE + r"""
       locked: pre && (t.playability || {}).playable === false});
   }
   return {uri: a.uri, name: a.name || "", year: (((a.date || {}).isoString) || "").slice(0, 4),
+    date: ((a.date || {}).precision || "DAY") === "DAY" ? (((a.date || {}).isoString) || "").slice(0, 10) : "",
     type: (a.type || "album").toLowerCase(), label: a.label || "", art: img(a.coverArt),
     release: (a.preReleaseEndDateTime || {}).isoString || "", artists: ar, tracks};
 } catch (e) { return null; } })()"""
@@ -122,20 +123,31 @@ JS_ARTIST = "(async () => { try {" + _PRE + r"""
   if (!a.uri) return null;
   const d = a.discography || {};
   const top = (((d.topTracks || {}).items) || []).map(x => T(x.track)).filter(Boolean);
+  const day = (dt) => (dt && dt.year && dt.month && dt.day && (dt.precision || "DAY") === "DAY")
+    ? dt.year + "-" + String(dt.month).padStart(2, "0") + "-" + String(dt.day).padStart(2, "0") : "";
   const rel = (x) => ({uri: x.uri, name: x.name || "", kind: "album",
     sub: ((x.date || {}).year || "") + "", art: img(x.coverArt), year: (x.date || {}).year || "",
-    type: (x.type || "").toLowerCase()});
+    date: day(x.date || {}), type: (x.type || "").toLowerCase(),
+    count: ((x.tracks || {}).totalCount) || 0});
   const albums = (((d.popularReleasesAlbums || {}).items) || []).map(rel);
   for (const g of (((d.albums || {}).items) || []))
     for (const x of (((g.releases || {}).items) || []))
       if (!albums.find(y => y.uri === x.uri)) albums.push(rel(x));
+  // singles and EPs, and compilations: their own shelves on the artist page
+  const more = [];
+  for (const part of [d.singles, d.compilations])
+    for (const g of (((part || {}).items) || []))
+      for (const x of (((g.releases || {}).items) || []))
+        if (!albums.find(y => y.uri === x.uri) && !more.find(y => y.uri === x.uri)) more.push(rel(x));
+  const latest = d.latest && d.latest.uri ? rel(d.latest) : null;
   const related = ((((a.relatedContent || {}).relatedArtists) || {}).items || []).map(x => ({
     uri: x.uri, name: (x.profile || {}).name || "", kind: "artist", sub: "Artist",
     art: img((x.visuals || {}).avatarImage)}));
   return {uri: a.uri, name: (a.profile || {}).name || "", art: img((a.visuals || {}).avatarImage),
     header: img((a.headerImage || {}).data) || img(a.headerImage),
     listeners: (a.stats || {}).monthlyListeners || 0, saved: !!a.saved,
-    tracks: top, albums: albums.slice(0, 24), related: related.slice(0, 12)};
+    tracks: top, albums: albums.slice(0, 24).concat(more.slice(0, 24)), latest,
+    related: related.slice(0, 12)};
 } catch (e) { return null; } })()"""
 
 CHARTS = {"Global": "spotify:playlist:37i9dQZEVXbMDoHDwVN2tF",
@@ -408,8 +420,8 @@ class Spot(QObject):
     def playlist(self, uri: str, keep: float = 60):
         self.want("pl:" + uri, JS_PLAYLIST % json.dumps(uri), keep=keep, first=True)
 
-    def album(self, uri: str):
-        self.want("album:" + uri, JS_ALBUM % json.dumps(uri), keep=1800, first=True)
+    def album(self, uri: str, first: bool = True):
+        self.want("album:" + uri, JS_ALBUM % json.dumps(uri), keep=1800, first=first)
 
     def artist(self, uri: str, first: bool = True):
         self.want("artist:" + uri, JS_ARTIST % json.dumps(uri), keep=1800, first=first)

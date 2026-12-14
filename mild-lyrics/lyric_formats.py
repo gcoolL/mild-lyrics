@@ -10,7 +10,7 @@ import pathlib
 import re
 
 import lyric_sources as LS
-import spicy_lyrics as SL
+import lyric_doc as SL
 
 # key, menu label, file suffix, what it is
 FORMATS = [

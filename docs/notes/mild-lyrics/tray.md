@@ -93,3 +93,24 @@ launch's knock both restore on Home ▸ Stats, fullscreen comes back, Ctrl+W and
 the menu work, `minimise` mode's close button quits and saves; on X11 a
 minimise hides to the tray, and with `off` it stays a minimise. Not seen on
 their Plasma panel or on Windows yet.
+
+## 2026-12-06: a knock must be answered; Windows at once
+
+After several windows had been open, a launch sometimes did nothing at all. On
+Windows a frozen or stuck process still *accepts* a connection to its door (the
+named pipe is the kernel's, not the event loop's), and several processes can
+listen on one name. `knock()` counted the connection alone, so every launch
+exited into a window that never showed, until that process was killed. Checked
+with two QLocalServers on one name, one with its GUI thread asleep: both listen,
+and a knock connects to the sleeping one.
+
+Now the door answers `ok` from the GUI thread once the window is back (`no`
+while quitting), and `knock()` exits the launch only on `ok` (waits up to
+`KNOCK_WAIT_MS`). A stuck instance costs ~2.5 s, then a new window opens. The
+knocker calls `AllowSetForegroundWindow(ASFW_ANY)` first, so the window it wakes
+may come to the front on Windows.
+
+**Windows at once** (`instances`, Playback ▸ Player; `--instances`): `many`
+(default) is the old behaviour; `one` keeps the door open while the window
+shows too, so a second launch brings it forward instead of opening another.
+Debug runs (`--no-persist`, `--snapshot`, `--fixture`, `--track`) never open it.

@@ -3,6 +3,7 @@ library.json, for songs from any catalogue. Notes:
 docs/notes/mild-lyrics/home_page.md."""
 from __future__ import annotations
 
+import functools
 import json
 import pathlib
 import re
@@ -14,7 +15,10 @@ KEEP = ("kind", "uri", "name", "sub", "art", "ms", "album", "album_uri", "artist
         "title", "artist", "year", "isrc", "spotify")
 
 
+@functools.lru_cache(maxsize=16384)
 def _norm(s: str) -> str:
+    # Memoised (2026-12-08): the home page asks song_key for every liked song in every
+    # frame it paints -- 30% of a browse frame went to these regexes.
     s = unicodedata.normalize("NFKD", s or "").lower()
     s = re.sub(r"[\u0300-\u036f]", "", s)              # "vämpp" is "vampp", not "va mpp"
     s = re.sub(r"[\(\[].*?[\)\]]", " ", s)

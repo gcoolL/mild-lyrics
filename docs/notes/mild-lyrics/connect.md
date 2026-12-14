@@ -239,3 +239,20 @@ same day.
   a LAN link forwards the first device's link, not a second hop. If that link
   dies, the song streams (`then` in the track, `local-lan-lost` in follow.log).
 - `here_isrc` and `here_track`'s index matches skip files that no longer exist.
+
+## 2026-12-08: the phone stopped hearing the laptop
+
+- **Cause: the phone held another key.** Since 2026-12-06 no `connect-lan-up`.
+  A listen on UDP 45261 heard the phone (192.168.1.31, a private MAC) beaconing
+  every ~1.5 s with a tag that is not this key's, so every beacon was dropped
+  silently and the two sat in different Worker rooms too. The phone had been
+  paired again elsewhere (or its data cleared). Fix: pair it again from this
+  laptop's code. `Lan._beacons` now logs `connect-other-key` (addr), once per
+  address, so this shows in follow.log.
+- **Found on the way: the laptop's beacons never left on Wi-Fi.** Windows sends
+  255.255.255.255 by the lowest-metric interface only, here VirtualBox's
+  host-only adapter (metric 25 vs Wi-Fi 45): the sniffer heard this laptop's own
+  beacons only from 192.168.56.1. Links had still formed only because the
+  laptop heard the phone and dialled it. `beacon` now also sends to each IPv4
+  interface's directed broadcast (`_broadcasts`, via QNetworkInterface; not
+  169.254.x), as the phone already did.

@@ -71,7 +71,7 @@ plugin keeps them.
 | `id` | Lower-case letters, digits, `-` and `_`; at most 48. It is the folder's name once installed, and it cannot change later. |
 | `name` | What the drawer and the marketplace call it. |
 | `version` | Digits, letters, `.`, `+`, `-`. Compared as dotted numbers, so `1.10.0` is newer than `1.9.2`. |
-| `api` | The plugin API it is written against: `1`, `2` for `control`, `spotify` and `lyrics`, `3` for `listener`, `4` for `renderer`, `5` for `overlay`, `6` for `player`. A Mild Lyrics too old for it says so instead of loading it. |
+| `api` | The plugin API it is written against: `1`, `2` for `control`, `spotify` and `lyrics`, `3` for `listener`, `4` for `renderer`, `5` for `overlay`, `6` for `player`, `7` for `audio_source`, `8` for `audio_effect`. A Mild Lyrics too old for it says so instead of loading it. |
 | `author`, `homepage` | Optional; shown in the marketplace. `homepage` must be `https://`. |
 | `description` | One line. |
 | `renderers` | Optional (API 4): up to three names of renderers it draws, added to the Renderer setting when Mild Lyrics starts. A name a built-in renderer already has is left out. |
@@ -107,6 +107,8 @@ asks for more.
   "spotify": true,
   "listen": true,
   "media": true,
+  "audio": true,
+  "home_servers": true,
   "folders": [
     {"path": "config:other-app", "access": "read", "setting": "folder"},
     {"path": "config:other-app/extensions/mine", "access": "write",
@@ -122,6 +124,9 @@ asks for more.
 | `spotify` | `api.spotify`: run JavaScript in Spotify's app, which can do anything the person's account can. Ask only if you truly need it. |
 | `listen` | Accept connections from other apps on this computer, on the socket `api.listener()` hands it (API 3). |
 | `media` | `api.player`: offer another music player for the window to follow, and take its buttons (API 6). |
+| `audio` | `api.audio_source`: hand over the audio for songs Mild Lyrics streams, from its `network` sites or its folders (API 7). |
+| `audio_effect` | `api.audio_effect`: be a stage of the Stereo Enhancer, changing the sound of what Mild Lyrics' own player plays, once the person adds it on the Sound page (API 8). |
+| `home_servers` | Reach servers on the person's home network, over http or https on any port, but only while they switch on **Home servers** in the plugin's tab (off at first, and changeable any time without a restart). Home means a private address (`192.168.x.x`, `10.x.x.x`, `172.16-31.x.x`, `fd00::/8`, or Tailscale's `100.64.0.0/10`); never this computer's own loopback (`127.0.0.1`, `localhost`), where Mild Lyrics and Spotify listen. A server on this same computer is reached by its network address instead. With it, `audio_source` may hand over `http://` links on the home network too (API 7). |
 | `folders` | Read, or read and write, a folder outside its own: `config:<name>` (the system's config folder, `~/.config` on Linux, `%APPDATA%` on Windows) or `home:<name>`. With `setting`, a text setting the person may fill instead (then `within` is the part below it). Never the home or config folder itself, and never Mild Lyrics' own. |
 
 ## The walls
@@ -222,13 +227,19 @@ playing:
 | Key | |
 |---|---|
 | `tid` | The track they are for. |
-| `state` | `'ready'`, `'pending'` (still being looked for) or `'none'`. |
+| `state` | `'ready'`, `'pending'` (still being looked for), `'none'`, or `'kept'` (see below). |
 | `doc` | The lyrics in Spicy Lyrics' shape (`{"Type": …, "Content": …}`), times in seconds; `None` unless ready. Don't change it. |
 | `source` | Where they came from, as the window credits it. |
 | `makers`, `uploaders` | Who made the sync: `[{"name", "url"}]`. |
 | `offset` | Seconds the window draws them later by. |
 
 Call it from a hook (`every`, `on_change`, …), not from your own thread.
+
+Lyrics that came through the Spicy Lyrics API are not handed to plugins:
+Spicy Lyrics' terms let them be shown in Mild Lyrics and nowhere else. For
+those, `state` is `'kept'`, `doc` is `None` and `spicy` is `True`; `source`,
+`makers` and `uploaders` are still there. `line` and `next` in the playback
+state still say what is being sung.
 
 ### Driving the player (API 2)
 
@@ -380,6 +391,84 @@ browser tabs are.
 `api.on_command(fn)` calls `fn(name, value)` when the window drives that
 player: `PlayPause`, `Next`, `Previous`, `seek` (seconds) or `volume`
 (0.0–1.0).
+
+### Audio for streamed songs (API 7)
+
+When Mild Lyrics plays a song it does not have the file for (from Home,
+search or autoplay, say), it looks for a copy on YouTube. A plugin with
+the `audio` permission can offer one first: from the person's own music
+server, a service they pay for, or a folder of files.
+
+```python
+def find(track):
+    hit = my_server_search(track["artist"], track["title"], track["length"])
+    if hit is None:
+        return None                 # YouTube is searched instead
+    return {"url": hit.stream_url, "length": hit.seconds,
+            "expires": time.time() + 6 * 3600}
+
+api.audio_source(find)              # api.audio_source(None) stops offering
+```
+
+`fn(track)` is called on a thread of its own, up to two at a time (the song
+asked to play and one coming up), so it may block on the network: it has 8
+seconds for the song asked to play and 15 for one coming up. A raise is
+logged and counts as `None`; it does not stop the plugin.
+
+| `track` key | |
+|---|---|
+| `title`, `artist`, `album` | The song, as Apple Music names it where it knows it. |
+| `length` | Seconds, or 0.0 when unknown. |
+| `isrc`, `spotify` | Its ISRC and Spotify id, or `''`. |
+| `now` | `True` for the song asked to play, `False` for one looked up ahead. |
+
+| Answer key | |
+|---|---|
+| `url` | An `https://` link on a site `network` lists; with `home_servers` and its switch on, an `http://` or `https://` link on the home network; or a local file (a path or `file://` address) in the plugin's folders or a folder its `folders` permission grants. Anything else is refused and logged. |
+| `length` | The file's length in seconds, if known. |
+| `expires` | Unix time the link stops working (an hour from now if left out; at most a week). |
+
+Plugins are asked in load order; the first answer plays. Returning `None`
+means "I don't have it": that song is not asked about again until Mild
+Lyrics restarts or the plugins that are switched on change. Not answering
+in time is different: it is logged (`audio: no answer within 8s`),
+YouTube is searched this once, and the plugin is asked again the next time
+the song comes up. A YouTube result or a pasted link the person
+picked plays as picked, without asking. A plugin's links are kept in
+memory only, never written to the cache, so a token in one stays private.
+
+### An audio effect (API 8)
+
+With the `audio_effect` permission a plugin can be a stage of the Audio
+Enhancer (the Sound page). Once the person switches it on under **Plugin
+effects** there, every block of sound Mild Lyrics' own player plays passes
+through it: after the equaliser, effects and room, before the limiter.
+
+```python
+from array import array
+
+def louder_left(block, rate):
+    # block: float samples, L, R, L, R... (an array('f')); return one as long
+    out = array("f", block)
+    for i in range(0, len(out), 2):
+        out[i] *= 1.25
+    return out
+
+api.audio_effect(louder_left, latency=0.0)    # api.audio_effect(None) takes it away
+```
+
+`fn(block, rate)` is called on a thread of its own, one block at a time,
+in order: a few hundred frames at the player's rate (`rate`, often 48000).
+There is no numpy here (plugins load no native code), so keep it to what
+plain Python does quickly. Each block must come back within half its own
+length (about 5 ms); a late one is passed by unchanged and counted, and the
+Sound page shows how many were. A raise, or an answer that is not an
+`array('f')` as long as the block, is logged once and that block passes
+by unchanged: the sound never stops for a plugin. `latency` is the
+seconds of delay `fn` adds (0 to 1), taken off the lyrics' clock. Blocks
+travel over a socket Mild Lyrics hands the plugin as it starts; there is
+nothing to open. Cast, lyric videos and the system-wide mode leave plugin
+stages out.
 
 ### Everything else
 

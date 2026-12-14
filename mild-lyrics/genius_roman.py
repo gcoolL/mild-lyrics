@@ -300,7 +300,16 @@ A_VERSION = re.compile(r"\b(cover|remix|demo|live|acapp?ella|a cappella|"
 GENIUS_ACCOUNT = re.compile(r"genius\s*(users|translations?|romani[sz]ations?|"
                             r"[a-z]+\s+translations?)|traducc|перевод", re.I)
 
+# Genius's own pages filed as songs: "Rap Artist Names Explained" (Rap Genius), release
+# calendars (Genius), "Getting Involved With Community Projects"; never music.
+GENIUS_HOUSE = re.compile(r"^\s*(?:(?:rap|rock|pop|country|screen|news|lit|sports|tech)\s+)?genius"
+                          r"(?:\s+(?:users?|editors?|staff|community|lists?))?\s*$|"
+                          r"^\s*community projects\s*$", re.I)
+
 MIN_HIT = 0.55
+WINDOW_WORDS = 5          # a long line Genius did not find is asked again this many words at a time
+WINDOW_FROM = 6           # ...once it is at least this long
+WINDOW_GOOD = 0.7         # a line hit this good needs no second asking
 
 
 def _pop(hit: dict) -> float:
@@ -364,12 +373,17 @@ def search_lyrics(query: str, token: str = "", limit: int = 6,
         return []
     found: dict[int, tuple[float, dict]] = {}
 
-    def take(res: dict, hit: dict | None = None) -> None:
+    def take(res: dict, hit: dict | None = None, part: str = "") -> None:
         sid = res.get("id")
-        if not sid or not is_song(res) or is_translation(res):
+        if not sid or not is_song(res) or is_translation(res) or _house(res):
             return
         line = _snippet(hit or {})
         score, why = rank_hit(res, q, line)
+        if part and line:
+            # Asked a few of the words: the line found is held to the whole of what was typed,
+            # by how many of its words it has, so a window cannot beat a song with all of them.
+            got = _cover(q, line, res)
+            score, why = max(score, 0.75 * got + 0.25 * _pop(res)), "line"
         was = found.get(sid)
         if was is not None:
             score = max(score, was[0])
@@ -391,17 +405,34 @@ def search_lyrics(query: str, token: str = "", limit: int = 6,
             "score": round(score, 3),
         })
 
-    enc = urllib.parse.quote(q)
-    try:
-        raw = _get(f"https://genius.com/api/search/multi?q={enc}", timeout=timeout)
-        data = json.loads(raw)
-        for sec in data.get("response", {}).get("sections", []):
+    def multi(text: str) -> list:
+        try:
+            raw = _get("https://genius.com/api/search/multi?q=" + urllib.parse.quote(text), timeout=timeout)
+            return json.loads(raw).get("response", {}).get("sections", [])
+        except Exception:
+            return []
+
+    def take_all(sections: list, part: str = "") -> None:
+        for sec in sections:
             if sec.get("type") not in ("top_hit", "song", "lyric"):
                 continue
             for hit in sec.get("hits") or []:
-                take(hit.get("result") or {}, hit)
-    except Exception:
-        pass
+                take(hit.get("result") or {}, hit, part)
+
+    enc = urllib.parse.quote(q)
+    take_all(multi(q))
+    words = q.split()
+    if len(words) >= WINDOW_FROM and not any(
+            r[1]["why"] == "line" and r[0] >= WINDOW_GOOD for r in found.values()):
+        # Genius's lyric search wants the words nearly as written; a half-remembered line
+        # ("tried so hard got so far in the end...") is asked again a few words at a time.
+        n = WINDOW_WORDS
+        mid = max(0, (len(words) - n) // 2)
+        parts = list(dict.fromkeys(" ".join(words[i:i + n]) for i in (0, mid, len(words) - n)))
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(len(parts)) as ex:
+            for part, sections in zip(parts, ex.map(multi, parts)):
+                take_all(sections, part)
 
     if token and len(found) < 3:
         try:
@@ -417,6 +448,35 @@ def search_lyrics(query: str, token: str = "", limit: int = 6,
                   key=lambda row: -row[0])
     return drop_translations([row for _, row in best], token, keep=limit,
                              timeout=min(timeout, 4.0))
+
+
+def _house(res: dict) -> bool:
+    """A page Genius files under its own accounts (lists, explainers, calendars): not a song.
+    Romanisations are filed under Genius too, and are kept."""
+    artist = ((res.get("primary_artist") or {}).get("name") or res.get("artist_names") or "")
+    return bool(GENIUS_HOUSE.search(artist)) and not is_romanisation(res)
+
+
+def _cover(query: str, line: str, res: dict) -> float:
+    """How much of `query` a found line holds, words in order (0..1), its title counting too:
+    "tried so hard got so far in the end it doesnt even matter" against "In the end, it doesn't
+    even matter" (In the End) holds most of it; a window's words alone hold a sixth."""
+    want = key_words(query)
+    have = key_words(f"{line} {res.get('title') or ''}")
+    if not want:
+        return 0.0
+    i = got = 0
+    for w in want:
+        try:
+            i = have.index(w, i) + 1
+            got += 1
+        except ValueError:
+            continue
+    return min(1.0, 0.45 + 0.55 * got / len(want)) if got >= min(len(want), WINDOW_WORDS) else         0.45 * got / len(want)
+
+
+def key_words(s: str) -> list[str]:
+    return [key(w) for w in re.findall(r"[\w']+", s or "") if key(w)]
 
 
 def _user_name(one) -> str:

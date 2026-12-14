@@ -134,9 +134,16 @@ class StreamVolume(QObject):
                 self._wake.set()            # a fresh stream of ours takes `want`
             elif kind == "remove":
                 self._ours.pop(idx, None)
-            elif (kind == "change" and idx in self._ours and not self._wake.is_set()
-                  and time.monotonic() - self._sent_at > self.QUIET):
+            elif kind == "change" and idx in self._ours and not self._wake.is_set():
                 v = our_streams().get(idx)
-                if v is not None and abs(v - self._ours[idx]) > 0.5 / NORM:
+                if v is None or abs(v - self._ours[idx]) <= 0.5 / NORM:
+                    continue
+                if time.monotonic() - self._sent_at > self.QUIET:
                     self._ours[idx] = self._sent = self.want = v
                     self.heard.emit(v)
+                elif self.want is not None and abs(v - self.want) > 0.5 / NORM:
+                    # Too soon after our own set to be a person, and not what
+                    # we set: the desktop putting back the volume it remembers
+                    # for us on a new stream. Set ours again.
+                    self._ours[idx] = v
+                    self._wake.set()

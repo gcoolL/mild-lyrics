@@ -12,7 +12,7 @@ _HERE = pathlib.Path(__file__).resolve().parent
 sys.path[:0] = [str(p) for p in (_HERE.parent / "mild-lyrics", _HERE.parent)
                 if str(p) not in sys.path]
 
-import spicy_lyrics as SL       # noqa: E402
+import lyric_doc as SL       # noqa: E402
 
 METHODS = [
     ("sung", "Sung — this project's own rule",

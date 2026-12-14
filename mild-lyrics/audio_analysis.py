@@ -3,6 +3,7 @@ shape of Spotify's analysis; live (`Analyser`) or a whole file (`analyse`).
 Notes: docs/notes/mild-lyrics/live_audio.md."""
 from __future__ import annotations
 
+from array import array
 import collections
 import shutil
 import subprocess
@@ -115,25 +116,32 @@ SECTION_WIN = 8               # seconds compared either side of a section change
 SECTION_GAP = 12.0            # the shortest section
 
 
-def decode(src: str, sr: int = SR):
+def decode(src: str, sr: int = SR, stop=None):
     """A file or URL as mono float32 at `sr`: ffmpeg, else soundfile (local
-    files it reads); None when neither can."""
+    files it reads); None when neither can. `stop()`: true once the samples are
+    no longer wanted -- ffmpeg is killed then, and None comes back."""
     import numpy as np
     ff = shutil.which("ffmpeg")
     if ff:
         try:
             import noconsole
-            run, run_path = noconsole.run, noconsole.real_path
+            run, popen, run_path = noconsole.run, noconsole.popen, noconsole.real_path
         except Exception:                                   # noqa: BLE001
-            run, run_path = subprocess.run, str
+            run, popen, run_path = subprocess.run, subprocess.Popen, str
+        cmd = [ff, "-nostdin", "-v", "error", "-i", run_path(src), "-vn",
+               "-ac", "1", "-ar", str(sr), "-f", "f32le", "-"]
         try:
-            got = run([ff, "-nostdin", "-v", "error", "-i", run_path(src), "-vn",
-                                 "-ac", "1", "-ar", str(sr), "-f", "f32le", "-"],
-                                capture_output=True, timeout=300)
-            if got.returncode == 0 and len(got.stdout) > sr * 4:
-                return np.frombuffer(got.stdout, np.float32)
+            if stop is None:
+                got = run(cmd, capture_output=True, timeout=300)
+                out, rc = got.stdout, got.returncode
+            else:
+                out, rc = _run_until(popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL), stop, 300)
+            if rc == 0 and len(out) > sr * 4:
+                return np.frombuffer(out, np.float32)
         except Exception:                                   # noqa: BLE001
             pass
+    if stop is not None and stop():
+        return None
     if "://" in src:
         return None
     try:
@@ -146,6 +154,26 @@ def decode(src: str, sr: int = SR):
         n = int(len(x) * sr / rate)
         x = np.interp(np.arange(n) * (rate / sr), np.arange(len(x)), x).astype(np.float32)
     return x
+
+
+def _run_until(proc, stop, timeout: float) -> tuple[bytes, int | None]:
+    """(stdout, returncode) of `proc`, killed -- and (b"", None) -- once `stop()` is true or
+    `timeout` passes. Read on a thread so the wait can look at `stop` as it goes."""
+    import threading
+    import time
+    out = []
+    reader = threading.Thread(target=lambda: out.append(proc.stdout.read()), daemon=True,
+                              name="ffmpeg-read")
+    reader.start()
+    end = time.monotonic() + timeout
+    while reader.is_alive():
+        reader.join(0.2)
+        if reader.is_alive() and (stop() or time.monotonic() > end):
+            proc.kill()
+            reader.join(5)
+            proc.wait()
+            return b"", None
+    return (out[0] if out else b""), proc.wait()
 
 
 def analyse(x, sr: int = SR) -> dict:
@@ -236,14 +264,31 @@ def analyse(x, sr: int = SR) -> dict:
 
     return {"dur": round(len(x) / sr, 3), "tempo": tempo, "beats": beats,
             "sections": sections, "tatums": [],
-            "segs": [[a, b] for a, b in zip(np.round(t, 3).tolist(),
-                                            np.round(loud, 2).tolist())],
-            "pitch": np.round(chroma, 3).tolist(), "timbre": []}
+            "segs": list(zip(np.round(t, 3).tolist(), np.round(loud, 2).tolist())),
+            "pitch": pitch_rows(np.round(chroma, 3)), "timbre": []}
 
 
-def song(src: str) -> dict:
-    """decode + analyse; {} when the audio cannot be had."""
-    x = decode(src)
+def pitch_rows(chroma) -> list:
+    """The twelve-wide rows as float32 arrays: indexed, summed and iterated like the
+    lists they were, at ~110 bytes a row rather than ~440 (a list of twelve float
+    objects). A song is ~20 rows a second, kept for up to three songs plus the one
+    playing: 2-3 MB as lists (tracemalloc, 12-12)."""
+    import numpy as np
+    c = np.ascontiguousarray(chroma, dtype=np.float32)
+    rows = []
+    for r in c:
+        a = array("f")
+        a.frombytes(r.tobytes())
+        rows.append(a)
+    return rows
+
+
+def song(src: str, stop=None) -> dict | None:
+    """decode + analyse; {} when the audio cannot be had, None when `stop()` said
+    it is no longer wanted (before the decode ended, or before the analysis)."""
+    x = decode(src, stop=stop)
+    if stop is not None and stop():
+        return None
     return analyse(x) if x is not None else {}
 
 

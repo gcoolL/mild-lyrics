@@ -47,7 +47,9 @@ PROFILES = {
         "overlay": (12 * MB, 6 * MB),
     },
     "normal": {
-        "motion": "frames", "motion_budget": 192 * MB, "motion_ahead": 0,
+        # Streamed since 2026-12-10: on the GPU canvas every held frame was also
+        # a texture, and on an iGPU that is RAM too -- +345MB a song, not +136.
+        "motion": "stream", "motion_budget": 0, "motion_ahead": 0,
         "motion_idle": None,
         "pix": 96 * MB, "glow": 16 * MB, "words": 8 * MB, "still": 16 * MB,
         "thumbs": 32 * MB,
@@ -69,8 +71,19 @@ PROFILES = {
 }
 
 
+_RAM: list = []
+
+
 def total_ram() -> int:
-    """Bytes of physical memory, or 0 where it cannot be told."""
+    """Bytes of physical memory, or 0 where it cannot be told. Asked once:
+    pick("auto") is asked every frame (scene_div), and on Windows each ask
+    built a ctypes class and called the kernel -- seen inside frame hitches."""
+    if not _RAM:
+        _RAM.append(_total_ram())
+    return _RAM[0]
+
+
+def _total_ram() -> int:
     try:
         return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
     except (AttributeError, ValueError, OSError):
@@ -115,15 +128,39 @@ TRIM_AFTER_S = 4.0
 _trim = {"fn": None, "timer": None}
 
 
+def _win_optimize():
+    """Windows' nearest to malloc_trim: HeapOptimizeResources on every heap,
+    which decommits what is free. 1-6MB a call in the player
+    (docs/notes/mild-lyrics/memory_mode.md, 2026-12-05)."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Info(ctypes.Structure):
+        _fields_ = [("Version", wintypes.DWORD), ("Flags", wintypes.DWORD)]
+    k32 = ctypes.WinDLL("kernel32")
+    k32.HeapSetInformation.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t)
+    k32.HeapSetInformation.restype = wintypes.BOOL
+    info = Info(1, 0)                   # HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION
+
+    def run(_pad=0) -> None:
+        k32.HeapSetInformation(None, 3, ctypes.byref(info), ctypes.sizeof(info))   # HeapOptimizeResources
+    return run
+
+
 def trim_heap_soon(after: float = TRIM_AFTER_S) -> None:
-    """Give freed memory back to the OS shortly (glibc only): frames decoded
-    on worker threads otherwise stay in glibc's arenas once freed. See
-    docs/notes/mild-lyrics/lyrics_gui.md, "Memory" (2026-10-16)."""
+    """Give freed memory back to the OS shortly: glibc's malloc_trim (frames
+    decoded on worker threads otherwise stay in glibc's arenas once freed;
+    docs/notes/mild-lyrics/lyrics_gui.md, "Memory", 2026-10-16), or on Windows
+    HeapOptimizeResources."""
     if _trim["fn"] is None:
         try:
             import ctypes
-            _trim["fn"] = (ctypes.CDLL("libc.so.6").malloc_trim
-                           if sys.platform.startswith("linux") else False)
+            if sys.platform.startswith("linux"):
+                _trim["fn"] = ctypes.CDLL("libc.so.6").malloc_trim
+            elif os.name == "nt":
+                _trim["fn"] = _win_optimize()
+            else:
+                _trim["fn"] = False
         except Exception:                                # noqa: BLE001
             _trim["fn"] = False
     if not _trim["fn"] or _trim["timer"] is not None:
@@ -183,6 +220,15 @@ def own_memory() -> tuple[int, int, bool]:
         except Exception:                                # noqa: BLE001
             pass
     if os.name == "nt":
+        try:
+            # The whole tree, as on Linux: the visualiser, workers and Sing are
+            # this player's too (they were left out before 2026-12-08).
+            import proc_stats
+            own, res, _n = proc_stats.tree_memory(pid)
+            if res:
+                return own, res, True
+        except Exception:                                # noqa: BLE001
+            pass
         try:
             import ctypes
             from ctypes import wintypes

@@ -91,3 +91,117 @@ not the one set for our own player on that output (`mild lyrics@<output>`,
 because Spotify reads ~140 ms ahead of its sound, about that same lead.
 `track_offset()` now returns `editor_offset()` while `_editor_drives()`.
 Display only: the editor's saved times and its own preview are unchanged.
+
+## 2026-12-09: set by hand, per output (editor only)
+
+Auto reads PipeWire and nothing else: on Windows it is 0, and no system
+reports a Bluetooth headset's radio and codec (often 150–250 ms). So the
+editor's local playback ran ahead of the sound by all of that: taps stamped
+late, the preview lit words before they were heard.
+
+- Settings ▸ Timing ▸ Extra output delay (`out_delay_ms`, −100..800 ms) is
+  added to auto, scaled by the rate like it, in `LocalPlayer.position()`. It
+  still applies with Output delay off.
+- Kept per output, by Qt's device description, in `out_delay_by` {name: ms}.
+  `out_delay_ms` is only the entry of the output in use: `Editor._hand_sync`
+  (on every `set_source`) writes it, so both settings windows show the right
+  one; `_hand_keep` files a change under that output. A new output starts at
+  0. Qt keeps the device a player opened (see local_player's
+  `_outputs_changed`), so the name is read once per `LocalPlayer`.
+- Not in Mild Lyrics: its own per-output offsets cover its player. The
+  editor's shared position now has this taken off too, as auto's already was.
+- Calibrate…: under the slider in the drawer (beside it the row outgrew the
+  drawer and the page scrolled sideways), beside the box in the classic
+  dialogue. `editor/calibrate.py`, docs/notes/editor/calibrate.md.
+
+Checked offscreen, muted (QAudioOutput forced muted at volume 0): the
+arithmetic at 1x and 0.5x, the per-output table, both settings windows, the
+click track playing. Not yet checked by ear.
+
+## 2026-12-10: Windows, lossy files and slow rates (editor)
+
+The waveform felt early while timing No Pole (a YouTube m4a, mostly at
+0.69x), with the output calibrated (65 ms on the G435 Wireless). Measured
+on the laptop's Realtek speakers by WASAPI loopback from another process,
+against the editor's own `LocalPlayer` (hand delay off). QPC put both on one
+clock. The harness is in `what to remind myself of/latency/` (lat_rec.py
+records, lat_play2.py plays, lat_an.py reads).
+
+- Qt's decoded buffers are labelled right for m4a and WAV alike
+  (QAudioBufferOutput against an ffmpeg decode: 0.0 ms median). The lead
+  comes later, in the renderer.
+- At 1x, an m4a reads 34-38 ms further ahead than the same clicks as WAV,
+  and No Pole's m4a +118 ms against +85-88 for Mild Lyrics' GaplessPlayer
+  (ffmpeg) on the same file. On WAV clicks the two engines agree (+83/+86).
+  The Linux table above found the same size of lead.
+- The lead grows as the rate drops: ~41-46 ms at 0.69x, 58 at 0.5x, about
+  LOSSLESS_GAP / rate. `lossy_lead()` adds that in the editor however small
+  auto is. Before, it only came out of auto's PipeWire reading, which is 0
+  on Windows, and Calibrate's click track is a WAV, so the hand delay
+  never held it either. Linux at 1x is unchanged
+  (`for_source(".wav", auto)` + lossy_lead = auto when auto >= 30 ms).
+- The stretcher correction was too big on Windows by 84 ms x (1 - rate):
+  17 ms at 0.8x, 26 at 0.69x, 42 at 0.5x. Clicks and sustained 300 ms tones
+  gave the same numbers, so it is not click smearing. `STRETCH_SLACK`
+  applies on Windows only; Linux keeps the by-ear-confirmed formula.
+  Above 1x it is extrapolated, not measured.
+- Residual on every recorded case after both, taking each run's 1x WAV as the
+  calibration: -3..+8 ms (before: m4a +34..+38 early at 1x, slow WAVs up to
+  42 ms late, slow m4a +16..+21 early).
+- Mild Lyrics' own player is unchanged. Its files play through
+  GaplessPlayer, which has no such lead.
+
+Dropouts ("grain"/"cuts out", at 1x too): one 40 ms hole of digital
+silence in the loopback during ~45 s of Qt-played music (render side: the
+stream gave the engine nothing in time). None in a further 90 s of Qt and
+90 s of GaplessPlayer. That is too few to blame either engine.
+
+## 2026-12-10 (later): the editor on ffmpeg
+
+The editor now plays local files through gapless_player by default (setting
+"Audio engine"). That player's clock is where its sound leaves Qt's output, so
+`lossy_lead` and `stretch` apply only on the Qt engine. On ffmpeg only
+`(auto + hand) * rate` is taken off, with auto in full: the 30 ms lossless
+adjustment is a Qt-player thing. Recorded both engines on the Realtek speakers
+against each one's own 1x WAV clicks (the calibration's stand-in):
+- Qt, with the corrections above: m4a +5 (song and clicks), 0.69x +0..+2, 0.5x +1.
+- ffmpeg: No Pole m4a +5, 0.69x -0..+3, 0.5x +4; m4a clicks +12 (44.1 kHz into a
+  48 kHz device, and AAC's softened click edge; the song shows +5).
+A hand delay calibrated on one engine carries to the other within ~5 ms
+(WAV clicks: +82 Qt, +86 ffmpeg, at the loopback point).
+Dropouts: none on ffmpeg in ~2 min. One 52 ms hole on Qt coincided with a 55 ms
+stall and discontinuities in the recorder, so it may be the recorder's own.
+
+## 2026-12-11: where the editor's playhead stops on a pause
+
+User: paused, the playhead sat behind the last sound heard. The pause froze it a
+full output delay (file - (auto + hand) x rate) behind the clock, as though the
+sound stopped there; but most of what is past the clock still plays out.
+Recorded on the Realtek (hand off), matching the sound to the song at 1x:
+- ffmpeg: its clock stops 34-38 ms past the last sound out (that much waits in
+  Qt's output and plays first on resume, which picks up within ~7 ms). Sound
+  runs 75-79 ms past the pause call (at loopback). With a 65 ms delay the old
+  playhead was ~30 ms behind.
+- Qt: sound runs 130-180 ms past the call; paused playhead 70-110 ms behind the
+  last sound with hand off, so ~140-180 ms with 65 ms. Not changed (fallback).
+Fix (editor player, ffmpeg engine, Windows): paused lag = min(delay, PAUSE_HELD
+x rate), PAUSE_HELD 0.036. The playhead steps ~55 ms forward at the press (1x)
+to where the sound will end; the resume floor holds it there ~60 ms until the
+sound is back, never stepping back (checked muted). Only the Realtek measured.
+
+## 2026-12-11 (later): two skips ahead
+
+User: the playhead sometimes skipped slightly ahead. The live editor's follow log
+(follow-sent) showed both:
+- Every seek while playing: held at target - 65 ms, then +65 ms to the target
+  when the sound started. The seek reaches gapless_player as int(ms), so its
+  clock sat up to 1 ms below the floor and `floor <= p` failed: p - d was shown.
+  Fixed: floor applies within 2 ms (ffmpeg branch of position()).
+- Every pause: the PAUSE_HELD step came in two parts (+21 ms at the press, ~+25
+  when the engine's own stop arrived). Now it glides: for GLIDE 0.3 s after a
+  pause, position() runs on from the press at the song's rate, up to where the
+  sound stops (`gliding()`); the frame loop runs at full rate meanwhile
+  (app._moving, frame_pos with the draw-ahead lag).
+Checked muted (playhead sampled every ~1 ms, 65 ms delay, 1x and 0.69x): seeks
+hold exactly at the target, nothing skips over 1 ms; a pause runs on 57 ms (1x)
+/ 31 ms (0.69x), steps at most 2 ms; no step back anywhere.

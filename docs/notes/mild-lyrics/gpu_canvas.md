@@ -1,5 +1,21 @@
 # `mild-lyrics/gpu_canvas.py`
 
+## 2026-12-09 — the straight canvas keeps its GL functions per context
+
+The editor's taps were waiting 40-200 ms while timing (follow.log `tap-waited`; NF - FEAR at 0.62×, 240 Hz
+screen, Iris Xe). Its GUI thread was ~85-90% busy, and a third of it was one line of `_paint_straight`:
+`QOpenGLVersionFunctionsFactory.get`, which the comment called a lookup. It costs 2.2 ms a call here (scratch
+bench against a real context; the same Python object comes back each time, so it is a cached object
+re-initialised, not a new one). Every editor canvas is straight, every frame paid it, and the player's canvas
+(not straight) never did.
+
+Now `_gl` holds `(functions, context)`, cleared by `_drop_gl` with `_ms`/`_flat`/`_prog` (initializeGL and
+`aboutToBeDestroyed`) and refetched whenever `self.context()` is another one, so the crash the per-frame call
+guarded against (a dead context's functions after gpu.relay) stays closed. Bench (hidden canvas,
+grabFramebuffer, 1600×300 strip): a frame 7.0 → 3.5-3.9 ms; an empty paint 0.5 ms; moving the view to a new
+top-level window (a new context, initializeGL again) and deleting the old one still paints right.
+Backup `gpu_canvas.py.before-1209editorlag`.
+
 ## 2026-11-28 — "auto" picks the GPU on Windows
 
 `AUTO_ON` (TESTED + "windows") decides auto; TESTED itself is unchanged, so Windows still gives up on a
@@ -111,3 +127,13 @@ Docstrings shortened in `mild-lyrics/gpu_canvas.py` on 2026-10-25. The full text
 > grid -- all but vanished on screen while every FBO grab here
 > looked right. The player's canvas is opaque where it matters
 > and keeps the direct path. See _paint_straight.
+
+## 2026-12-08: a family's single weights
+
+`register_fonts` registers a family from its single-weight files (fonts/weights/<name>-<weight>
+.v<FONT_REV>.ttf, fetched by lyrics_gui.fetch_weights) instead of its one file where
+`singles_wanted`: the file is static (one weight), or on Linux, where a variable file the app
+registers itself is only its default face and FreeType over-bolds it (lyrics_gui.md). A family
+file registered before its weights came is taken back out (`removeApplicationFont`).
+`_REGISTERED` keeps each file's id; `families_of(path)` gives what a family file was registered
+as. Used by the window, early_start and the editor (editor/theme.md).

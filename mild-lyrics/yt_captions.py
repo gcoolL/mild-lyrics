@@ -14,7 +14,7 @@ import threading
 import time
 import urllib.request
 
-import spicy_lyrics as SL
+import lyric_doc as SL
 
 LINKS: dict = {}          # video id -> {"uploaded": url, "auto": url}, as the resolver's yt-dlp call saw them
 KEEP_FOR = 7 * 86400      # a video's captions, or that it has none, kept this long
@@ -261,3 +261,252 @@ def shifted(body, runs: list) -> dict | None:
         out["EndTime"] = max(ends)
     out["_yt_shift"] = [list(r) for r in runs]
     return out
+
+
+# ------------------------------------------------------------ subtitles as the lyrics
+# A video with no lyrics (a vlog, a talk, a song nobody has) shows its own subtitles instead,
+# word by word. Notes: docs/notes/mild-lyrics/yt_captions.md, 2026-12-08.
+VIDEO_ID = re.compile(r"(?:youtube\.com/(?:watch\?(?:[^#]*&)?v=|shorts/|live/|embed/)|youtu\.be/)"
+                      r"([A-Za-z0-9_-]{11})")
+LINE_GAP = 1.5            # a pause this long inside a caption chunk starts a line of its own
+LINE_CHARS = 42           # a chunk merged into the line before only while that stays this short
+WORD_HOLD = 0.6           # a line's last word lasts at most this, plus a little a letter
+SUBS_KEEP = KEEP_FOR
+_FOUND: dict = {}         # (title, channel, length) -> video id or "": one search each a session
+
+
+def video_id(url: str) -> str:
+    """The id in a YouTube watch, shorts, live or youtu.be link, or ""."""
+    m = VIDEO_ID.search(str(url or ""))
+    return m.group(1) if m else ""
+
+
+def _said(text: str) -> str:
+    """A caption's text as shown: sound descriptions, ♪ and ">>" gone, spaces folded."""
+    return " ".join(NOISE.sub(" ", (text or "").replace("\n", " ")).split())
+
+
+def _cues_auto(j: dict) -> list:
+    """Automatic captions as chunks [[[seconds, word], ...], end], the recogniser's own words."""
+    out = []
+    for e in (j or {}).get("events") or []:
+        if e.get("aAppend"):
+            continue
+        t0 = e.get("tStartMs") or 0
+        words = []
+        for s in e.get("segs") or []:
+            for w in _said(s.get("utf8") or "").split():
+                words.append([round((t0 + (s.get("tOffsetMs") or 0)) / 1000.0, 3), w])
+        if words:
+            out.append([words, round((t0 + (e.get("dDurationMs") or 0)) / 1000.0, 3)])
+    return out
+
+
+def _cues_uploaded(j: dict) -> list:
+    """Uploaded subtitles as [[start, end, text]], as they read."""
+    out = []
+    for e in (j or {}).get("events") or []:
+        text = _said("".join(s.get("utf8") or "" for s in e.get("segs") or []))
+        if text:
+            t0 = (e.get("tStartMs") or 0) / 1000.0
+            out.append([round(t0, 3), round(t0 + (e.get("dDurationMs") or 0) / 1000.0, 3), text])
+    return out
+
+
+def subtitle_cues(vid: str, cache: pathlib.Path) -> dict:
+    """{"auto": automatic chunks, "uploaded": subtitle lines} for a video, kept on disk like
+    captions(); the links have to be in LINKS (see video_links)."""
+    path = cache / f"{vid}.subs.json"
+    try:
+        got = json.loads(path.read_text(encoding="utf-8"))
+        if time.time() - float(got.get("at") or 0) < SUBS_KEEP:
+            return got
+    except Exception:                                    # noqa: BLE001
+        pass
+    out = {"at": time.time(), "auto": [], "uploaded": []}
+    links = LINKS.get(vid)
+    if links is None:
+        return out
+    for kind, url in links.items():
+        if url:
+            j = _json(url)
+            if j is None:
+                return out                               # not kept: asked again next time
+            out[kind] = (_cues_auto if kind == "auto" else _cues_uploaded)(j)
+    with _lock:
+        try:
+            cache.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(out), encoding="utf-8")
+        except OSError:
+            pass
+    return out
+
+
+def _word_end(t: float, word: str, nxt: float | None) -> float:
+    end = t + WORD_HOLD + 0.04 * len(word)
+    if nxt is not None:
+        end = min(end, nxt)
+    return round(max(end, t + 0.12), 3)
+
+
+def _auto_lines(chunks: list) -> list:
+    """The recogniser's chunks as lines [[seconds, word], ...]: a long pause splits one, and a
+    chunk of a word or two hard on the heels of a short line joins it."""
+    lines: list = []
+    for words, _end in chunks:
+        cur: list = []
+        for w in words:
+            if cur and w[0] - cur[-1][0] >= LINE_GAP:
+                lines.append(cur)
+                cur = []
+            cur.append(w)
+        if not cur:
+            continue
+        last = lines[-1] if lines else None
+        if (last and len(cur) <= 2 and cur[0][0] - last[-1][0] < LINE_GAP / 2
+                and len(" ".join(x[1] for x in last + cur)) <= LINE_CHARS):
+            last.extend(cur)
+        else:
+            lines.append(cur)
+    return lines
+
+
+def _timed_words(start: float, end: float, text: str, heard: list) -> list:
+    """[[seconds, word]] for an uploaded subtitle line: a word the recogniser also heard in that
+    stretch takes its time; the rest are spread by letters between the times either side."""
+    words = text.split()
+    if not words:
+        return []
+    end = max(end, start + 0.3)
+    near = [h for h in heard if start - 0.75 <= h[0] <= end + 0.25]
+    at: list = [None] * len(words)
+    if near:
+        from difflib import SequenceMatcher
+        mine = [" ".join(tokens(w)) for w in words]
+        theirs = [" ".join(tokens(h[1])) for h in near]
+        for a, b, n in SequenceMatcher(None, mine, theirs, autojunk=False).get_matching_blocks():
+            for k in range(n):
+                if mine[a + k]:
+                    at[a + k] = max(start, min(end, near[b + k][0]))
+    at[0] = start if at[0] is None else min(at[0], start + 0.5)
+    k = 0
+    while k < len(words):                                # the gaps, spread by letters
+        if at[k] is not None:
+            k += 1
+            continue
+        lo = k - 1
+        hi = k
+        while hi < len(words) and at[hi] is None:
+            hi += 1
+        t0 = at[lo]
+        t1 = at[hi] if hi < len(words) else end
+        span = [len(w) + 1 for w in words[lo:hi]]
+        total, run = float(sum(span)), 0.0
+        for i in range(k, hi):
+            run += span[i - 1 - lo]
+            at[i] = t0 + (t1 - t0) * run / total if total else t0
+        k = hi
+    for i in range(1, len(at)):                          # never back in time
+        at[i] = max(at[i], at[i - 1])
+    return [[round(t, 3), w] for t, w in zip(at, words)]
+
+
+def subtitles_doc(cues: dict, vid: str = "") -> dict | None:
+    """A word-synced lyrics document of a video's subtitles: the uploaded ones read better
+    (a person typed them), timed word by word by the recogniser where it heard the same words;
+    the automatic captions alone where there are none. None when the video has neither."""
+    heard = [w for words, _e in cues.get("auto") or [] for w in words]
+    rows: list = []                                      # [[[t, word], ...], line end]
+    if cues.get("uploaded"):
+        for start, end, text in cues["uploaded"]:
+            words = _timed_words(float(start), float(end), text, heard)
+            if words:
+                rows.append([words, float(end)])
+    else:
+        for words in _auto_lines(cues.get("auto") or []):
+            rows.append([words, None])
+    items = []
+    for k, (words, end) in enumerate(rows):
+        nxt_line = rows[k + 1][0][0][0] if k + 1 < len(rows) else None
+        syls = []
+        for i, (t, w) in enumerate(words):
+            nxt = words[i + 1][0] if i + 1 < len(words) else None
+            if nxt is None and end is not None:          # a subtitle's last word: to its end
+                stop = min(end, nxt_line) if nxt_line is not None else end
+                last = round(max(stop, t + 0.12), 3)
+            else:
+                last = _word_end(t, w, nxt if nxt is not None else nxt_line)
+            syls.append({"Text": w, "StartTime": t, "EndTime": last, "IsPartOfWord": False})
+        s, e = syls[0]["StartTime"], syls[-1]["EndTime"]
+        items.append({"Text": " ".join(x["Text"] for x in syls), "StartTime": s, "EndTime": e,
+                      "Lead": {"Syllables": syls, "StartTime": s, "EndTime": e}})
+    if not items:
+        return None
+    return {"Type": "Syllable", "Content": items, "StartTime": items[0]["StartTime"],
+            "EndTime": items[-1]["EndTime"], "_source": "youtube", "_yt": vid,
+            "_yt_kind": "uploaded" if cues.get("uploaded") else "auto"}
+
+
+def find_video(title: str, channel: str, length: float) -> str:
+    """The id of the video a browser is playing, from what the browser says of it (its title,
+    the channel as the artist, its length): one YouTube search, "" when nothing fits."""
+    key = (" ".join((title or "").split()).casefold(), (channel or "").strip().casefold(),
+           round(float(length or 0)))
+    if not key[0]:
+        return ""
+    if key in _FOUND:
+        return _FOUND[key]
+    import music_video as MV
+    import stream_source as SS
+    from difflib import SequenceMatcher
+    if time.time() < MV.BLOCKED[0]:
+        raise RuntimeError("YouTube asked to confirm we are not a bot: not asked for a while")
+    with SS._ytdl({"extract_flat": "in_playlist"}) as y:
+        got = y.extract_info(f"ytsearch6:{title} {channel}".strip(), download=False) or {}
+    best, score = "", 0.0
+    for e in got.get("entries") or []:
+        name = " ".join(str(e.get("title") or "").split()).casefold()
+        alike = SequenceMatcher(None, name, key[0]).ratio()
+        if alike < 0.85:
+            continue
+        who = str(e.get("channel") or e.get("uploader") or "").strip().casefold()
+        dur = float(e.get("duration") or 0)
+        timed = bool(length and dur and abs(dur - float(length)) <= 3.0)
+        if not (timed or (who and who == key[1])):
+            continue
+        s = alike + (1.0 if timed else 0.0) + (1.0 if who and who == key[1] else 0.0)
+        if s > score:
+            best, score = str(e.get("id") or ""), s
+    _FOUND[key] = best
+    return best
+
+
+def video_links(vid: str) -> dict:
+    """The video's caption links into LINKS, asking YouTube once if no lookup has given them."""
+    if vid in LINKS:
+        return LINKS[vid]
+    import music_video as MV
+    try:
+        MV.stream(vid)                                   # the lookup a music video makes: shared
+    except Exception:                                    # noqa: BLE001
+        pass
+    if vid not in LINKS:
+        if time.time() < MV.BLOCKED[0]:
+            return {}
+        import stream_source as SS
+        with SS._ytdl({"ignore_no_formats_error": True}) as y:
+            info = y.extract_info("https://www.youtube.com/watch?v=" + vid, download=False) or {}
+        LINKS[vid] = links_of(info)
+    return LINKS.get(vid) or {}
+
+
+def subtitles(vid: str, cache: pathlib.Path) -> dict | None:
+    """The video's subtitles as a word-synced document, or None (worker thread: may ask YouTube)."""
+    try:
+        kept = json.loads((cache / f"{vid}.subs.json").read_text(encoding="utf-8"))
+        fresh = time.time() - float(kept.get("at") or 0) < SUBS_KEEP
+    except Exception:                                    # noqa: BLE001
+        fresh = False
+    if not fresh and vid not in LINKS:
+        video_links(vid)
+    return subtitles_doc(subtitle_cues(vid, cache), vid)

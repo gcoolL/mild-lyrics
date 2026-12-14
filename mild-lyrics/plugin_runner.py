@@ -5,6 +5,7 @@ to Mild Lyrics in JSON lines over its stdin/stdout. The plugin's own print()
 goes to stderr, which Mild Lyrics logs under the plugin's name.
 """
 
+import concurrent.futures
 import importlib.util
 import json
 import os
@@ -12,6 +13,7 @@ import pathlib
 import queue
 import select
 import socket
+import struct
 import sys
 import threading
 import time
@@ -19,6 +21,7 @@ import traceback
 import types
 
 FAILS_OUT = 3
+AUDIO_WORKERS = 2           # audio asks answered at once (the playing song's and one coming up)
 STATUS_EVERY = 0.25
 MAX_LINE = 4 * 1024 * 1024
 
@@ -213,6 +216,32 @@ class Api:
             raise PermissionError("this plugin did not ask to offer a player")
         self._r.host.send(t="player", data=reading)
 
+    def audio_source(self, fn) -> None:
+        """fn(track) -> {"url", "length", "expires"} or None: the audio
+        Mild Lyrics plays for a song it streams, before it searches YouTube
+        (API 7; needs the audio permission); None takes it away. See the guide."""
+        if not self._r.spec["perms"].get("audio"):
+            raise PermissionError("this plugin did not ask to supply audio")
+        self._r.audio_fn = fn
+        self._r.host.send(t="audio_source", on=fn is not None)
+
+    def audio_effect(self, fn, latency: float = 0.0) -> None:
+        """fn(block, rate) -> block: a stage of the Stereo Enhancer (API 8; needs the
+        audio_effect permission). `block` is an array('f') of float stereo frames, the two
+        sides interleaved (L, R, L, R...; no numpy: plugins load no native code); return an
+        array('f') as long. `latency` is the seconds of delay fn adds. Answer within half
+        the block's time or the block passes by untouched. None takes it away."""
+        if not self._r.spec["perms"].get("audio_effect"):
+            raise PermissionError("this plugin did not ask to be an audio effect")
+        if self._r.fx_sock is None:
+            raise RuntimeError("no audio channel was opened for this plugin")
+        self._r.effect_fn = fn
+        lat = max(0.0, min(1.0, float(latency or 0.0)))
+        self._r.host.send(t="audio_effect", on=fn is not None, latency=lat)
+        if fn is not None and self._r.fx_thread is None:
+            self._r.fx_thread = threading.Thread(target=self._r.effect_loop, name="audio-effect", daemon=True)
+            self._r.fx_thread.start()
+
     def on_command(self, fn) -> None:
         """fn(name, value) when the window drives the player api.player()
         offers: PlayPause, Next, Previous, seek (seconds), volume (0-1)."""
@@ -234,13 +263,61 @@ class Runner:
         self.actions: dict = {}
         self.status_fn = None
         self.command_fn = None
+        self.audio_fn = None
+        self._audio_pool = None
         self.listener = None            # a socket Mild Lyrics opened for it
+        self.fx_sock = None             # the audio effect's channel (audio_effect permission)
+        self.fx_thread = None
+        self.effect_fn = None
         self.playback: dict = {}
         self.lyrics = None
         self.fails: dict = {}
         self._wanted: set = set()
         self._said = None
         self._status_at = 0.0
+
+    FX_HEAD = struct.Struct("<IIII")    # sequence, frames, rate, flags (1: a new place, state reset)
+
+    def effect_loop(self) -> None:
+        """Blocks from the enhancer, through effect_fn, back; untouched while there is no fn.
+        A fault is logged once and the block sent back as it came."""
+        import array
+        sock, said = self.fx_sock, False
+
+        def take(n: int) -> bytes:
+            buf = bytearray()
+            while len(buf) < n:
+                got = sock.recv(n - len(buf))
+                if not got:
+                    raise EOFError
+                buf += got
+            return bytes(buf)
+        try:
+            while True:
+                seq, frames, rate, _flags = self.FX_HEAD.unpack(take(self.FX_HEAD.size))
+                if frames > 1 << 16:
+                    return
+                raw = take(frames * 8)
+                fn, out = self.effect_fn, raw
+                if fn is not None:
+                    try:
+                        block = array.array("f")
+                        block.frombytes(raw)
+                        y = fn(block, rate)
+                        if isinstance(y, array.array) and y.typecode == "f" and len(y) == frames * 2:
+                            out = y.tobytes()
+                        elif y is not None and not said:
+                            said = True
+                            self.host.send(t="log", text="audio_effect answered something other "
+                                           "than an array('f') as long as the block: passed by")
+                    except Exception:                       # noqa: BLE001
+                        if not said:
+                            said = True
+                            self.host.send(t="log", text="audio_effect raised:\n"
+                                           + traceback.format_exc().rstrip())
+                sock.sendall(self.FX_HEAD.pack(seq, frames, rate, 0) + out)
+        except (EOFError, OSError):
+            return
 
     def want(self, what: str) -> None:
         if what not in self._wanted:
@@ -259,6 +336,31 @@ class Runner:
             return None
         self.fails.pop(fn, None)
         return got
+
+    def audio(self, rid, track) -> None:
+        """An audio ask, answered on a worker thread: a lookup over the
+        network must not hold up the plugin's hooks. A raise is no answer
+        (logged), not a failure that stops the plugin."""
+        fn = self.audio_fn
+        if fn is None:
+            self.host.send(t="audio_reply", id=rid, data=None)
+            return
+        if self._audio_pool is None:
+            self._audio_pool = concurrent.futures.ThreadPoolExecutor(
+                AUDIO_WORKERS, thread_name_prefix="audio")
+
+        def run():
+            try:
+                got = fn(dict(track or {}))
+            except Exception:                            # noqa: BLE001
+                self.host.send(t="log", text="audio_source raised:\n"
+                               + traceback.format_exc().rstrip())
+                got = None
+            try:
+                self.host.send(t="audio_reply", id=rid, data=got)
+            except (TypeError, ValueError, OSError):
+                self.host.send(t="audio_reply", id=rid, data=None)
+        self._audio_pool.submit(run)
 
     def status(self, now: float) -> None:
         if self.status_fn is None or now - self._status_at < STATUS_EVERY:
@@ -291,6 +393,8 @@ class Runner:
                     self.values[msg["key"]] = msg["value"]
                     for fn in list(self.changed):
                         self.call(fn, msg["key"], msg["value"])
+                elif t == "audio":
+                    self.audio(msg.get("id"), msg.get("track"))
                 elif t == "command":
                     if self.command_fn is not None:
                         self.call(self.command_fn, msg.get("name"), msg.get("value"))
@@ -319,6 +423,11 @@ def _walls(spec: dict, run: "Runner"):
     ctl = socket.socket(fileno=w["bridge_fd"]) if w.get("bridge_fd") is not None else None
     if w.get("listener_fd") is not None:
         run.listener = socket.socket(fileno=w["listener_fd"])
+    if w.get("fx_fd") is not None:                      # the audio effect's channel
+        run.fx_sock = socket.socket(fileno=w["fx_fd"])
+    elif w.get("fx_share"):
+        import base64
+        run.fx_sock = socket.fromshare(base64.b64decode(w["fx_share"]))
     level, net, bridge, port = "guards", "guards", None, w["proxy_port"]
     if spec["kernel"]:
         if ctl is not None and SB.netns():          # single-threaded still

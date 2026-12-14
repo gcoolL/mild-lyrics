@@ -40,3 +40,17 @@ Written while the laptop was offline. Not yet checked on Windows:
   Start-menu shortcut that carries it. Not done: that would be a second guess stacked on this one.
 - which AUMID Windows reports for our session (follow.log `smtc-own` will say).
 - the timedelta form of TimeSpan on winsdk (winrt takes timedelta).
+
+## Name in the flyout (2026-12-08)
+
+Checked on Windows. The session's AUMID is `MildLyrics.MildLyrics`, the explicit ID that
+mild-lyrics.pyw sets (follow.log `smtc-own`). It is not `pythonw`. The flyout said "Unknown
+app" because Windows could not resolve that ID to an app.
+- First try: a `DisplayName` under `HKCU\Software\Classes\AppUserModelId\<ID>`. Not enough:
+  still "Unknown app". It is still written, because notifications read it.
+- What works: the Start menu shortcut carries the ID (`System.AppUserModel.ID`). Then
+  `shell:AppsFolder` lists "Mild Lyrics | MildLyrics.MildLyrics", and the flyout resolves the
+  ID through that. `noconsole._start_link`, on a thread at startup, gives the existing
+  "<name>.lnk" the ID, or makes the shortcut if it is missing. Same for the editor. It needs pywin32.
+  `IPersistFile.Load` must be given STGM_READWRITE, otherwise Save fails with Access Denied.
+- The icon comes from the shortcut (pythonw's icon today). The app has no icon file of its own.

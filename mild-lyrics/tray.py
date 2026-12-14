@@ -16,6 +16,11 @@ import sleep_timer as ST
 # minimise does (where the system reports one -- Wayland does not); off: no icon.
 MODES = ["close", "minimise", "off"]
 DEFAULT = "off"
+# Windows at once: many opens a new window each launch (one hidden in the tray still
+# comes back instead); one brings the running window forward.
+INSTANCES = ["many", "one"]
+INSTANCES_DEFAULT = "many"
+KNOCK_WAIT_MS = 1500        # how long a knocked window has to answer before a new one opens
 SIZES = (16, 20, 22, 24, 32, 48, 64)
 LIGHT_INK, DARK_INK = QColor(234, 234, 234), QColor(28, 28, 32)
 
@@ -32,17 +37,40 @@ def _door_name() -> str:
     return "mild-lyrics-tray-" + hashlib.sha1(who.encode()).hexdigest()[:10]
 
 
+def _let_forward() -> None:
+    """Windows: this launch is the foreground process (it was just double-clicked); let
+    the window it wakes take the foreground, which Windows refuses a background process."""
+    import os
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        ctypes.windll.user32.AllowSetForegroundWindow(-1)      # ASFW_ANY
+    except Exception:                                          # noqa: BLE001
+        pass
+
+
 def knock() -> bool:
-    """Wake a Mild Lyrics hidden in the tray; False if none is hidden."""
+    """Wake a Mild Lyrics hidden in the tray (or any, with Windows at once "one");
+    False if none answered.
+
+    Answered, not just connected: on Windows a frozen or stuck process still accepts
+    the connection (the pipe is the kernel's), and several processes can listen on
+    one name. Counting the connection alone left every launch exiting into a window
+    that never showed, until that process was killed (2026-12-06)."""
     sock = QLocalSocket()
     sock.connectToServer(_door_name())
     if not sock.waitForConnected(1000):
         return False
+    _let_forward()
     sock.write(b"show\n")
     sock.flush()
     sock.waitForBytesWritten(1000)
-    sock.disconnectFromServer()
-    return True
+    got = b""
+    while b"\n" not in got and sock.waitForReadyRead(KNOCK_WAIT_MS):
+        got += bytes(sock.readAll())
+    sock.abort()
+    return got.strip() == b"ok"
 
 
 def icon(font: QFont, ink: QColor) -> QIcon:
@@ -80,6 +108,7 @@ class Tray(QObject):
         self._was = Qt.WindowState.WindowNoState
         self._mini = False
         self._door: QLocalServer | None = None
+        self.single = False                  # Windows at once "one": the door stays open
         self._told = False
         self._tip = None
         self._tip_timer = QTimer(self, interval=2000, timeout=self.refresh)
@@ -255,7 +284,8 @@ class Tray(QObject):
 
     def _back(self) -> None:
         self.hidden = False
-        self._close_door()
+        if not self.single:
+            self._close_door()
         QApplication.setQuitOnLastWindowClosed(True)
         self._sync()
         self.v.tray_rest(False)
@@ -327,9 +357,19 @@ class Tray(QObject):
             self.icon.hide()
 
     # ------------------------------------------------------------ the door
+    def set_single(self, on: bool) -> None:
+        """Windows at once: "one" keeps the door open while the window shows too."""
+        self.single = bool(on)
+        if self.single:
+            self._open_door()
+        elif not self.hidden:
+            self._close_door()
+
     def _open_door(self) -> None:
         """Listen for a second launch while hidden, so it opens this window instead."""
-        if self._door is not None or getattr(self.v.args, "no_persist", False):
+        a = self.v.args
+        if self._door is not None or self.quitting or any(
+                getattr(a, k, None) for k in ("no_persist", "snapshot", "fixture", "track")):
             return
         srv = QLocalServer(self)
         srv.setSocketOptions(QLocalServer.SocketOption.UserAccessOption)
@@ -353,4 +393,20 @@ class Tray(QObject):
         while srv is not None and srv.hasPendingConnections():
             s = srv.nextPendingConnection()
             s.disconnected.connect(s.deleteLater)
-            s.readyRead.connect(lambda s=s: (s.abort(), self.quitting or self.show_window()))
+            s.readyRead.connect(lambda s=s: self._answer(s))
+
+    def _answer(self, s) -> None:
+        """"ok" once the window is back, from this (the GUI) thread: the knocking launch
+        exits only on that, so a window that cannot answer never swallows a launch."""
+        if not s.canReadLine():
+            return
+        s.readAll()
+        ok = not self.quitting
+        if ok:
+            try:
+                self.show_window()
+            except Exception:                            # noqa: BLE001
+                ok = False
+        s.write(b"ok\n" if ok else b"no\n")
+        s.flush()
+        s.disconnectFromServer()                         # after what was written has gone

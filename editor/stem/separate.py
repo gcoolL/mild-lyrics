@@ -72,7 +72,6 @@ def _vocals_only(model, mix, dev: str, seg: float, overlap: float = 0.25):
 def vocal(wave, rate: int, device: str = "auto", say=None):
     """(stem, rate): the vocal of `wave` (channels, samples), at demucs' rate."""
     import torch
-    import torchaudio
     from demucs.apply import apply_model
     from demucs.pretrained import get_model
 
@@ -80,7 +79,8 @@ def vocal(wave, rate: int, device: str = "auto", say=None):
     model = get_model(MODEL)
     model.eval()
     if rate != model.samplerate:
-        wave = torchaudio.functional.resample(wave, rate, model.samplerate)
+        from . import dsp
+        wave = dsp.resample(wave, rate, model.samplerate)
     if wave.shape[0] == 1 and model.audio_channels == 2:
         wave = wave.expand(2, -1)
     elif wave.shape[0] > model.audio_channels:
@@ -91,6 +91,14 @@ def vocal(wave, rate: int, device: str = "auto", say=None):
     seg = min(WINDOW[1], float(getattr(model, "segment", WINDOW[1]) or WINDOW[1]))
     if "vocals" not in list(model.sources):
         raise RuntimeError(f"{MODEL} has no vocal stem: {list(model.sources)}")
+    try:
+        # Windows slows a process it judges background (EcoQoS: E-cores, low clocks) -- the
+        # editor waiting in another window's shadow: 30 s of audio took 48 s on 8 threads, 36 s
+        # unthrottled. Off for the separation, back to Windows' judgement after; not on battery saving.
+        import power
+        unthrottled = not power.low_power() and power.throttle(False)
+    except Exception:                                       # noqa: BLE001
+        power, unthrottled = None, False
     try:
         while True:
             tell(f"separating the vocal on the {'GPU' if dev == 'cuda' else 'CPU'}"
@@ -119,6 +127,141 @@ def vocal(wave, rate: int, device: str = "auto", say=None):
         stem = only * (ref.std() + 1e-8) + ref.mean()
         return stem.clone().cpu(), model.samplerate
     finally:
+        if unthrottled:
+            with contextlib.suppress(Exception):
+                power.throttle(True)
         del model
         with contextlib.suppress(Exception):
             torch.cuda.empty_cache()
+
+
+def vocal_apart(wave, rate: int, device: str = "auto", say=None):
+    """vocal(), in a process of its own on Windows: "TTML Editor: vocal separation" in Task
+    Manager (procname.py), and torch's memory back to the system the moment it ends. Where
+    that process cannot be started, the editor's own, as before; one that fails says why."""
+    import os
+    import sys
+    # Off Windows too, since 12-12 (this interpreter, unnamed): run in the editor's own process,
+    # demucs had every core and left its gigabytes with glibc, and the editor lagged from then
+    # on (reported on Linux).
+    try:
+        import procname
+        # Named on Linux too since 12-12 (comm "ttml-separation"); unnamed it is this interpreter.
+        exe = procname.exe("editor-separation")
+        if os.name == "nt" and not procname.ours(exe):
+            return vocal(wave, rate, device, say)
+    except Exception:                                       # noqa: BLE001
+        return vocal(wave, rate, device, say)
+    if not exe:
+        return vocal(wave, rate, device, say)
+    import shutil
+    import subprocess
+    import tempfile
+
+    import numpy as np
+    import torch
+    tell = say or (lambda _m: None)
+    root = procname.ROOT
+    tmp = tempfile.mkdtemp(prefix="ttml-separation-")
+    try:
+        src, out = os.path.join(tmp, "mix.npy"), os.path.join(tmp, "vocal.npy")
+        np.save(src, np.ascontiguousarray(wave.numpy(), dtype=np.float32))
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(
+            [str(root), str(root / "mild-lyrics"), os.environ.get("PYTHONPATH", "")]).rstrip(os.pathsep))
+        errs = os.path.join(tmp, "stderr.txt")     # a file: a full pipe nobody reads would hang it
+        try:
+            with open(errs, "wb") as err_to:
+                proc = subprocess.Popen([exe, "-m", "editor.stem.separate", src, str(int(rate)), device, out,
+                                         str(os.getpid())],
+                                        cwd=str(root), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        stderr=err_to,     # CREATE_NO_WINDOW; POSIX takes no flags
+                                        creationflags=0x08000000 if os.name == "nt" else 0)
+        except OSError:
+            return vocal(wave, rate, device, say)
+        got_rate, why = None, ""
+        try:
+            for raw in proc.stdout:
+                line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                kind, _, rest = line.partition(" ")
+                if kind == "say":
+                    tell(rest)
+                elif kind == "done":
+                    got_rate = int(rest)
+                elif kind == "error":
+                    why = rest
+            proc.wait()
+            with open(errs, "rb") as f:
+                err = f.read().decode("utf-8", "replace").strip()
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+        if got_rate is None or not os.path.exists(out):
+            raise RuntimeError(why or (err.splitlines()[-1] if err else
+                                       f"the separating process ended ({proc.returncode})"))
+        return torch.from_numpy(np.load(out)), got_rate
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _child(argv: list[str]) -> int:
+    """`-m editor.stem.separate MIX.npy RATE DEVICE OUT.npy EDITOR_PID`: vocal_apart's other end."""
+    import os
+    import sys
+    import threading
+    try:
+        import noconsole                # onnx/torch imports call `cmd /c ver`: no window for it
+        noconsole.guard()
+    except Exception:                                       # noqa: BLE001
+        pass
+
+    def orphaned(pid: int) -> None:
+        """The editor gone: stop. Its process waited on, not a read of stdin: a thread blocked
+        reading a pipe hangs Windows' CreateProcess, which torch's imports call (`cmd /c ver`)."""
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32")
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        h = k32.OpenProcess(0x00100000, False, pid)         # SYNCHRONIZE
+        if h:
+            k32.WaitForSingleObject(h, 0xFFFFFFFF)
+            os._exit(1)
+    def orphaned_posix(pid: int) -> None:
+        """The same off Windows: the editor gone, this is handed to another parent."""
+        import time
+        while os.getppid() == pid:
+            time.sleep(1.0)
+        os._exit(1)
+    if len(argv) > 4:
+        pid = int(argv.pop())
+        threading.Thread(target=orphaned if os.name == "nt" else orphaned_posix,
+                         args=(pid,), daemon=True).start()
+
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")        # what vocal_apart reads; pythonw says cp1252
+    except Exception:                                   # noqa: BLE001
+        pass
+
+    def say(msg: str) -> None:
+        sys.stdout.write("say " + str(msg).replace("\n", " ") + "\n")
+        sys.stdout.flush()
+    try:
+        import numpy as np
+        import torch
+        from editor.stem import spare_cores
+        src, rate, device, out = argv
+        wave = torch.from_numpy(np.load(src))
+        with spare_cores():
+            stem, srate = vocal(wave, int(rate), device, say)
+        np.save(out, stem.numpy().astype(np.float32))
+        sys.stdout.write(f"done {int(srate)}\n")
+    except Exception as e:                                  # noqa: BLE001
+        sys.stdout.write("error " + f"{type(e).__name__}: {e}".replace("\n", " ")[:300] + "\n")
+        sys.stdout.flush()
+        return 1
+    sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    import sys as _sys
+    raise SystemExit(_child(_sys.argv[1:]))

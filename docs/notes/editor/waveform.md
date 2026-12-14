@@ -566,3 +566,240 @@ Comments lifted out of `editor/waveform.py` on 2026-08-23, before the work that 
 > Scrolling the view sideways IS "let me look somewhere else", so
 > it does stop following -- and says so, out loud, so the checkbox
 > and the behaviour cannot disagree.
+
+## 2026-12-09 — The blocks kept as a picture (setting "wave_scroll")
+
+The person asked why the editor cost ~1.4 cores at 240 fps when it draws so
+little. Profiled while playing NF - FEAR (rap, dense), about 40% of the GUI
+thread's busy time was `_blocks`/`_group`. The strip scrolls with the song,
+so every frame redrew every block and its label from Python.
+
+Now (`wave_scroll`, Settings > Display) the blocks are drawn once into a
+picture OVERDRAW views wide, like the envelope always was, and slid:
+
+- "sharp" (default): everything that belongs to the song is drawn for a view
+  on the device-pixel grid (`_on_grid`), so the envelope, the blocks' picture
+  and the time grid all step by whole pixels together. The playhead is
+  drawn for the true view and stays still on its anchor.
+- "smooth": the pictures are drawn between pixels, filtered (a little soft),
+  while the view moves; standing still it is sharp, pixel for pixel.
+- "redraw": as before, every block every frame. The envelope keeps its old
+  integer blit.
+
+The picture is drawn again only when what is on it changes. The key is
+M.rev(), size, zoom, dpr, lanes, chosen/shown, the look and the colours. It
+is also redrawn when the view leaves it: about once per view width of
+playback. The blocks that light up (under the playhead, and the cursor's)
+are cut out of it with a clip region, then drawn over it every frame by the
+same `_box`. So are the blocks within a pixel of them, all in the order they
+were drawn, because a block's edge is drawn half outside it and the edges it
+shares have to overlap as before. A block being dragged draws as it goes
+(`_grab`).
+
+`_drawn` holds only what was drawn live. Hit tests go through `_rects()`,
+which adds the kept blocks moved to where the picture was laid. In kept modes
+the time grid is drawn into the envelope's picture, under the envelope as it
+was.
+
+Checked offscreen against "redraw" at three views, with the playhead in a
+block, the cursor on another and one chosen. The hit-test rects matched. At
+most 275 pixels of 321,600 differed, by at most 19/255 (blending through a
+picture). The exception is grid lines that fall exactly on a pixel boundary,
+which can land 1px over. Smooth standing still = sharp, 0 pixels. Paint
+(raster, offscreen) 3.8 -> 1.4 ms.
+
+In the real editor at 240 fps (forced; the monitor had fallen to 120Hz after
+a hibernate):
+
+| mode   | main thread | process     |
+|--------|-------------|-------------|
+| redraw | 75-79%      | 1.48-1.53   |
+| sharp  | 57-61%      | 1.10-1.20   |
+| smooth | 61%         | 1.16        |
+
+Sharp held 239 fps where redraw got 235. Sharp with the 120 cap: 36%, 0.66
+cores. What is left is mostly Qt and the driver (~48% of the busy time in
+main's own frame), the per-frame position (~7%), lane tags, glass layout.
+
+Backups `*.before-1209wavecache` (this file's module, app.py, settings.py).
+
+Taps redraw the picture (every edit bumps M.rev). The harness's taps were
+timed like a perfect tapper, at each next word's start in sharp mode. Each
+tap's `fire` took ~1.1ms and the redraw ~3ms (max 5.8). Alternating 15s
+phases at 120Hz gave 116.5-118.6 fps with taps and 119.9 without, with no
+wait over 31ms either way. An earlier tapping run showed 60-140 fps, but
+Spotify had been opened on the machine meanwhile. A no-tap phase disturbed
+the same way showed the same drop, so it was not the taps.
+
+## 2026-12-10 — Whole pixels feel like 112 fps; smooth settles; grid rounded
+
+The user reported that sharp looked "slightly shifted", with the waveform
+"especially" not looking right, and that the strip still felt below 240 fps.
+Measured through the GPU path, with Qt's GL engine into a 4x multisampled
+FBO as GpuCanvas._paint_straight does, and no window. The strip was 1340px
+showing the default 12s: 112px/s, so 0.47px a frame at 240fps.
+
+| mode | waveform moves on | word boxes move on | edge contrast |
+|---|---|---|---|
+| redraw | 112 of 240 frames (its picture was always laid at whole pixels) | 240 | 4.15 / 4.11 |
+| sharp | 112, in 8.3ms / 12.5ms gaps | 113 | 4.45 / 4.08 |
+| smooth | 240 | 240 | 3.62 / 3.50 (about 19% softer while moving) |
+
+So whole-pixel scrolling updates the picture only as often as the strip
+crosses a pixel: unevenly, about 112 times a second, whatever the frame rate.
+The waveform has always moved this way. Sharp extended it to the boxes and
+the grid.
+
+- **Smooth** now counts as moving for SETTLE_S (0.25s) after the view last
+  moved. Before this, an extra paint at the same view (a tap's refresh, a
+  hover) snapped the strip onto the pixel grid for one frame. A single-shot
+  timer paints it sharp once it has stood still.
+- **The grid's x is rounded to 1e-6px.** On whole-pixel positions, float
+  noise put a line and its label a pixel to either side, differing between
+  pictures and views. The CPU-path comparison had crossed its threshold at
+  662px with a worst of 118; it is now 71px with a worst of 19.
+- **GL engine vs raster.** The kept pictures are drawn by the raster engine.
+  Through the GL engine they differ from redraw by at most 35/255 at matching
+  views: text and box edges, and grid lines crisp instead of soft.
+
+Tests are in the session scratchpad: test_wave_gl.py, test_wave_motion.py
+and test_smooth_settle.py.
+
+## 2026-12-12: Scrubbing the playhead
+
+You can now drag on the strip anywhere off a word, with the left button, or
+with the right button anywhere but a word's edge. The playhead follows the
+pointer. Before this change a press seeked once and dragging did nothing.
+
+- **Seeks are throttled** to one every `scrub_every` seconds. The last one
+  waits for a single-shot timer, and the spot where you let go is always sent.
+  App `_scrub_pace()` sets 0.05s for a local file and 0.25s for Spotify,
+  which seeks through its client.
+- **The playhead holds while you scrub.** `set_pos` keeps `pos` at the
+  pointer's time even while the player still reports the old place, and
+  following stays off, or the anchored view would run the strip away under
+  the pointer. On release the view jumps back to follow.
+- The `scrubbed` signal, declared earlier but never emitted, now fires with
+  each seek sent. Nothing listens to it yet.
+- Times are clamped to [0, length].
+
+Backups: `waveform.py.before-1212scrub`, `app.py.before-1212scrub`.
+Offscreen test: the session scratchpad's test_scrub.py.
+
+### Later on 2026-12-12: you hear the song while scrubbing (editor/scrub.py)
+
+The user reported that scrubbing played no audio. The cause: on the ffmpeg
+engine every seek starts a new decoder and then waits out the output delay,
+so seeks every 50 ms are never heard.
+
+For a local file, a scrub now goes through `Scrubber` instead of the player.
+The heard file (`player.heard()`) is decoded once into memory: mono int16 at
+48 kHz, about 6 MB a minute, which took 0.1 s for a 2.5-minute flac. The
+decode is started when the waveform is ready, or by the first scrub. That
+first scrub still seeks the old way, since the decode is not done yet.
+
+While you scrub, its own QAudioSink thread plays 5 ms blocks, keeping about
+35 ms queued:
+- **Pointer moving:** the song plays at normal speed from the pointer.
+- **More than JUMP (0.12 s) away** (a fast drag, a drag backwards, or a drag
+  slower than the song, so the sound ran ahead): the sound cuts to the
+  pointer, with a 5 ms fade out and in.
+- **Pointer still for IDLE (0.15 s):** the sound fades out.
+
+App `_scrub_began` pauses the player if it was playing and sets
+`wave.scrub_seeks = False`. `_scrub_ended` seeks to where you let go and
+resumes playback if it was playing. Spotify keeps the throttled seeks.
+
+The strip gained the signals `scrub_began` and `scrub_ended`. `scrubbed` now
+fires on every pointer move (it was every seek sent).
+
+Output device and volume: those of `player.out`, read when a scrub starts.
+
+Not tested by ear. Tested: the decode, the block logic with a fake owner,
+starting and stopping the sink at volume 0, and starting the editor
+offscreen. Scratchpad: test_voice.py, test_scrub.py.
+Backups: the earlier `.before-1212scrub` copies cover app.py and
+waveform.py, and scrub.py is new.
+
+### Later still on 2026-12-12: scrub audio follows the pointer (Spicy Lyrics' way)
+
+The user reported that the snippet version "continuously replays the track,
+instead of following the playhead directly", and pointed at
+tool.spicylyrics.org's spectrogram as the model. Its audio.worklet scrub
+voice was read, and `Scrubber` is now a port of its motion with its
+constants. The snippet version is gone, and the module docstring explains
+the motion.
+
+What it does: pointer events are timestamped, and the speed asked for comes
+from the last two events, at most 8x. The played speed follows that over
+50 ms, and the play position is pulled onto the pointer over 150 ms (40 ms
+once stopped). The pointer counts as stopped after 1.5x the recent gap
+between events, kept between 60 and 250 ms. Loudness follows speed: silent
+below 0.02x, full from 0.25x. More than 0.25 s off, the sound fades over
+12 ms and jumps.
+
+Their default also preserves pitch, through Signalsmith Stretch in WASM.
+This port is their preserve-pitch-off mode: plain resampling, so the pitch
+follows the speed. A pitch-preserving version would need `python-stretch`
+(PyPI, a Signalsmith binding), which is not installed.
+
+Tested: simulated pointer events at 125 Hz gave played speeds of 1.00,
+0.50, -2.00 and 3.00, with the sound behind the pointer by speed x 50 ms.
+Held still, it is silent. A 5 s jump lands. Also tested: the silent sink,
+and starting the editor offscreen. Scratchpad: test_tape2.py.
+
+### Keeping the pitch while scrubbing (WSOLA), and two settings
+
+The user OK'd installing python-stretch (a Signalsmith Stretch binding) for
+Spicy's pitch-keeping mode. Tested, it turned out unusable for live scrub. It
+only works on whole buffers: fed as a stream, the pitch wandered and the level
+reached 1.4-1.9 at 2x, even in one-second chunks. So it was uninstalled
+again, and the pitch is kept by a small WSOLA in `Scrubber._granular`:
+32 ms Hann grains, half overlapping, each start moved by up to 4 ms to best
+match the last grain run on. This is not a project dependency.
+
+Test with a rising tone (300 + 20 Hz/s), heard pitch against the song at
+the play position: 1x 711/713, 0.5x 720/720, 2x 744/747, -1x 737/736 Hz.
+Level steady. Resampled mode gives 0.5x 361 and 2x 1488 Hz, as it should.
+It costs 16 ms of CPU per second of sound. Scratchpad: test_pitch.py.
+
+Settings, Audio (settings.py, backup `.before-1212scrub`):
+- "Hear audio while scrubbing" (`scrub_audio`, default on). Off, a scrub
+  only seeks.
+- "Scrubbing keeps the pitch" (`scrub_pitch`, default on). Off, it is the
+  resampled, tape-like sound.
+Both are read when a scrub starts.
+
+### Louder at slow drags
+
+The user found scrubbing "sometimes a bit inaudible". Measured with a 0.1x
+drag: 28% loudness, because Spicy only reaches full loudness at 0.25x. With
+uneven pointer events (4-90 ms apart), 12% of the time was nearly silent,
+because a gap over 60 ms counted as a stop. With the pitch kept, slow is
+easy to make out, so three constants now differ from Spicy's:
+
+| constant | was (Spicy's) | now |
+|---|---|---|
+| QUIET | 0.02 | 0.005 |
+| LOUD | 0.25 | 0.05 |
+| HOLD_MIN | 0.06 s | 0.12 s |
+
+Now both cases are at full loudness and never near silence, and the
+pointer held still is still silent. Scratchpad: test_loud.py.
+
+### G while scrubbing; no playing under a scrub
+
+The user reported that G (Commit) while scrubbing put the word in the wrong
+place, and that the song could be started during a scrub.
+- Taps (`fire`) and `now()` take `wave.scrub_at`, the playhead's time while
+  you scrub, without tap lag. The paused player's old position was used
+  before. Attack snapping is skipped for a scrubbed tap: the word stays
+  where it was put.
+- `toggle()` refuses while you scrub ("let go of the playhead to play").
+  That covers the play key, the play button, MPRIS, and the replays and
+  drag sync that start playback through it.
+- A local song is now paused for every scrub, including when the scrub
+  sound is off or the file is not decoded yet. It resumes on release if it
+  was playing. Spotify still plays during a scrub, since its seeks are how
+  a scrub is heard there.
+Scratchpad: test_app_scrub.py.

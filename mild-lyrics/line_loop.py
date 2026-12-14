@@ -7,7 +7,7 @@ import time
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 
 import desktop_strip as DS
-import spicy_lyrics as SL
+import lyric_doc as SL
 
 LEAD = 0.3          # seconds before the line's first syllable the loop starts
 TAIL = 0.15         # ...and after its last one that it turns

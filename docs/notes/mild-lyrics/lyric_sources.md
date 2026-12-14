@@ -8567,3 +8567,148 @@ among the human files. The AI files are sharp on the words they catch and lose
 or garble the rest. TME's own `AI智能字幕` files are already dropped by their
 first line. The big misses (Crazy In Love, New Rules) are other cuts of the
 song, not bad timing.
+
+## 2026-12-08: QQ's search, and blend credit given where nothing was used
+
+**QQ.** The test pass found QQ's search (`c.y.qq.com/soso/fcgi-bin/client_search_cp`) answering
+HTTP 500, so QQ and "blend" found nothing. It answers again (8 of 12 fixed songs, as before): it
+was QQ's outage. `_qq_rows` now falls back, when the old search fails or answers an error code,
+to the search QQ's desktop client uses (`u.y.qq.com/cgi-bin/musicu.fcg`, a JSON POST), mapped to
+the old rows. Best effort: that one answers code 2001 after a few calls in a row.
+
+**Blend credit.** A blend was named "Base + Donor" for tracks where the donor changed nothing
+anyone could see: the base's line ends were trimmed to the donor's (an end that moved by a few
+ms), and starts nudged by under a frame. Now a donor is credited for a start only when it moves
+it by BLEND_LENT (0.1 s) or more, and for an end only where it alone gave one. Over the 42
+song-and-blend pairs measured before, one changed: Despacito's neblend, credited
+"Apple Music + NetEase" for line ends alone, is Apple Music's lines again.
+
+## 2026-12-10 — Spicy Lyrics' SDK move, and its Terms (2026-12-07)
+
+Read from developers.spicylyrics.org (docs, moving-to-the-sdk, terms, privacy/sdk). This
+supersedes the 2026-09-20 note above that a client key with the "no Origin header" allowance is
+what a desktop client needs.
+
+**The move.** Spicy Lyrics approves apps by invitation, as Server (an `sl_sk_` key on `/v1`,
+unchanged), Website or Library. After the move a client key (`sl_pk_`) works only through its
+browser SDK (`cdn.spicylyrics.org/sdk.js`, with a Cloudflare Turnstile frame); `/v1` answers it
+403 `sdk_only` (an approved Website app) or `approved_only` (not approved). Before that, unapproved
+apps lose the community syncs and keep Apple Music's. No date yet; it shows on the dashboard.
+
+**What changed here.**
+
+- `SpicyError.retired` (`sdk_only`, `approved_only`); `key_fault` also covers `not_approved`,
+  `wrong_app_type`, `endpoint_disabled`. A retired refusal stops Spicy being asked for the rest
+  of the run (per transport and key: `_spicy_retired`), so a dead key costs one request, not one
+  per track. `spicy_fault()` lets the window say "Spicy Lyrics refused the key" instead of "could
+  not reach spicy"; nothing switches over by itself.
+- `SPICY_VIA` ("key", the default, or "sdk"; Settings > Sources > Spicy Lyrics via, or
+  `SPICY_LYRICS_VIA`). "sdk" goes through `spicy_bridge.py`: pywebview in a helper process (the
+  system's WebView2 / WebKitGTK, `--disable-gpu`, gone after 10 idle minutes, its storage under
+  `cache/spicy-bridge` so the SDK's 6 h pass survives a restart) loading the hosted
+  `docs/spicy-bridge/index.html`. Fetch-ahead drops to one track on it (the SDK's limits are per
+  visitor, and it sends no RateLimit headers). pywebview is opt-in in setup (`--add
+  spicy-sdk:pywebview`). A headless browser or a Python Turnstile would break Terms 5.
+- 404 `track_not_found` is "no lyrics", as `lyrics_not_found` was.
+
+**Terms (in force 2026-12-07) and what each changed.**
+
+- s3/s5, invisible marks: the document is stored as the API sent it (`SPICY_REV` 2) and the
+  zero-width spaces are taken out on read (`_spicy_docked`), never on disk. Rev 1 records, stored
+  stripped, are refused and swept.
+- s7, "refetched or discarded within 30 days": `SPICY_MAX_AGE` = 28 days from the fetch, whatever
+  the last use (the old rule aged from the last use, which a played song kept renewing). Applied
+  in `_spicy_record`, the sweep (`sources/` records whose doc has an old or no `_spicy_at`,
+  `spicy-twins.json`), and the window's lyric index (`index.json` v2, each song's `at`; pruned on
+  load and daily). The window sweeps daily while open, not only at start.
+- s6, attribution: an `unknown` source is shown "Spicy Lyrics · source unknown"
+  (`_source_unknown`). Every API document carries `_spicy`/`_spicy_at`, and `spicy_made()` reads
+  `_spicy` first, so an unmapped source no longer slips past the export checks; `_reworded` and
+  `uncensor` carry the stamp onto what they make from it (`spicy_stamp`).
+- s5, no export of any kind: copy (C, Shift+C, the right-click copies), the share card, review
+  copy, the home Song page's copies, `spicy_lyrics.py watch` to a pipe, and the plugin API
+  (`state: "kept"`, no doc) all refuse a Spicy document. Save, video export and the editor already
+  did.
+- s5, an unofficial port says so: README and THIRD_PARTY_NOTICES.
+- s4, SDK privacy: picking the SDK toasts that its check sends the IP address and browser details
+  to Cloudflare Turnstile, with the Privacy Notice's address; the bridge page says it too.
+
+The perf snapshot's copies were swept with the same rule (1,328 files: every rev 1 record, 111
+Spicy-derived `sources/` docs, and the usual idle ones); `make_home.py` and `spicy_check.py` sweep
+their scratch home. `tests/test_quiet_swap.py` uses made-up lines now.
+
+**2026-12-11, the bridge tried.**
+
+- The app is already approved, as a **Server** app. Through the SDK, the shipped key gets
+  `wrong_app_type` ("this app calls the API directly"), and `/v1` keeps answering it,
+  community syncs included.
+- An app holds one kind of key, so the SDK route takes a Website app's client key of its own:
+  `SPICY_LYRICS_SDK_KEY`, else `SPICY_SDK_SHIPPED_KEY` (empty), else a client key you set
+  yourself. It is never the shipped key, and never an `sl_sk_`. Without one it stops locally
+  with `sdk_key_missing`.
+- The SDK's run-long refusals (`SPICY_SDK_REFUSED`) are remembered like the retired codes and
+  stop the helper. The toast hint says to switch back to API key on `wrong_app_type`.
+- The bridge page stays a test page: `BRIDGE_URL` is empty, and `SPICY_BRIDGE_URL` points at
+  it.
+
+Measured on Windows (WebView2 158):
+
+- about 150 MB private while the helper is up, 64 MB of it pythonnet/.NET;
+- 0 MB of GPU memory, hidden or shown, with `--disable-gpu`. Without it the shown window took
+  22.8 MB of shared GPU memory and 202 MB private;
+- it exits on idle with all 8 child processes. `SPICY_BRIDGE_IDLE` overrides the 10 minutes.
+
+pywebview 6.2.1 and pythonnet 3.2.1 are in the venv (`--add`).
+
+Open:
+
+- whether `/v1` still takes this `sl_pk_` after the move. The docs say client keys leave `/v1`,
+  but the app is a Server app; if it is refused, the window says so once;
+- the Android port's own Spicy client.
+
+## 2026-12-13: PR #14 (Spicy Lyrics through the relay) applied locally, ahead of its merge
+
+PR #14 on gcoolL/mild-lyrics is applied to this tree now; it is merged on GitHub
+at the next release. It was written against GitHub main, which had no SDK route,
+so it was merged by hand (three-way, base 44baa53 → head cd5d010):
+
+- "Spicy Lyrics via" is now `relay` (default) or `sdk`. `key` is gone with the
+  keys; an older saved `key` setting reads as `relay`. The SDK route is unchanged,
+  except its key no longer falls back to a key from spicy_key() (removed).
+- spicy_retired() covers only the SDK's key; /v1's sdk_only/approved_only
+  retirement is gone with /v1.
+- doctor: check_spicy_key → check_spicy_via (relay, or the SDK's setup).
+- The `key` command is gone from lyric_doc.py too (the PR only knew spicy_lyrics.py).
+- The window warms a relay pass at start only when Spicy is on and via is not sdk;
+  the daily sweeper timer is kept.
+Backups: *.before-1213relay. Tests: tests/test_spicy_relay.py (12 OK).
+Still to send to Windows.
+
+## 2026-12-13: the relay's window, kept for the song on screen
+
+After PR #14, Spicy lyrics came late: another source first, Spicy after. The relay
+allows 30 requests a window (RateLimit-Limit 30, about a minute, shared by every
+process on the machine; /v1 with the key was roomier). Fetch-ahead (3 here) plus
+twin/explicit checks spent it, _spicy_hush stopped all Spicy asks until the reset,
+and the song on screen fell through to the chain. Only look-ahead searches kept
+SPICY_RESERVE before.
+
+Now every request made under `LS.spicy_background()` (the fetcher's _pick_ahead,
+wrapped) is refused with code "reserved" below SPICY_RESERVE. That refusal is not
+kept in _spicy_failed / _found_failed, so the song's own load asks normally.
+Checked: 20 background asks stop at 9 left, a foreground ask still answers.
+Skipping faster than ~10 songs a minute can still empty the window: that is the relay's limit.
+Backups: lyric_sources.py / lyrics_gui.py .before-1213reserve. Still to send to Windows.
+
+## 2026-12-14 — "Spicy Lyrics via" setting removed: always the relay
+
+- Settings › Sources › Spicy Lyrics via, `--spicy-via`, `SPICY_LYRICS_VIA` and the saved
+  `spicy_via` key are gone (an old gui.json key is just ignored). `_spicy_ask` always goes
+  through `_spicy_relayed`.
+- Removed with it: `set_spicy_via`, `spicy_retired`, `spicy_sdk_key`, `_spicy_sdk`,
+  `SPICY_VIA(S)`, `SPICY_SDK_KEY_ENV`/`_SHIPPED_KEY`/`_TIMEOUT`/`_REFUSED`; the GUI's SDK toast,
+  label, fetch-ahead cap and "set via to relay" hint; doctor's SDK branch (the line now always
+  says relay); mild-setup's `spicy-sdk` group; the README paragraph.
+- `spicy_bridge.py` and `docs/spicy-bridge/` are no longer referenced but left on disk.
+- Files: lyric_sources.py, lyrics_gui.py, doctor.py, mild-setup.py, README.md
+  (backups `.before-1214relayonly`). Both OSes: send to Windows.

@@ -26,6 +26,9 @@ LAG_STEP = 0.02
 LAG_EVERY = 4.0         # seconds between two measures of it
 LAG_FRAMES = 150        # sung frames it needs first
 RATINGS = [(0.9, "Perfect"), (0.7, "Great"), (0.45, "Good"), (0.0, "Missed")]
+W = max(WIN, 2 * int(SR / FMIN) + 2)    # samples a reading really looks at (yin() widens WIN to this)
+POLL = 0.25             # seconds between two looks at a split still under way
+PIECE = 1000            # readings made at once from it: 10 s, a few MB of working arrays
 
 
 def midi(f):
@@ -85,20 +88,54 @@ def yin(x, sr: int = SR, hop: int = HOP, win: int = WIN, thresh: float = THRESH,
     return out.astype(np.float32)
 
 
-def to_mono16k(pcm, sr: int):
-    """int16 or float (n,) or (n, ch) at `sr` as mono float32 at SR, lightly low-passed."""
+def _kernel(sr: int) -> int:
+    """Width of the low-pass to_mono16k() puts on sound at `sr`."""
+    return max(1, int(round(sr / SR / 2)) * 2 + 1)
+
+
+def span16k(pcm, sr: int, a: int, b: int):
+    """Samples a..b at SR of what to_mono16k(pcm, sr) gives, reading only the part of `pcm`
+    they need: a split vocal is read chunk by chunk as it lands."""
     import numpy as np
-    x = np.asarray(pcm)
+    n, r, k = len(pcm), sr / SR, _kernel(sr)
+    if sr == SR:
+        lo, hi = max(0, a), max(0, min(n, b))
+    else:
+        # A margin past the low-pass's reach, so the edges of the part read are not the ones used.
+        lo, hi = max(0, int(a * r) - k - 2), min(n, int(np.ceil((b - 1) * r)) + k + 2)
+    x = np.asarray(pcm[lo:hi])
     x = x.astype(np.float32) / (32768.0 if x.dtype == np.int16 else 1.0)
     if x.ndim == 2:
         x = x.mean(axis=1)
     if sr == SR:
         return x
-    k = max(1, int(round(sr / SR / 2)) * 2 + 1)
     if k > 1:
         x = np.convolve(x, np.ones(k, np.float32) / k, mode="same")
-    t = np.arange(int(len(x) * SR / sr)) * (sr / SR)
+    t = np.arange(a, b) * r - lo
     return np.interp(t, np.arange(len(x)), x).astype(np.float32)
+
+
+def to_mono16k(pcm, sr: int):
+    """int16 or float (n,) or (n, ch) at `sr` as mono float32 at SR, lightly low-passed."""
+    return span16k(pcm, sr, 0, len(pcm) if sr == SR else int(len(pcm) * SR / sr))
+
+
+def frames_of(n16: int) -> int:
+    """How many readings yin() makes of `n16` samples at SR."""
+    return 1 + (n16 - W) // HOP if n16 >= W else 0
+
+
+def _runs(mask, most: int) -> list[tuple[int, int]]:
+    """(start, end) of each run of True in `mask`, cut to `most` long."""
+    import numpy as np
+    idx = np.flatnonzero(mask)
+    if not len(idx):
+        return []
+    cut = np.flatnonzero(np.diff(idx) > 1)
+    out = []
+    for a, b in zip(np.r_[idx[0], idx[cut + 1]], np.r_[idx[cut], idx[-1]] + 1):
+        out += [(s, min(int(b), s + most)) for s in range(int(a), int(b), most)]
+    return out
 
 
 def fold(d):
@@ -107,9 +144,10 @@ def fold(d):
     return (np.asarray(d) + 6.0) % 12.0 - 6.0
 
 
-def targets(track, lines: list) -> list[dict]:
+def targets(track, lines: list, known=None) -> list[dict]:
     """[{"line": i, "notes": [(start, end, midi or None)]}] for each timed line: a syllable's
-    note is the median of the vocal's pitch over it, None where the vocal has none."""
+    note is the median of the vocal's pitch over it, None where the vocal has none. `known`:
+    which readings of `track` are made yet; a line not wholly among them is left out."""
     import numpy as np
     out = []
     for i, ln in enumerate(lines or []):
@@ -122,10 +160,13 @@ def targets(track, lines: list) -> list[dict]:
                 notes.append((s, e, None))
                 continue
             a, b = int(s * SR / HOP), max(int(s * SR / HOP) + 1, int(e * SR / HOP))
+            if known is not None and not known[a:b].all():
+                notes = None
+                break
             seg = track[a:b]
             seg = seg[~np.isnan(seg)]
             notes.append((float(s), float(e), float(np.median(seg)) if len(seg) >= max(2, (b - a) // 3) else None))
-        if any(n[2] is not None for n in notes):
+        if notes and any(n[2] is not None for n in notes):
             out.append({"line": i, "start": float(ln["start"]),
                         "end": float(max(n[1] for n in notes if n[1] is not None)), "notes": notes})
     return out
@@ -136,14 +177,15 @@ def rating(share: float) -> str:
 
 
 class Scorer:
-    """Your pitch, frame by frame on the song's time, judged against `rows` (targets())."""
+    """Your pitch, frame by frame on the song's time, judged against `rows` (targets()). The rows
+    may grow while it runs (a vocal still being split), so what is judged is kept by lyric line."""
 
     def __init__(self, rows: list[dict]) -> None:
         self.rows = rows
         self.heard: list[tuple[float, float]] = []      # (song seconds, midi) of every sung mic frame
         self.lag = 0.0
         self._lag_at = 0.0
-        self.judged: dict[int, tuple[str, float]] = {}  # row index -> (rating, share)
+        self.judged: dict[int, tuple[str, float]] = {}  # lyric line -> (rating, share)
         self.hits = self.notes = 0
         self.near = NEAR
 
@@ -193,9 +235,10 @@ class Scorer:
         return on / len(got), len(got)
 
     def judge(self, now: float) -> list[tuple[int, str]]:
-        """Rows whose end has passed (with the lag) and that are not judged yet: [(row, rating)]."""
+        """Rows whose end has passed (with the lag) and that are not judged yet: [(line, rating)]."""
         out = []
-        for k, r in enumerate(self.rows):
+        for r in self.rows:
+            k = r["line"]
             if k in self.judged or r["end"] + self.lag + 0.2 > now:
                 continue
             notes = [(s, e, m) for s, e, m in r["notes"] if m is not None]
@@ -213,7 +256,8 @@ class Scorer:
     def forget_after(self, t: float) -> None:
         """The song went back to `t`: what was sung after it and the judgements of its rows go."""
         self.heard = [h for h in self.heard if h[0] < t + self.lag]
-        for k, r in enumerate(self.rows):
+        for r in self.rows:
+            k = r["line"]
             if r["end"] >= t:
                 if k in self.judged:
                     self.hits -= round(self.judged[k][1] * sum(1 for n in r["notes"] if n[2] is not None))
@@ -331,7 +375,8 @@ class Mic:
 class Run:
     """Pitch scoring switched on in the window: the reference, the mic, the lane."""
 
-    def __init__(self, view, src: str, vocal: str, mic_factory=Mic) -> None:
+    def __init__(self, view, src: str, vocal: str, mic_factory=Mic, voice=None) -> None:
+        """`voice`: the song's sing.Voice, read as it is split while `vocal` is not written yet."""
         self.v, self.src = view, src
         self.scorer: Scorer | None = None
         self.why = ""
@@ -339,14 +384,66 @@ class Run:
         self.mic = mic_factory(self._heard)
         self.recent: list[tuple[float, float]] = []     # (song t, midi) for the lane's trail
         self._track = None
+        self._voice = None          # the Voice followed while it is split (held, so Sing keeps the same one)
+        self._rows = None           # ...the rows its split part gives, for tick() to hand the scorer
+        self._whole = False         # ...and whether all of it is read
+        self._stopped = False
         cache = str(pathlib.Path(vocal).with_name(pathlib.Path(vocal).name.replace("_vocal.flac", "_pitch.f0")))
-        threading.Thread(target=self._load, args=(vocal, cache), daemon=True, name="pitch-ref").start()
+        if voice is not None and not os.path.exists(vocal):
+            # Shift+K said "still being split" for the whole split, minutes on a CPU, while Sing
+            # already took the vocal out where it played (2026-12-10). The notes come as it lands.
+            self._voice = voice
+            self.scorer = Scorer([])                # your singing heard from the start
+            threading.Thread(target=self._follow, args=(voice,), daemon=True, name="pitch-ref").start()
+        else:
+            threading.Thread(target=self._load, args=(vocal, cache), daemon=True, name="pitch-ref").start()
 
     def _load(self, vocal: str, cache: str) -> None:
         try:
             self._track = track_for(vocal, cache)
             if self._track is None:
                 self.why = "the vocal could not be read"
+        except Exception as e:                          # noqa: BLE001
+            self.why = f"{type(e).__name__}: {e}"[:120]
+
+    def _follow(self, v) -> None:
+        """The vocal's notes read chunk by chunk as the split lands them, until all are. A reading
+        is made once every chunk its window (and the low-pass's reach) touches is in."""
+        import numpy as np
+        import sing as SG
+        try:
+            r, k = SG.SR / SR, _kernel(SG.SR)
+            full = known = c0 = c1 = None
+            seen = -1
+            while not self._stopped:
+                if v.failed:
+                    self.why = "the vocal could not be split"
+                    return
+                data, ready = v.data, v.ready
+                n = int(ready.sum()) if data is not None and ready is not None else -1
+                if n == seen:
+                    time.sleep(POLL)
+                    continue
+                seen = n
+                if full is None:
+                    n44 = len(data)
+                    nf = frames_of(int(n44 * SR / SG.SR))
+                    full, known = np.full(nf, np.nan, np.float32), np.zeros(nf, bool)
+                    j = np.arange(nf, dtype=np.int64)
+                    lo = np.maximum(0, (j * HOP * r).astype(np.int64) - k - 2)
+                    hi = np.minimum(n44, np.ceil((j * HOP + W - 1) * r).astype(np.int64) + k + 2)
+                    c0, c1 = lo // SG.STEP, np.maximum(lo, hi - 1) // SG.STEP
+                have = np.concatenate([[0], np.cumsum(ready, dtype=np.int64)])
+                todo = (have[c1 + 1] - have[c0] == c1 - c0 + 1) & ~known
+                for j0, j1 in _runs(todo, PIECE):
+                    if self._stopped:
+                        return
+                    full[j0:j1] = yin(span16k(data, SG.SR, j0 * HOP, (j1 - 1) * HOP + W))
+                    known[j0:j1] = True
+                self._rows = targets(full, self.v.raw, known)
+                if n == len(ready):
+                    self._whole = True
+                    return
         except Exception as e:                          # noqa: BLE001
             self.why = f"{type(e).__name__}: {e}"[:120]
 
@@ -374,6 +471,9 @@ class Run:
             self.scorer = Scorer(targets(self._track, self.v.raw))
         if self.scorer is None:
             return
+        rows = self._rows
+        if rows is not None and rows is not self.scorer.rows:
+            self.scorer.rows = rows                 # more of the vocal split: its lines join
         self.scorer.near = EASE.get(getattr(self.v, "home_pitch_ease", "normal"), NEAR)
         pos = self.v.position() - self.v.track_offset()
         self.scorer.measure_lag(pos)
@@ -381,6 +481,7 @@ class Run:
             self.last = (k, name)
 
     def stop(self) -> None:
+        self._stopped = True
         self.mic.close()
 
     def summary(self) -> str:
@@ -438,6 +539,9 @@ class Run:
                     p.drawEllipse(QPointF(X(t - s.lag), Y(mm)), 2.6 * u, 2.6 * u)
             p.setPen(QColor(255, 255, 255, 120))
             p.drawLine(QPointF(X(pos), lane.top()), QPointF(X(pos), lane.bottom()))
+        elif self.why or (self._voice is not None and not self._whole):
+            p.setPen(QColor(255, 255, 255, 150))
+            p.drawText(lane, int(Qt.AlignmentFlag.AlignCenter), self.why or "the notes come as the vocal is split…")
         p.setPen(QColor(255, 255, 255, 170))
         said = f"{s.score()} points"
         if self.last is not None:

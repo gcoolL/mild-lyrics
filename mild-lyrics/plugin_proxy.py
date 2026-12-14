@@ -1,5 +1,9 @@
 """A plugin's only way to the network: an HTTPS CONNECT proxy on 127.0.0.1 that
-lets it through to the sites its plugin.json lists, port 443 only."""
+lets it through to the sites its plugin.json lists, port 443 only. A plugin
+with the home_servers permission, while the person has its Home servers switch
+on, may also reach addresses on the home network (any port, and plain http
+forwarded as a proxy does): what any other device there could reach, never
+this machine's own loopback."""
 
 from __future__ import annotations
 
@@ -11,12 +15,13 @@ import socket
 import socketserver
 import sys
 import threading
+import urllib.parse
 
 HEAD_MAX = 8192
 IDLE_S = 120.0
 
 _lock = threading.Lock()
-_who: dict = {}             # token -> (plugin id, (site patterns...), on_refusal)
+_who: dict = {}             # token -> (plugin id, (site patterns...), on_refusal, home())
 _server = None
 
 
@@ -41,6 +46,35 @@ def public(addr: str) -> bool:
     ip = ipaddress.ip_address(addr.split("%")[0])
     return not (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast
                 or ip.is_reserved or ip.is_unspecified)
+
+
+_CGNAT = ipaddress.ip_network("100.64.0.0/10")      # Tailscale and other overlay networks
+
+
+def home_addr(addr: str) -> bool:
+    """An address on the home network: private (or 100.64/10), but not this machine's
+    loopback, link-local (cloud metadata lives there) or multicast."""
+    try:
+        ip = ipaddress.ip_address(addr.split("%")[0])
+    except ValueError:
+        return False
+    if getattr(ip, "ipv4_mapped", None):
+        ip = ip.ipv4_mapped
+    if ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
+        return False
+    return ip.is_private or (ip.version == 4 and ip in _CGNAT)
+
+
+def home_only(host: str, port: int) -> list:
+    """getaddrinfo's answers for host when every one is on the home network, else []."""
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError, ValueError):
+        return []
+    return infos if infos and all(home_addr(i[4][0]) for i in infos) else []
+
+
+HOP = {"proxy-authorization", "proxy-connection", "connection", "keep-alive"}
 
 
 class _Handler(socketserver.BaseRequestHandler):
@@ -75,12 +109,25 @@ class _Handler(socketserver.BaseRequestHandler):
         if who is None:
             self._say(407, "Proxy Authentication Required")
             return
-        pid, patterns, refused = who
+        pid, patterns, refused, home = who
+        if len(parts) >= 2 and parts[0].upper() != "CONNECT" and parts[1].lower().startswith("http://") \
+                and home():
+            self._plain(parts, lines[1:], head.split(b"\r\n\r\n", 1)[1], refused)
+            return
         if len(parts) < 2 or parts[0].upper() != "CONNECT":
             self._say(405, "Only HTTPS")
             return
         host, _, port = parts[1].rpartition(":")
         host = host.strip("[]")
+        if not (port == "443" and allowed(host, patterns)) and home() and port.isdigit() \
+                and 0 < int(port) < 65536:
+            addrs = home_only(host, int(port))
+            if not addrs:
+                refused(f"{host}:{port} is not a listed site, nor on the home network")
+                self._say(403, "Forbidden")
+                return
+            self._through(conn, addrs, head, connect=True)
+            return
         if port != "443" or not allowed(host, patterns):
             refused(f"{host}:{port} is not one of the sites it lists")
             self._say(403, "Forbidden")
@@ -105,6 +152,52 @@ class _Handler(socketserver.BaseRequestHandler):
         if rest:
             up.sendall(rest)
         self._pipe(conn, up)
+
+    def _through(self, conn: socket.socket, addrs: list, head: bytes, connect: bool) -> socket.socket | None:
+        """Connect to the first of `addrs` (never a name again: no second lookup to rebind)."""
+        try:
+            up = socket.create_connection(addrs[0][4][:2], timeout=10)
+        except OSError:
+            self._say(502, "Bad Gateway")
+            return None
+        if connect:
+            conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+            rest = head.split(b"\r\n\r\n", 1)[1]
+            if rest:
+                up.sendall(rest)
+            self._pipe(conn, up)
+        return up
+
+    def _plain(self, parts: list, headers: list, rest: bytes, refused) -> None:
+        """A plain-http request to a home server, forwarded: the request line made origin-form,
+        the proxy's own headers left out, one request per connection."""
+        try:
+            u = urllib.parse.urlsplit(parts[1])
+            host, port = u.hostname or "", u.port or 80
+        except ValueError:
+            self._say(400, "Bad Request")
+            return
+        if not host or "@" in u.netloc or "\\" in parts[1]:
+            self._say(400, "Bad Request")
+            return
+        addrs = home_only(host, port)
+        if not addrs:
+            refused(f"http://{host}:{port} is not on the home network")
+            self._say(403, "Forbidden")
+            return
+        path = (u.path or "/") + (f"?{u.query}" if u.query else "")
+        version = parts[2] if len(parts) > 2 else "HTTP/1.1"
+        keep = [h for h in headers if h.partition(":")[0].strip().lower() not in HOP]
+        req = f"{parts[0]} {path} {version}\r\n" + "".join(h + "\r\n" for h in keep) + "Connection: close\r\n\r\n"
+        up = self._through(self.request, addrs, b"", connect=False)
+        if up is None:
+            return
+        try:
+            up.sendall(req.encode("latin-1") + rest)
+        except (OSError, UnicodeError):
+            up.close()
+            return
+        self._pipe(self.request, up)
 
     @staticmethod
     def _pipe(a: socket.socket, b: socket.socket) -> None:
@@ -142,8 +235,9 @@ def port() -> int:
         return _server.server_address[1]
 
 
-def admit(pid: str, patterns, on_refusal=None) -> str:
-    """A fresh token for a plugin starting; its HTTPS_PROXY URL."""
+def admit(pid: str, patterns, on_refusal=None, home=None) -> str:
+    """A fresh token for a plugin starting; its HTTPS_PROXY URL. home(): whether it may
+    reach the home network right now (asked at each connection: the switch is live)."""
     token = secrets.token_urlsafe(24)
     said: set = set()
 
@@ -154,7 +248,7 @@ def admit(pid: str, patterns, on_refusal=None) -> str:
             if on_refusal:
                 on_refusal(why)
     with _lock:
-        _who[token] = (pid, tuple(patterns), refused)
+        _who[token] = (pid, tuple(patterns), refused, home or (lambda: False))
     return f"http://{pid}:{token}@127.0.0.1:{port()}"
 
 

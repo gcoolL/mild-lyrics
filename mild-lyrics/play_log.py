@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import re
 import threading
 import time
 from collections import Counter, defaultdict
@@ -17,6 +18,19 @@ SKIP_BEFORE = 30.0      # a song left within this is a skip
 QUICK_HEARD = 0.5       # s of audio before a quick skip tells autoplay (a song that never loaded is no skip)
 PERIODS = {"Week": 7, "Month": 30, "Year": 365}
 KINDS = {"syllable": "w", "line": "l", "static": "l"}
+# Web browsers, as a row names its player (lyrics_gui's YT_BROWSERS title-cased: "Firefox", "Msedge").
+BROWSERS = {"firefox", "chrome", "chromium", "msedge", "edge", "brave", "opera", "vivaldi", "waterfox",
+            "librewolf", "floorp", "zen", "arc", "yandex", "thorium", "safari", "browser"}
+
+
+def watched(r: dict) -> bool:
+    """A video watched in a browser, not a song: no catalogue named it (a song a browser plays is
+    dressed with its album, LyricsView.on_card). Kept in the file, out of every list: On Repeat
+    queued a 41-minute YouTube video watched in Firefox into Mild Lyrics' player (2026-12-09)."""
+    player = r.get("player") or ""
+    if r.get("album") or r.get("uri") or r.get("path") or player.startswith("Mild Lyrics"):
+        return False
+    return bool(BROWSERS & set(re.split(r"[^a-z0-9]+", player.lower())))
 
 
 def _memo(fn):
@@ -44,6 +58,49 @@ def artists_of(text: str) -> list[str]:
     return [a.strip() for a in (text or "").split(",") if a.strip()]
 
 
+FEAT = re.compile(r"\s*[\(\[]\s*(?:feat|ft|featuring|with)\.?\s+([^\)\]]*)[\)\]]|\s+(?:feat|ft)\.?\s+(.*)$", re.I)
+
+
+def one_song(title: str, line: str) -> tuple[str, frozenset]:
+    """(its title without a feat clause, its guests): the guests from that clause and every artist
+    after the first. Barely Breathing alone and Barely Breathing with Against The Current, as
+    "(feat. Against The Current)" or as a second artist, are two songs; one spelling or the other
+    of the same version is one."""
+    import unicodedata
+
+    def bare(x: str) -> str:
+        return re.sub(r"[\u0300-\u036f]", "", unicodedata.normalize("NFKD", x)).strip().casefold()
+    t = title or ""
+    names = {bare(n) for m in FEAT.finditer(t)
+             for n in re.split(r",|&|\band\b", m.group(1) or m.group(2) or "") if n.strip()}
+    names |= {bare(n) for n in artists_of(line)[1:]}
+    return bare(FEAT.sub("", t)), frozenset(names)
+
+
+def weak_art(url: str) -> bool:
+    """YouTube's art (stream_source.youtube_art): often another copy's cover, a compilation's."""
+    return "ytimg.com/" in (url or "") or "googleusercontent.com/" in (url or "")
+
+
+def covers(rows: list[dict]) -> dict:
+    """Each song's newest catalogue cover in the log, with its album: (title, artist) lower -> (art, album)."""
+    out = {}
+    for x in rows:
+        a = x.get("art") or ""
+        if a and not weak_art(a):
+            out[(x.get("title", "").lower(), x.get("artist", "").lower())] = (a, x.get("album") or "")
+    return out
+
+
+def with_art(r: dict, known: dict) -> dict:
+    """`r`, its YouTube art swapped for the song's catalogue cover from `covers`; rows logged
+    before 2026-12-02 kept the queue item's YouTube art, often another copy's cover."""
+    if not weak_art(r.get("art", "")):
+        return r
+    got = known.get((r.get("title", "").lower(), r.get("artist", "").lower()))
+    return dict(r, art=got[0], album=got[1] or r.get("album", "")) if got else r
+
+
 class PlayLog:
     """The log on disk and in memory; appends are cheap, reads are in memory."""
 
@@ -54,6 +111,7 @@ class PlayLog:
         self._lock = threading.Lock()
         self.rev = 0
         self._memo: dict = {}
+        self._watched: set = set()      # (title, artist) lower of videos watched: their replays here too
 
     def load(self) -> list[dict]:
         if self.rows is not None:
@@ -70,12 +128,17 @@ class PlayLog:
                         rows.append(r)
         except OSError:
             pass
-        self.rows = rows
-        return rows
+        self._watched = {_song(r) for r in rows if watched(r)}
+        self.rows = [r for r in rows if _song(r) not in self._watched]
+        return self.rows
 
     def add(self, row: dict) -> None:
-        self.load().append(row)
-        self.rev += 1
+        rows = self.load()
+        if watched(row):
+            self._watched.add(_song(row))
+        if _song(row) not in self._watched:
+            rows.append(row)
+            self.rev += 1
         if not self.write:
             return
         try:
@@ -87,6 +150,7 @@ class PlayLog:
 
     def forget(self) -> None:
         self.rows = []
+        self._watched = set()
         self.rev += 1
         if not self.write:
             return
@@ -96,6 +160,10 @@ class PlayLog:
             pass
 
     # ------------------------------------------------------------ queries
+    @_memo
+    def covers(self) -> dict:
+        return covers(self.load())
+
     @_memo
     def since(self, days: float) -> list[dict]:
         cut = time.time() - days * 86400
@@ -111,7 +179,7 @@ class PlayLog:
         for r in reversed(self.load()):
             if r.get("s", 0) < 5:
                 continue
-            out.append(r)
+            out.append(with_art(r, self.covers()))
             if len(out) >= n:
                 break
         return out
@@ -134,16 +202,22 @@ class PlayLog:
                 k = (r.get("title", "").lower(), r.get("artist", "").lower())
                 c[k] += 1
                 last[k] = r
-        return [(last[k], m) for k, m in c.most_common(n)]
+        return [(with_art(last[k], self.covers()), m) for k, m in c.most_common(n)]
 
     @_memo
-    def plays_of(self, title: str = "", artist: str = "", days: float = 3650) -> int:
+    def plays_of(self, title: str = "", artist: str = "", days: float = 3650, line: str | None = None) -> int:
+        """Plays of a song by `artist` (one of its artists). `line`, the song's whole artist line
+        ("A, B"), tells its feat. version from its solo one (one_song): a song page's count."""
         t, a = title.lower(), artist.lower()
+        want = one_song(title, line) if line is not None else None
         n = 0
         for r in self.since(days):
             if not self.counted(r):
                 continue
-            if t and r.get("title", "").lower() != t:
+            if want is not None:
+                if one_song(r.get("title", ""), r.get("artist", "")) != want:
+                    continue
+            elif t and r.get("title", "").lower() != t:
                 continue
             if a and a not in [x.lower() for x in artists_of(r.get("artist", ""))]:
                 continue
@@ -197,6 +271,10 @@ class PlayLog:
                 "hours": hours, "players": players, "kinds": kinds}
 
 
+LOOP_START = 5.0      # a loop's new start lands this close to 0:00 ...
+LOOP_END = 10.0       # ... straight after a reading this close to the song's end
+
+
 class Tracker:
     """Turns the window's readings into rows: one row per song, written when it ends."""
 
@@ -218,7 +296,7 @@ class Tracker:
         if cur is not None and cur["tid"] != tid and cur["title"] == title and \
                 cur["artist"] == (meta.get("artist") or "") and -1.0 <= pos - cur["pos"] < 5.0:
             cur["tid"] = tid            # the same play, its Spotify id found mid-song: not a skip and a new play
-        if self.cur is None or self.cur["tid"] != tid:
+        if self.cur is None or self.cur["tid"] != tid or self._looped(pos):
             self.flush()
             self.cur = {"tid": tid, "t": round(time.time(), 1), "title": title,
                         "artist": meta.get("artist") or "", "album": meta.get("album") or "",
@@ -240,9 +318,24 @@ class Tracker:
             if line is not None and line >= 0:
                 self._lines.add(line)
         cur["pos"] = pos
+        # the cover the song ended up with: a stream's catalogue cover (or its single's) lands
+        # after the row opens, over the queue item's YouTube art (2026-12-02)
+        if meta.get("art") and meta["art"] != cur["art"]:
+            cur["art"] = meta["art"]
+            if meta.get("album"):
+                cur["album"] = meta["album"]
         if kind:
             cur["kind"] = KINDS.get(kind, cur["kind"])
         self._last_at = now
+
+    def _looped(self, pos: float) -> bool:
+        """The same song started over from its end (repeat one, a loop): a new play, so it
+        gets its own row and Last.fm scrobble. A jump back to the start mid-song stays one play (2026-12-12)."""
+        cur = self.cur
+        length = cur.get("len") or 0
+        if length <= 30 or cur["s"] < 5:
+            return False
+        return pos < LOOP_START and cur["pos"] >= length - LOOP_END and pos < cur["pos"]
 
     def flush(self) -> None:
         cur, self.cur = self.cur, None
@@ -299,6 +392,7 @@ def recap(rows: list[dict], start: float, end: float) -> dict:
     for r in mine:
         days[day(r["t"])] += r.get("s", 0)
         hours[time.localtime(r["t"]).tm_hour] += r.get("s", 0)
+    known = covers(rows)
     for r in played:
         songs[key(r)] += 1
         last[key(r)] = r
@@ -322,7 +416,7 @@ def recap(rows: list[dict], start: float, end: float) -> dict:
     worst = skips.most_common(1)
     return {"secs": sum(r.get("s", 0) for r in mine), "plays": len(played), "songs": len(songs),
             "artists": len(artists), "lines": sum(r.get("lines", 0) for r in mine),
-            "top_songs": [(last[k], n) for k, n in songs.most_common(5)],
+            "top_songs": [(with_art(last[k], known), n) for k, n in songs.most_common(5)],
             "top_artists": [(a, n, secs_by_artist[a]) for a, n in artists.most_common(5)],
             "first": played[0] if played else None,
             "new_artists": sorted(found, key=lambda a: -artists[a])[:3], "new_count": len(found),

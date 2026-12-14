@@ -2,6 +2,7 @@
 begins. Notes: docs/notes/mild-lyrics/smart_fade.md."""
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import os
@@ -32,6 +33,21 @@ SKIP_KEEP = 0.15        # seconds of the next song's leading silence kept before
 SKIP_LEAST = 0.4        # leading silence shorter than this is played as it is
 DEFAULT = 4.0           # the overlap while a song's ends are not known
 
+# Where a fade-out begins: from the last frame within NEAR of the body, stepped back while the
+# loudness (smoothed over FADE_SMOOTH) still falls by FADE_STEP a hop, and kept only when that
+# walk covers FADE_DROP. A gentle fade spends its first half within NEAR of the body: a 6 s
+# fade squared to nothing measured 2.1 s, "in between", before (2026-12-08).
+FADE_HOP = 0.5          # seconds a step back
+FADE_SMOOTH = 1.0       # seconds the loudness is smoothed over for it
+FADE_STEP = 0.25        # dB it must fall over each hop
+FADE_DROP = 3.0         # dB the whole walk must cover
+
+RETRY = 600.0           # seconds before a song whose ends could not be read is tried again
+# The rule songs' ends are read by; a song read by an older one is read again (its old reading
+# used meanwhile). 2: where a fade-out begins (_fade_start), 2026-12-08.
+READ_REV = 2
+SAVE_AFTER = 30.0       # seconds after a read that the readings are written (and at exit)
+
 
 def _db(x, np):
     n = int(SR * FRAME)
@@ -42,12 +58,33 @@ def _db(x, np):
     return (20 * np.log10(np.maximum(rms, 1e-7))).astype(np.float32)
 
 
-def _smooth(db, np):
-    w = max(1, int(SMOOTH / FRAME))
+def _smooth(db, np, secs: float = SMOOTH):
+    w = max(1, int(secs / FRAME))
     if len(db) < w:
         return db
     pad = np.concatenate([np.full(w // 2, db[0]), db, np.full(w - 1 - w // 2, db[-1])])
     return np.convolve(pad, np.ones(w) / w, mode="valid")
+
+
+def _fade_start(db, at: int, np) -> int:
+    """The frame a fade-out begins at, for an ending last within NEAR of the body at frame
+    `at`: stepped back while the loudness keeps falling (see FADE_HOP); `at` itself when the
+    walk is short of FADE_DROP, as a quieter outro's is."""
+    if at <= 0 or at > len(db):
+        return at
+    # Each frame's mean over the FADE_SMOOTH before it, never after: a centred mean reaches
+    # past the last sound, and a hard stop read as the start of a fall.
+    w = max(1, int(FADE_SMOOTH / FRAME))
+    cum = np.concatenate([[0.0], np.cumsum(db[:at], dtype=np.float64)])
+    idx = np.arange(at)
+    lo = np.maximum(0, idx - w + 1)
+    sm = (cum[idx + 1] - cum[lo]) / (idx + 1 - lo)
+    hop = max(1, int(FADE_HOP / FRAME))
+    last = at - 1
+    i = last
+    while i - hop >= 0 and sm[i - hop] - sm[i] >= FADE_STEP:
+        i -= hop
+    return i if sm[i] - sm[last] >= FADE_DROP else at
 
 
 def tail_of(x, np) -> dict:
@@ -65,6 +102,10 @@ def tail_of(x, np) -> dict:
     sm = _smooth(db[:end], np)
     full = np.nonzero(sm >= body - NEAR)[0]
     last_full = int(full[-1]) + 1 if len(full) else 0
+    if (end - last_full) * FRAME >= HARD:
+        # Falling to nothing, not cut off: where did the fall begin? (A song that grows
+        # quieter and then stops while still loud is a hard ending, and is left one.)
+        last_full = _fade_start(db[:end], last_full, np)
     return {"out": round((end - last_full) * FRAME, 2),
             "trim": round(min(TRIM_MOST, (len(db) - end) * FRAME), 2)}
 
@@ -163,6 +204,32 @@ def read(path: str) -> dict | None:
     return {**tail_of(tail, np), **head_of(head, np)}
 
 
+def loudness(path: str) -> dict | None:
+    """{"lufs": dB}: a file's integrated loudness, the whole song through ffmpeg's EBU R128
+    meter (about 0.3 s a song); None when it cannot be read. Deezer's `gain`, which Even out
+    volume levels by, is the same measure: within 1.6 dB on six songs, median 0 (2026-12-08)."""
+    import re
+    ff = shutil.which("ffmpeg")
+    if not ff:
+        return None
+    try:
+        import noconsole
+        src, run = noconsole.real_path(path), noconsole.run
+    except Exception:                               # noqa: BLE001
+        src, run = path, subprocess.run
+    try:
+        got = run([ff, "-nostdin", "-hide_banner", "-nostats", "-i", src, "-vn",
+                   "-af", "ebur128=framelog=quiet", "-f", "null", "-"],
+                  capture_output=True, timeout=120)
+    except Exception:                               # noqa: BLE001
+        return None
+    said = re.findall(r"I:\s+(-?\d+(?:\.\d+)?) LUFS", got.stderr.decode("utf-8", "replace"))
+    if got.returncode != 0 or not said:
+        return None
+    lufs = float(said[-1])
+    return {"lufs": lufs} if -70.0 < lufs < 0.0 else None
+
+
 def usable() -> str:
     """"" when smart fades can read songs here, else what is missing."""
     if not shutil.which("ffmpeg"):
@@ -175,11 +242,21 @@ def usable() -> str:
 
 
 class Edges:
-    """Songs' ends by file, read once on a worker and kept on disk; get() never waits."""
+    """Songs' ends by file, read once on a worker and kept on disk; get() never waits. With
+    `reader=loudness, need="lufs"`, songs' loudness the same way. A read that failed is tried
+    again after RETRY: it was kept as unreadable until the file changed. One read by an older
+    `rev` of the reader is read again, its old reading given until then."""
 
-    def __init__(self, path: pathlib.Path | None, reader=read) -> None:
-        self.path, self.reader = path, reader
+    def __init__(self, path: pathlib.Path | None, reader=read, need: str = "out",
+                 rev: int | None = None) -> None:
+        self.path, self.reader, self.need = path, reader, need
+        self.rev = rev if rev is not None else READ_REV if reader is read else 1
         self._lock = threading.Lock()
+        self._writing = threading.Lock()
+        self._dirty = False
+        self._save_at: threading.Timer | None = None
+        if path is not None:
+            atexit.register(self.save)        # the window's exit runs these (lyrics_gui.main)
         self._asked: set[str] = set()
         self._pool = ThreadPoolExecutor(1, thread_name_prefix="mild-fades")
         try:
@@ -203,14 +280,24 @@ class Edges:
             return None
         k = self.key(file)
         got = self.known.get(k)
+        old = None
         if got is not None:
-            return got if "out" in got else None
-        with self._lock:
-            if k in self._asked:
+            if self.need in got:
+                if int(got.get("r") or 1) >= self.rev:
+                    return got
+                old = got                           # read by an older rule: given until read again
+            elif time.time() - float(got.get("t") or 0) < RETRY:
                 return None
+        with self._lock:
+            if k in self._asked and (got is None or old is not None):
+                return old
+            if got is not None and old is None:     # a failed read, old enough to try again
+                if self.known.get(k) is not got:
+                    return None
+                self.known.pop(k, None)
             self._asked.add(k)
         self._pool.submit(self._read, k, file)
-        return None
+        return old
 
     def _read(self, k: str, file: str) -> None:
         try:
@@ -218,14 +305,39 @@ class Edges:
         except Exception:                           # noqa: BLE001
             got = None
         with self._lock:
-            self.known[k] = dict(got, t=round(time.time())) if got else {"t": round(time.time())}
+            prev = self.known.get(k)
+            if got:
+                self.known[k] = dict(got, t=round(time.time()), r=self.rev)
+            elif prev and self.need in prev:        # an older reading, not readable now: kept
+                self.known[k] = dict(prev, r=self.rev)
+            else:
+                self.known[k] = {"t": round(time.time())}
             if len(self.known) > 5000:
                 for old in sorted(self.known, key=lambda q: self.known[q].get("t", 0))[:2500]:
                     self.known.pop(old, None)
             if self.path is None:
                 return
+            self._dirty = True
+            if self._save_at is None:
+                self._save_at = threading.Timer(SAVE_AFTER, self.save)
+                self._save_at.daemon = True
+                self._save_at.start()
+
+    def save(self) -> None:
+        """Write what was read since the last write: SAVE_AFTER after a read, and at exit.
+        Each song's read used to rewrite the whole file (up to 5000 songs, ~4.7 ms holding
+        the GIL here, 2026-12-08)."""
+        with self._lock:
+            if self._save_at is not None:
+                self._save_at.cancel()
+                self._save_at = None
+            if not self._dirty or self.path is None:
+                return
+            self._dirty = False
+            known = dict(self.known)          # its values are replaced, never changed
+        with self._writing:
             try:
-                text = json.dumps(self.known)
+                text = json.dumps(known)
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 tmp = self.path.with_suffix(".tmp")
                 tmp.write_text(text, encoding="utf-8")

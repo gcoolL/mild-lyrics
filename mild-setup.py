@@ -134,7 +134,7 @@ class Dep:
 @dataclasses.dataclass(frozen=True)
 class Group:
     """A feature and the packages it needs; `need` is required, wanted,
-    optional or heavy."""
+    optional, heavy, or opt-in (never offered: installed with --add)."""
     key: str
     title: str
     why: str
@@ -294,10 +294,28 @@ GROUPS: tuple[Group, ...] = (
         (Dep("numpy", "numpy", "the arithmetic under it",
              "'arithmetic ok' if m.zeros(4).sum() == 0 else 'wrong answers'"),
          # On Windows the DirectML build: the same CPU path, plus any GPU (checked once, sing.py).
+         # The plain build imports as the same module, so on Windows the check asks for the
+         # DirectML provider: an earlier CPU-only install fails it and is swapped (see install).
          Dep("onnxruntime", "onnxruntime-directml" if WIN else "onnxruntime",
-             "runs the model that finds the vocal", "m.__version__"),),
+             "runs the model that finds the vocal",
+             "[m.__version__ + ' DirectML' for _ in "
+             "[m.get_available_providers().index('DmlExecutionProvider')]][0]"
+             if WIN else "m.__version__"),),
         app="lyrics",
         use="Home, Playing, Sing.",
+    ),
+    Group(
+        "enhancer", "Stereo Enhancer",
+        "An equaliser, bass and clarity, loudness, stereo width and a room, on "
+        "the songs Mild Lyrics plays itself (and Sing, cast and lyric videos). "
+        "ffmpeg reads the audio; this does the filtering.",
+        "optional",
+        (Dep("numpy", "numpy", "the arithmetic under it",
+             "'arithmetic ok' if m.zeros(4).sum() == 0 else 'wrong answers'"),
+         Dep("scipy", "scipy", "the filters and the room",
+             "'filters ok' if __import__('scipy.signal', fromlist=['x']).sosfilt else 'no filters'")),
+        app="lyrics",
+        use="The Sound page: equaliser and effects on Mild Lyrics' own player.",
     ),
     Group(
         "cast", "Casting to a Chromecast",
@@ -338,7 +356,6 @@ GROUPS: tuple[Group, ...] = (
              "('CUDA: ' + m.cuda.get_device_name(0)) if "
              "(m.zeros(8).sum().item() == 0 and m.cuda.is_available()) "
              "else 'imports and computes; no CUDA device, so the CPU'"),
-         Dep("torchaudio", "torchaudio", "reading and resampling the audio"),
          Dep("demucs", "demucs", "separating the vocal from the mix",
              "__import__('demucs.pretrained') and "
              "'weights (~300 MB) download on the first real run'")),
@@ -405,7 +422,7 @@ def catalogue(last: pathlib.Path | None = None) -> dict:
         if not wanted(g):
             continue
         items = [{"id": f"{g.key}:{d.pip}", "name": d.pip, "what": d.what,
-                  "on": g.need != "heavy"} for d in g.deps]
+                  "on": g.need not in ("heavy", "opt-in")} for d in g.deps]
         same = next((c for c in cats
                      if c["title"] == g.title and c["app"] == g.app), None)
         if same:                         # liveviz + liveviz-win: one category
@@ -678,7 +695,7 @@ def probe(python: pathlib.Path, deps: tuple[Dep, ...]) -> dict[str, dict]:
     try:
         # The project's own pylibs folder counts: it is where the pure-Python
         # packages go on a Python the distribution manages, and the app reads
-        # it too (see spicy_lyrics.PYLIBS).
+        # it too (see lyric_doc.PYLIBS).
         env = dict(os.environ)
         env["PYTHONPATH"] = os.pathsep.join(
             x for x in (env.get("PYTHONPATH", ""), str(PYLIBS)) if x)
@@ -734,7 +751,7 @@ def report(group: Group, rows: dict[str, dict]) -> list[Dep]:
     """Print a line per package and return those not working, smoke failures
     included."""
     state = {"required": BAD, "wanted": WARN,
-             "optional": WARN, "heavy": WARN}[group.need]
+             "optional": WARN, "heavy": WARN, "opt-in": OK}[group.need]
     broken: list[Dep] = []
     for dep in group.deps:
         row = rows.get(dep.module, {})
@@ -763,9 +780,12 @@ def report(group: Group, rows: dict[str, dict]) -> list[Dep]:
             broken.append(dep)
             say(state, f"{group.title}: {dep.pip}",
                 f"{row.get('version', '')} imports, and then does not work",
-                row["broke"] + "\n"
-                "The package is installed. Something it needs outside Python\n"
-                "-- a shared library, a program on PATH -- is what is missing.")
+                row["broke"] + "\n" + (
+                    "This is the CPU-only onnxruntime; Sing on Windows wants the\n"
+                    "DirectML build, which also runs on the GPU. Installing swaps it."
+                    if "DmlExecutionProvider" in row["broke"] else
+                    "The package is installed. Something it needs outside Python\n"
+                    "-- a shared library, a program on PATH -- is what is missing."))
             continue
         say(OK, f"{group.title}: {dep.pip}", seen or dep.what)
     return broken
@@ -941,6 +961,17 @@ def install(python: pathlib.Path, pips: list[str], extra: list[str]) -> bool:
     minute is indistinguishable from a hang, so pip's own output is the
     status here; this only says which command it was and what came of it.
     """
+    if WIN and "onnxruntime-directml" in pips:
+        # onnxruntime and onnxruntime-directml fill the same folder: installed over the plain
+        # (CPU-only) build, the two share files and removing either breaks the other. Both go
+        # first, so the DirectML build lands alone.
+        off = [str(python), "-m", "pip", "uninstall", "-y", "onnxruntime", "onnxruntime-directml"]
+        print("\n    " + " ".join(off) + "\n")
+        try:
+            spawn(off)
+        except KeyboardInterrupt:
+            print("\n    stopped.")
+            return False
     cmd = [str(python), "-m", "pip", "install", *extra, *pips]
     # Printed for reading and for copying, and run through a list rather than
     # a shell -- so the quotes are only for the copy. PowerShell reads a bare
@@ -2168,6 +2199,13 @@ def main() -> int:
                 continue
             group = dataclasses.replace(group, deps=deps)
         elif group.need == "heavy" and not args.heavy:
+            continue
+        elif group.need == "opt-in":
+            rows = probe(python, group.deps)
+            if all(rows.get(d.module, {}).get("ok") for d in group.deps):
+                report(group, rows)
+            else:
+                print(f"[{SKIP}] {group.title}  opt-in, not asked about here")
             continue
         rows = probe(python, group.deps)
         if (args.update and group.need == "optional"

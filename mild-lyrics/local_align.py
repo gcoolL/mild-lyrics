@@ -16,6 +16,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 import urllib.parse
@@ -23,7 +24,7 @@ import urllib.parse
 import genius_roman as GR
 import lyric_sources as LS
 import noconsole
-import spicy_lyrics as SL
+import lyric_doc as SL
 
 MIN_SCORE = 0.005
 PACKED_UNDER = 0.1
@@ -66,6 +67,15 @@ ASCII_OK = re.compile(r"^[a-z']+$")
 _uroman = None
 _kakasi = None
 _reading: dict[str, str] = {}
+
+
+def _plain_exe() -> pathlib.Path:
+    """This interpreter, or for one named for Task Manager (procname.py) the venv's pythonw.exe."""
+    try:
+        import procname
+        return pathlib.Path(procname.plain())
+    except Exception:                                       # noqa: BLE001
+        return pathlib.Path(sys.executable)
 
 
 def _romanise(text: str) -> str:
@@ -439,8 +449,7 @@ def ytdlp() -> list[str]:
         fresh = ""
     found = None if fresh else shutil.which("yt-dlp")
     if fresh:
-        cmd = [_console_python(), "-c",
-               f"import sys; sys.path.insert(0, {fresh!r}); import yt_dlp; yt_dlp.main()"]
+        cmd = _yt_python(fresh)
     elif found:
         cmd = [found]
     else:
@@ -466,9 +475,7 @@ def ytdlp() -> list[str]:
             # Wherever it was found -- site-packages, or this project's pylibs
             # -- the child is told, since it starts with neither path of ours.
             home = str(pathlib.Path(spec.origin).resolve().parent.parent)
-            cmd = [_console_python(), "-c",
-                   f"import sys; sys.path.insert(0, {home!r}); "
-                   "import yt_dlp; yt_dlp.main()"]
+            cmd = _yt_python(home)
     try:
         import ytdlp_fresh
         # --js-runtimes came with yt-dlp 2025.11.12: an older one would refuse the flag
@@ -485,11 +492,35 @@ def ytdlp() -> list[str]:
 _ytdlp_cache: dict = {}
 
 
+def _yt_python(home: str) -> list[str]:
+    """yt-dlp from `home` as a command prefix. On Windows in "Mild Lyrics Search.exe"
+    (procname): the venv's Python as one windowless process. The console python.exe was
+    two (the venv's stub and the real one) and a conhost each, three per search and up to
+    twelve at once after quick skips (2026-12-08). It reads and writes the pipes it is handed
+    like any other; noconsole.guard() first, so what yt-dlp starts opens no console window."""
+    exe = ""
+    if (os.name == "nt" or sys.platform.startswith("linux")) and not os.environ.get("MILD_NO_NAMES"):
+        try:
+            import procname
+            named = procname.exe("search")
+            exe = named if procname.ours(named) else ""
+        except Exception:                                    # noqa: BLE001
+            exe = ""
+    if not exe:
+        return [_console_python(), "-c",
+                f"import sys; sys.path.insert(0, {home!r}); import yt_dlp; yt_dlp.main()"]
+    root = str(pathlib.Path(__file__).resolve().parent.parent)      # where noconsole is
+    return [exe, "-c",
+            f"import sys; sys.path[:0] = [{home!r}, {root!r}]\n"
+            "try:\n import noconsole; noconsole.guard()\nexcept Exception:\n pass\n"
+            "import yt_dlp; yt_dlp.main()"]
+
+
 def _console_python() -> str:
     """This Python, but the console one: the app runs under pythonw.exe on
     Windows, which has no standard streams of its own to hand yt-dlp's
     output back on."""
-    exe = pathlib.Path(sys.executable)
+    exe = _plain_exe()
     if exe.name.lower() == "pythonw.exe":
         twin = exe.with_name("python.exe")
         if twin.is_file():
@@ -504,12 +535,56 @@ PREVIEW = 30.0
 YT_BY_VIEWS = "https://www.youtube.com/results?search_query={}&sp=CAMSAhAB"
 
 
+def _run_until(cmd: list, stop, timeout: float) -> str:
+    """A yt-dlp run's stdout, or "" once `stop()` says nobody wants it any more: the
+    process is killed then rather than left to finish (ten quick skips left a search
+    each running for seconds after its song was gone, 2026-12-08)."""
+    proc = noconsole.popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    out = []
+    reader = threading.Thread(target=lambda: out.append(proc.stdout.read()), daemon=True,
+                              name="yt-dlp-read")
+    reader.start()
+    end = time.monotonic() + timeout
+    while reader.is_alive():
+        reader.join(0.2)
+        if reader.is_alive() and (stop() or time.monotonic() > end):
+            proc.kill()
+            reader.join(5)
+            proc.wait()
+            return ""
+    proc.wait()
+    return out[0] if out else ""
+
+
+# yt-dlp searches at once, across every find(): two look-aheads with no copy to find ran six
+# searches together, up to half the CPU (2026-12-08). A look-ahead takes one slot at a time,
+# so the song asked to play always has room.
+_SEARCH_SLOTS = threading.BoundedSemaphore(YTDLP_AT_ONCE)
+_AHEAD_SLOTS = threading.BoundedSemaphore(1)
+
+
+def _slots(urgent: bool, stop) -> list | None:
+    """The search slots for one yt-dlp run, waited for; None if `stop()` came first."""
+    got = []
+    for sem in ([_SEARCH_SLOTS] if urgent else [_AHEAD_SLOTS, _SEARCH_SLOTS]):
+        while not sem.acquire(timeout=0.2):
+            if stop is not None and stop():
+                for s in got:
+                    s.release()
+                return None
+        got.append(sem)
+    return got
+
+
 def find(query: str, length: float, tries: int = 8,
-         artist: str = "", title: str = "", refuse=None, named: bool = False) -> list[tuple[str, float]]:
+         artist: str = "", title: str = "", refuse=None, named: bool = False,
+         stop=None, urgent: bool = True) -> list[tuple[str, float]]:
     """Every search hit whose length matches, best first, metadata only: the
     artist's own uploads (looser tolerance), then SoundCloud, then YouTube.
     `find.near`. `refuse`: a pattern whose hits (by title) are left out.
-    `named`: every hit's title must name `title`, not only the by-plays ones."""
+    `named`: every hit's title must name `title`, not only the by-plays ones.
+    `stop()`: true once the answer is no longer wanted; the searches end then.
+    `urgent`: False for a look-ahead, whose searches run one at a time (_SEARCH_SLOTS)."""
     find.near, find.seen, find.all, find.gated = None, 0, [], []
     find.missing = ""
     try:
@@ -544,13 +619,23 @@ def find(query: str, length: float, tries: int = 8,
         cmd = [*run, "--dump-json", "--no-warnings", "--skip-download",
                "--no-playlist", "--flat-playlist", *opts,
                "--socket-timeout", str(int(SOCKET_WAIT)), "--", what]
+        held = _slots(urgent, stop)
+        if held is None:
+            return []
         try:
-            got = noconsole.run(cmd, capture_output=True, text=True,
-                                timeout=120)
+            if stop is None:
+                text = noconsole.run(cmd, capture_output=True, text=True, timeout=120).stdout
+            elif stop():
+                return []
+            else:
+                text = _run_until(cmd, stop, 120)
         except Exception:
             return []
+        finally:
+            for s in held:
+                s.release()
         return [(where, row, job[2:] == ("views",))
-                for row in got.stdout.splitlines()]
+                for row in text.splitlines()]
 
     with concurrent.futures.ThreadPoolExecutor(
             max_workers=min(len(asks), YTDLP_AT_ONCE)) as pool:

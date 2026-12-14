@@ -286,3 +286,7 @@ zoblazo|zohioliin duu|zolo|zouglou|zouk|zouk love|zydeco|éntekhno|étude|özgü
 EXTRA = {"rap": "rap", "vocaloid": "vocaloid", "anime": "anime", "lofi": "lo-fi", "kpop": "k-pop",
          "jpop": "j-pop", "rnb": "r&b", "hiphop": "hip hop", "dnb": "drum and bass", "utau": "utau",
          "city pop": "city pop", "videogame": "video game music", "gaming": "video game music"}
+
+# a catalogue's genre (Apple Music's, Deezer's) as its genre page asks Deezer for it: "Hip-Hop/Rap" asked
+# whole found Ne-Yo and Usher, "rap" alone Eminem and Dr. Dre
+ASKED = {"hip-hop/rap": "rap", "rap/hip hop": "rap", "hip-hop": "rap", "films/games": "soundtrack"}

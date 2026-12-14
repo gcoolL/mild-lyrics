@@ -304,3 +304,177 @@ Checked on a Windows laptop with no deno, node or bun (yt-dlp 2026.10.21): the o
 played with deno solving the challenges. The new yt-dlp also played it with every runtime turned
 off, using the player clients that need no JavaScript. So for this song the yt-dlp version was the
 fix, and deno covers the uploads those clients can't play.
+
+## 2026-12-03: busy upstream, one retry in the relay
+
+A line click seeked a stream that hadn't been kept yet (its keep had timed out). googlevideo cut
+the body at 1.8 MB, and the relay's resume got a 503 about 8 s later. That surfaced as "Demuxing failed".
+The next three fresh links all failed with "Could not open file", and the player gave up. A
+fresh link fetched outside the app ~25 s later served the same range fine (206 ×2). So this was a
+short busy spell upstream, not the bot check.
+
+`stream_relay._open_again` now tries an open or resume once more after BUSY_WAIT (2 s), but only on
+a 5xx or a failed connection. It doesn't retry a 403 (stale link: the player fetches anew) or a
+timeout (the open already waited 20 s). Rows: `relay-retry` (what, range, err) and
+`relay-open-failed` (range, err). Before this, open failures went unlogged, so "Could not open
+file" could not be traced back to an upstream status. Test: tests/test_stream_relay.py.
+
+## 2026-12-08: look-aheads give way; a song with no copy is not looked up ahead again soon
+
+After ten quick skips the python (yt-dlp search) and deno runs went on for half a minute.
+follow.log: nearly every resolve was `now: false` -- local_player's look-ahead, AHEAD songs (3-10,
+the longest recent run of quick skips) -- and only an ask to play now gave way on a skip. Songs
+with no YouTube Music release took the full search (15-19 s); one with no copy at all ("take
+off | merıc") failed after 37 s and was searched in full again 40 s later, failing again.
+
+- `want(ahead=True)` marks a look-ahead; `set_ahead(songs)` (local_player, every time it looks
+  ahead: the current song and the next AHEAD) says which songs are coming up. A look-ahead for
+  any other song gives way: dropped if not started, else `_passed` stops it at its next step
+  and `local_align.find(stop=)` kills its searches. Other asks (the music video's release map)
+  are untouched.
+- A search that found no copy (`"missing"` in its answer; not a block or an error) is not
+  looked up ahead again for `MISS_AGAIN` (30 min); asked to play now, it is still tried.
+
+Checked on Resolver with _resolve stood in (2 s, checking `_passed` as it goes): skipped past
+while running -> stopped part way; waiting in line -> never started; songs still coming up
+resolved; nothing left in busy/_jobs; a missing song not run again ahead, run again to play.
+
+Same day, later: still "python ×12" at up to 50% CPU after quick skips -- two look-ahead songs
+with no length ("american dream | thekevil", "million days", key `|0`) each running the full
+search, three yt-dlp runs at once, each run three processes (the venv's python.exe stub, the real
+python, a conhost). Now (local_align): a yt-dlp search runs in "Mild Lyrics Search.exe"
+(procname "search"), the venv's Python as one windowless process, noconsole.guard() first;
+and at most YTDLP_AT_ONCE searches run across all finds, a look-ahead's one at a time
+(`_SEARCH_SLOTS`, `_AHEAD_SLOTS`; `find(urgent=)`, passed down from the resolver). Checked from
+pythonw: one process per run, no conhost, output through the pipe, errors on stderr as before;
+two look-aheads and a song to play: 3 at once at most, look-aheads 1, the song to play done in
+2 s beside them; a look-ahead skipped past while waiting for a slot gives up.
+
+## 2026-12-09: which MusicBrainz release a single's cover comes from (`SINGLE_V` 7)
+
+All Girls Are the Same (Juice WRLD) showed a grainy cartoon dog. Apple has no single of that
+name, so `single_art` fell through to MusicBrainz and took the earliest release in the single's
+group: the 2017-12-22 SoundCloud post (`[no label]`, no barcode, only a SoundCloud link), whose
+picture was the upload's. The same group holds the Grade A / Interscope release of 2018-04-13
+(barcode, Spotify and Beatport links) with the single's drawn cover.
+
+Of the 1248 songs asked, 160 distinct covers had come from the Cover Art Archive. Looked at
+side by side with the album cover, three kinds were wrong:
+
+- uploads ahead of the store release (All Girls Are the Same);
+- a photo of the disc filed as the front. The Cover Art Archive types these `Front` + `Medium`
+  (Gold Cobra, The Kids Aren't Alright, Reborn);
+- vinyl: Before I Forget's two official 7"s are picture discs (its promo CDs have the masks), and
+  one Smells Like Teen Spirit 7" is DGC's plain company sleeve. Before this change these were
+  avoided only by the order in which MusicBrainz happened to list releases with the same date.
+
+`single_art` now reads each group with `release?release-group=…&inc=labels+media` (still one
+request) and goes through the releases by `_release_rank`: sold (a barcode or a real label)
+before uploads; CD or download before vinyl, cassette or shellac; official before promo; then
+the date, with a bare "1991" sorting after "1991-09-10". It skips images typed `Medium`, and
+releases with the status Bootleg or Cancelled. Withdrawn releases still count: all three of We
+Are's (Hollywood Undead) are withdrawn, and their cover is the real one. A group whose best
+cover is an upload is kept only as a fallback while the later groups are looked through.
+
+MusicBrainz was busy throughout (503s). `_mb` gives up after three tries, and `single_art`
+returned `""` for that, which is stored as "this song has no single" until the next bump: four
+of the first rerun's empties (My Type, Man of the Year, Lost, Last Friday Night) were only that.
+A busy, timed-out or unreachable MusicBrainz or Cover Art Archive now returns `None`, so it is
+asked again on the next play. A 4xx other than 429 is still `""`.
+
+Rerun over the 160 under the final rules: 118 covers the same, 2 now none (Gold Cobra and Reborn
+have only disc photos, so the album's cover shows), 40 changed. Looked at side by side, 2 of
+the 40 were fixes (All Girls Are the Same, The Kids Aren't Alright). Most of the rest are the
+same artwork from another release, and a few are another real variant of the single (Bring Me to
+Life, Going Under, Treasure). None got worse. The first rerun, before the CD-before-vinyl rank
+and the bare-year date, had put the picture disc on Before I Forget and the plain DGC sleeve on
+Smells Like Teen Spirit.
+
+Not changed: Lying From You only exists as a promo CD (white text sleeve), and God's Plan, Under
+the Influence, Change and Burn It to the Ground are official label releases with that front.
+
+## 2026-12-10: young links refused for up to 12.7 s; the relay waits until a link is 20 s old
+
+Asked: was YouTube rate-limiting us? No. From 15:05 to 15:52, follow.log had 16
+`relay-open-failed` 403s. There were no 429s or bot checks, and lookups kept succeeding.
+Every cached link probed later (41, both clients) answered 206, including one refused at 15:44.
+"Borderline" got three fresh links in 30 s. Each was refused for the whole 6 s `YOUNG_WAIT`,
+and then the player gave up ("the stream stopped by itself"). Between 14:30 and 15:00 young
+waits were ≤0.8 s and there were no 403s. Around 15:45 a few YouTube Music searches took
+38-69 s (0.9 s by 15:57).
+
+How long a fresh link answers 403, timed with yt-dlp 2026.12.6 by probing 2 bytes every 0.25 s:
+- c=TVHTML5 (`tv_samsung`): 4.3, 4.5, 4.6, 4.6, 5.2, 12.6, 12.7 s after it was made
+  (11-03: 1.4-2.1 s, once 4.3 s). Lookups that returned one took 2.4-6.9 s.
+- c=VISIONOS: 206 on the first ask, 0.8-1.4 s after it was made. Lookups asking only visionos
+  took 0.8-1.9 s.
+yt-dlp's default asks both clients (`_DEFAULT_CLIENTS = ('tv_samsung', 'visionos')`). Of the
+stream-urls.json entries made from 15:00 to 15:52, 6 were TVHTML5 and 40 VISIONOS. Which
+client's link a failed song had is not known, because its refetch overwrote the entry.
+
+Changed (stream_relay, stream_source):
+- `open_new` waits out a 403 until the link is `YOUNG` (20 s) old, not for 6 s from opening.
+  The old `YOUNG` 10 s cutoff also skipped the wait for any link handed over after 10 s.
+  It asks every 0.25 s for the first 3 s (`YOUNG_SLOW`), then every 0.5 s. A raised 403 carries
+  `age` and `tries`, which `relay-open-failed` now logs; `relay-wait` logs `tries` as well.
+- `gone=`: the relay passes `_Handler._gone` (the player's socket reads as closed), so a skipped
+  song's wait stops at the next ask. The row for it is `relay-left` (range, err, tries, age), and
+  a hang-up before the answer goes out is `relay-left` too. Neither is a ConnectionResetError
+  traceback in mild-lyrics.log.txt any more.
+- `save_stream` (the heard store and the editor's copy) opens through `open_new`.
+- `local_player._error` is unchanged. The relay now holds the player's request open on the same
+  link, so a refetch only follows a 403 past 20 s.
+
+Checked: ffmpeg run the way `gapless_player._Decode` runs it, and a QMediaPlayer with no output,
+both waited out a 20 s first answer from a loopback server (exit 0 at 20.1 s; LoadedMedia at
+20.0 s). Fresh TVHTML5 links through the relay: ffmpeg (waited 1.7 s, 5 asks), QMediaPlayer
+(waited 2.7 s, LoadedMedia), and save_stream (waited 1.3 s, 2.9 MB). A request whose client
+closed 1 s in logged `relay-left` 0.11 s later after 4 asks. On a loopback link that
+answers 403 until it is 12.6 s old, handed over at 3 s: the old code returned 403 after 6.2 s and
+the new one returned 206 after 10.1 s. On a link that never answers, the new code gives up when
+the link is 19.6 s old (40 asks).
+
+Not explained: two links over 20 minutes old were refused at 15:44:19-20 (a keep and a play,
+during four skips in 3 s) and served fine 11 minutes later. Old links still get no wait.
+
+Open: putting `visionos` first in `player_client`, with tv_samsung as the fallback, would likely
+avoid most waits. Not checked: whether yt-dlp then takes visionos's copy of an itag both
+clients offer. Asking visionos alone took 0.8-1.9 s per lookup; tv_samsung alone took 2.4-4.5 s.
+Done 2026-12-11, below.
+
+## 2026-12-11: song lookups ask visionos alone first
+
+`_audio` now goes through `_audio_info`. For a YouTube link it asks `AUDIO_FIRST`, which is
+`player_client: ["visionos"]` and needs no player script (`REQUIRE_JS_PLAYER: False` in yt-dlp
+2026.12.6). It falls back to the default clients (`AUDIO_OPTS`, tv_samsung then visionos) when
+that raises or gives no link, and logs an `audio-first-missed` row (url, why) through
+stream_relay's log, which is the local player's follow.log. A bot check from visionos ("not a
+bot") is raised as it is, because the default clients would get one too; `_audio` takes it to
+`MV._blocked` as before (the IPv4 retry goes through `_audio_info` again). Links that aren't
+YouTube (SoundCloud and others) go straight to the default. `_audio_ytdl(first)` keeps one
+YoutubeDL per kind per thread. `_audio_cli`, music videos and `yt_captions.video_links` are
+unchanged.
+
+Why visionos alone and not `["visionos", "tv_samsung"]`: yt-dlp keeps the first client's copy
+of an itag (`process_manifest_format`: a (proto, language) already seen for an itag is
+skipped), so that order would pick visionos's link, but it still asks both clients and needs
+the player script, which is the slow part.
+
+Compared on 27 videos against the default, one lookup each:
+- 20 cached songs (art tracks): all 20 ok; same itag 140, duration and filesize; no captions
+  either way. Median lookup 0.83 s against 2.58 s. The default's link was c=TVHTML5 every time.
+- 7 uploads with captions, from YouTube Music's Videos search plus Ut0zqIXuY6s: the same
+  `links_of` result on all 7 (3 automatic, 2 uploaded, 2 none). The automatic captions taken
+  from a visionos lookup fetched and read (317 words).
+- Fresh visionos links answered 206 at once to bytes=0-1, 0-1048575, 0-, no Range and 1048576-.
+  A fresh TVHTML5 link of the same song answered 403 to the first three until past 5 s.
+
+Tests: the branches with stand-ins (no network, MV._blocked stood in, youtube-blocked.json
+unchanged) covered a link from visionos (default not asked), an error, no link, a bot check (not
+passed to the default), not YouTube, and ImportError (the CLI path). Real `_audio` calls returned
+c=VISIONOS, answered 206 in 0.1-0.5 s, and played through the relay in ffmpeg in 0.19-0.34 s
+(7 songs).
+
+Not explained: in the first test run, one song through ffmpeg and the relay failed after 18.25 s.
+That fits a 403 waited out until the link was 20 s old. The run didn't log the link's client or
+the relay's rows, and the same song and six others worked on every try after that.

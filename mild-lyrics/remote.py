@@ -36,7 +36,7 @@ HELLO_GAP = 5.0         # seconds between two full resends a phone asked for
 
 def LS_payload(v) -> dict:
     """The lyrics document the window shows, as credit_rows reads it."""
-    import spicy_lyrics as SL
+    import lyric_doc as SL
     return SL.payload(getattr(v, "body", None) or {}) or {}
 
 
@@ -208,6 +208,10 @@ class Remote(QObject):
         rate = float(getattr(self.v.clock, "rate", 1.0) or 1.0)
         if abs(rate - 1.0) > 1e-3:
             out["rate"] = rate
+        try:                                        # the Stereo Enhancer ("fx" is the lyrics' effects)
+            out["eq"] = {"on": bool(self.v.fx_on), "p": self.v.homep().fx.preset_name()[:60]}
+        except Exception:                           # noqa: BLE001  (no home page yet)
+            pass
         out["k"] = _key(str(st.get("tid") or "").encode())
         off = round(float(self.v.track_offset() or 0.0), 3) if st.get("tid") else 0.0
         if off:
@@ -241,7 +245,9 @@ class Remote(QObject):
         got = self.v.plugin_lyrics()
         if not got:
             return {"s": "none"}, False
-        if got.get("state") != "ready":
+        # "kept" is a Spicy Lyrics sync, held back from plugins (other people's code). This page is
+        # Mild Lyrics' own, sealed to the user's phone, so it shows them as Mild Connect does.
+        if got.get("state") not in ("ready", "kept"):
             return {"s": got.get("state") or "none"}, False
         roman = getattr(self.v, "roman", "") == "instead"
         synced = bool(getattr(self.v, "synced", False))
@@ -414,7 +420,7 @@ class Remote(QObject):
         st, was = self.state(), self._sent
         same = was is not None and all(st.get(k) == was.get(k) for k in
                                        ("title", "artist", "len", "on", "line", "next", "art", "vol", "rate",
-                                        "k", "off", "lk", "qk", "font", "fx"))
+                                        "k", "off", "lk", "qk", "font", "fx", "eq"))
         moved = False
         if same:
             at = was["pos"] + ((now - was["mono"]) * st.get("rate", 1.0) if st["on"] else 0.0)
@@ -462,6 +468,11 @@ class Remote(QObject):
                 pass                                # a player with no volume to set
         elif c == "jump" and num and self._que is not None and m.get("k") == self._que[1]:
             if not self._jump(int(x)):
+                return
+        elif c == "eq" and num:                     # the Stereo Enhancer on (1) or off (0)
+            try:
+                self.v.homep().fx.toggle(bool(x))
+            except Exception:                       # noqa: BLE001
                 return
         elif c == "st":                             # the phone checks its guess, or woke: the state only
             self._sent = None

@@ -57,14 +57,42 @@ def span(lines: list, start: float | None, end: float | None, sound: float = 0.0
     return a, b
 
 
+def sound_args(audio: str, start: float, secs: float, fx=None, workdir: str = "") -> list[str]:
+    """The sound as input 1 from `start`, mapped after the video (input 0); through the Audio
+    Enhancer's ffmpeg graph when `fx` (an enhancer.State, on) is given, its room's IR in `workdir`."""
+    args = ["-ss", f"{start:.3f}", "-t", f"{secs:.3f}", "-i", audio]
+    graph = ""
+    if fx is not None and fx.on:
+        import enhancer
+        extra, graph = enhancer.ffmpeg_graph(fx, 48000, workdir or tempfile.gettempdir(), "1:a", 2)
+        args += extra
+    if graph:
+        args += ["-filter_complex", graph, "-map", "0:v:0", "-map", "[fx]"]
+    else:
+        args += ["-map", "0:v:0", "-map", "1:a:0"]
+    return args + ["-c:a", "aac", "-b:a", "192k"]
+
+
+def fx_of(text: str):
+    """--fx: the enhancer's settings as JSON (or a file of it); None when off or unreadable."""
+    if not text:
+        return None
+    try:
+        import enhancer
+        raw = pathlib.Path(text).read_text(encoding="utf-8") if not text.lstrip().startswith("{") else text
+        s = enhancer.State.from_dict(json.loads(raw))
+        return s if s.on else None
+    except Exception:                                   # noqa: BLE001  plain sound rather than none
+        return None
+
+
 def ffmpeg_args(ff: str, w: int, h: int, fps: int, out: str, audio: str = "", start: float = 0.0,
-                secs: float = 0.0) -> list[str]:
+                secs: float = 0.0, fx=None, workdir: str = "") -> list[str]:
     """ffmpeg reading raw frames on stdin, and the sound from `start` when there is any."""
     args = [ff, "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "bgra",
             "-s", f"{w}x{h}", "-r", str(fps), "-i", "-"]
     if audio:
-        args += ["-ss", f"{start:.3f}", "-t", f"{secs:.3f}", "-i", audio, "-map", "0:v:0", "-map", "1:a:0",
-                 "-c:a", "aac", "-b:a", "192k"]
+        args += sound_args(audio, start, secs, fx, workdir)
     args += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
              "-movflags", "+faststart", "-t", f"{secs:.3f}", out]
     return args
@@ -241,9 +269,11 @@ def run(a) -> int:
         w.frame_timer.stop()
         L.LyricsView._next_frame = lambda self: None
         w.last_move = -1e9                          # no pointer: none of the hover controls
+        w.transport = "off"                         # nor the playback buttons
         tv0 = max(0.0, t0 - lead / fps) if warm else t0     # where the song is at the first frame drawn
         tv0 = int(tv0 * vfps + 1e-6) / vfps           # on the file's own frames: every part shows the same ones
-        proc = subprocess.Popen(ffmpeg_args(ff, W, H, fps, a.out, a.audio or "", t0, (t1 - t0)),
+        proc = subprocess.Popen(ffmpeg_args(ff, W, H, fps, a.out, a.audio or "", t0, (t1 - t0),
+                                            fx_of(a.fx), a.tmp or tempfile.gettempdir()),
                                 stdin=subprocess.PIPE, stderr=subprocess.PIPE)
         img = QImage(W, H, QImage.Format.Format_RGB32)
         if video:
@@ -339,7 +369,7 @@ def lyric_span(a, sound: float) -> tuple[float, float]:
     here = pathlib.Path(__file__).resolve().parent
     sys.path[:0] = [str(here)]
     import lyric_sources as LS
-    import spicy_lyrics as SL
+    import lyric_doc as SL
     body = LS.parse_ttml(pathlib.Path(a.ttml).read_text(encoding="utf-8"))
     return span(SL.timeline(body) if body else [], a.start, a.end, sound)
 
@@ -404,11 +434,10 @@ def run_parts(a, n: int, t0: float, t1: float, sound: float) -> int:
         (tmp / "parts.txt").write_text("".join(f"file '{tmp / f'{i:02d}.mp4'}'\n" for i in range(n)), encoding="utf-8")
         cmd = [ff, "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(tmp / "parts.txt")]
         if a.audio:
-            cmd += ["-ss", f"{t0:.3f}", "-t", f"{t1 - t0:.3f}", "-i", a.audio, "-map", "0:v:0", "-map", "1:a:0",
-                    "-c:a", "aac", "-b:a", "192k"]
+            cmd += sound_args(a.audio, t0, t1 - t0, fx_of(a.fx), str(tmp))
         cmd += ["-c:v", "copy", "-movflags", "+faststart", "-t", f"{t1 - t0:.3f}", a.out]
         joined = subprocess.run(cmd, capture_output=True, text=True, **({} if popen is subprocess.Popen
-                                                                         else noconsole.hidden()))
+                                                                         else noconsole.hidden(cmd)))
         if joined.returncode != 0:
             say("error", why=((joined.stderr or "").strip().splitlines() or ["joining the parts failed"])[-1][:300])
             return 1
@@ -426,6 +455,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ttml", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--audio", default="")
+    ap.add_argument("--fx", default="", help="the Stereo Enhancer's settings (JSON, or a file of it): the sound through them")
     ap.add_argument("--cover", default="")
     ap.add_argument("--title", default="")
     ap.add_argument("--artist", default="")

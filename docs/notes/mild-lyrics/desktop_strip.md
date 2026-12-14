@@ -141,3 +141,60 @@ froze the lyric time between readings (local_player.md, 2026-11-21). Found
 with a temporary rate probe in follow.log (paints/s and how the drawn time
 moved); paints were 240/s throughout, the drawn time stood still in 460 of
 480 frames in the tray. Confirmed fixed on their screen; probe removed.
+
+## 2026-12-08 — a real blur, and a bar of controls on hover
+
+Supersedes the halo parts above. The soft edge was two or three wide
+antialiased strokes stacked round each glyph; it showed as outlines (rings)
+round the letters, which they found made the words look worse. `draw_ink` now
+fills the glyphs once, blurs that with Qt's Gaussian (`renderers._gauss`, the
+text-shadow one) and puts the crisp glyphs on top: unsung gets a black shadow
+(`SHADOW`, 0.22 em, 0.9, a little low), sung a glow in its own colour (`GLOW`,
+0.30 em, 0.45). The picture's pad is 0.7 em for the blur's tail; the rect a
+line covers is still counted from the old 0.4 em margin. Unsung and next are
+a touch stronger (0.55, 0.45). It is still a generator, three steps: glyphs,
+blur, composite. Measured offscreen: under 2 ms a step for a long line at 30
+and 39 px; the blur alone on a full-width line 2–6 ms at 1x, ~12 ms at large
+2x (the strokes were 15–34 ms a picture).
+
+Hovering the words fades in (0.15 s) the plate and, in it, a bar: previous,
+play/pause, next (`player_do`); the song's title and artist with a progress
+line; smaller and bigger (a step through `SIZES`, greyed at the ends), click
+through, hide (`toggle_strip`). A button press runs out of the event
+(`QTimer.singleShot`), since lock and hide remake or hide the window;
+anywhere else on the plate still drags. The window is a bar's row taller:
+the bar sits above the words, below them when the strip is at the top, so a
+bottom strip's words stay where they were. The plate is at least 460 px wide
+so the bar fits a short song's band, and the mask takes the whole plate while
+it shows. On Windows the plate is painted under both words and bar, so the
+pixel hit-test does not lose the pointer between them. The right-click menu
+gained play/pause, previous and next. Icons `minus` and `lock` added to
+home_icons.
+
+Measured: offscreen renders against a dark and a light gradient, old against
+new (no rings; words read on both), and the bar's seven buttons each called
+the view's right command. Not verified: hover, clicks and drag on their real
+Windows desktop, and line changes at 240 Hz.
+
+## 2026-12-08 — background and glow settings; matching corners
+
+Two settings (Settings ▸ Playback ▸ Overlays, and the right-click menu):
+`home_strip_back` (`BACKS`: off, soft, solid — a dark plate behind the words
+at alpha 110 or 190, for when the strip sits over something light) and
+`home_strip_glow` (`GLOWS`: off, low, normal — times the sung glow's
+opacity; off skips the blur step). The glow is baked into the pictures, so
+changing it drops them like a size change does. With a background on and no
+hover the plate covers only the words' rows; on hover it grows over the
+bar's row. On Windows a background's pixels take clicks (it hit-tests by
+pixel), so the plate is not click-through there unless locked.
+
+Corners: the plate's radius was 15 px while the bar inside it was a full pill
+(17 px), set in 6 px at the sides and 4 at the top, so the curves did not
+share a centre. `inset()` is now one gap on every side and the plate's
+radius is the bar's plus that gap (also when it is the background alone).
+Offscreen renders: soft and solid over a light gradient, glow low and off,
+the hover bar's corners.
+
+## 2026-12-13: no words, no mouse
+
+With no lines on show (no lyrics, between songs, lyrics window fullscreen) the painted extent is empty, and `_fit_mask` used to return early: the strip kept its last mask, or none at all on first show, so the whole window caught clicks and drags. Now an empty extent masks the strip to a 1×1 px region (an empty `QRegion` would mean no mask), and `apply` fits the mask right after `show()`. Windows unchanged (hit-tests by pixels). Backup `desktop_strip.py.before-1213stripmask`. Shared code: send to Windows.

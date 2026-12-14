@@ -79,3 +79,7 @@ There are CLI flags too, and the presets carry them like the mesh rows.
   1–4 at 8 passes). It stays at 30/s.
 - The drawer tile keeps the default look: it is a preview of the mode, and
   its cache is keyed by the palette.
+
+## 2026-12-13: vignette switch
+
+`look()` takes `vignette` (a 5th item) and `render(..., vignette=)` leaves the corner darkening out when it is False (from PR #13). Backup: `kawarp.py.before-1213prs`.

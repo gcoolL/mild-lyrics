@@ -45,6 +45,19 @@ def from_editor() -> pathlib.Path:
     return _made(EDITOR)
 
 
+def in_cache(path) -> bool:
+    """Whether `path` lies in the cache (lyric_sources.cache_root). A lyric
+    there is a hand-off copy -- Mild Lyrics writes one to cache/editor/ when
+    it opens a song in the editor -- and not somewhere to save the work: the
+    cache can be cleared from Storage at any time."""
+    try:
+        import lyric_sources as LS
+        root = LS.cache_root().resolve()
+        return pathlib.Path(path).expanduser().resolve().is_relative_to(root)
+    except Exception:                                   # noqa: BLE001
+        return False
+
+
 def ensure() -> pathlib.Path:
     """Both rooms, made. Called when the editor opens, so that somebody who
     goes looking for the folder finds it before they have saved anything."""

@@ -1736,3 +1736,39 @@ before lo (or after hi) is now taken as a meant overlap: that bound is dropped
 and the tap snaps or stays on its own. In that stretch the stem holds lead,
 harmonies and the backing line at once; new syllables start under sounding
 voices and their marks score ~0.2, so taps there are left as tapped.
+
+## Offset: Match Spotify (2026-12-10)
+
+The Offset dialog has a third way to fill its box: **Match Spotify** lines the
+file the words were timed on up with Spotify's own analysis of the song it has
+loaded, and says how far Spotify's copy sits from it (`spotify_match`, notes in
+spotify_match.md). Same lane as Measure ("offset"); both buttons wait while
+either runs. `_spotify_said` puts the answer in a sentence: sure, an edit
+(where it fits), a speed difference, or not the same recording (no Use then).
+The box now reaches ±90 s (was ±30); Match Spotify looks ±60 s either way.
+
+## Offset: Warp (2026-12-11)
+
+With a speed difference, Match Spotify also offers "Warp to Spotify's speed"
+(ticked): OK then calls `ops.warp(rows, scale, box)` instead of `ops.shift`.
+Use fills the box with the warp's shift while ticked, the plain one while not;
+toggling swaps the box if it still holds the other answer. Measure and a new
+Match hide the box. Failure texts no longer end "?." (a reason ending in its
+own stop keeps it).
+
+## 2026-12-12: Save no longer writes into the cache
+
+Bug: "Time in editor" from Mild Lyrics (home_page.time_in_editor) writes the
+lyric to `<cache>/editor/<Artist - Title>.ttml` and starts the editor on that
+file. `open_lyric` kept it as `self.path`, so Ctrl+S wrote the work into the
+cache, which Storage can clear at any time.
+
+Fix: `open_lyric` and `take_doc` (crash recovery) keep `self.path = None` when
+`saves.in_cache(path)`. The lyric is still opened. The first Save then shows the
+dialog, at `_suggest()` = `lyrics/made/<Artist - Title>.ttml`. Files opened from
+anywhere else work as before. Backups: app.py.before-1212cachesave,
+mild-lyrics/saves.py.before-1212cachesave.
+
+## 2026-12-13: the transport clock is `Clock`, which never asks for a relayout
+
+The editor profile showed about 350 `Wrap._place` calls a second while playing. `clock_lbl.setText` at 30Hz made QLabel ask its layout to measure again, and the toolbar's Wrap packed 12 times for each change. `Clock(QLabel)` keeps a template as the text Qt knows: the time with every digit a 0, which is just as wide in the mono font. It draws the real time in `paintEvent` (`drawFrame` for the style sheet's box, then `drawItemText`). The template, and with it the measuring, changes only when the time gains or loses a digit. Measured: 0 packings over 1000 consecutive times. The clock is pixel-identical to the old QLabel in both looks and the same size (108 / 119 px). `refresh(relayout=False)` now calls `list.touch()` (see lineview.md). Backup: `app.py.before-1213relayout`. This is shared code, so it must go to Windows.

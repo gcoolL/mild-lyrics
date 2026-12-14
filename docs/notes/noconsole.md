@@ -29,3 +29,33 @@ Docstrings shortened in `noconsole.py` on 2026-10-25. The full text of each is k
 > what platform they are on. That is the whole point of it being here rather
 > than spelled out at each of the dozen call sites, which is how it was: one of
 > them had the flag, eleven did not.
+
+## 2026-12-08: ffmpeg, ffprobe and deno with no console (`noconsole.DETACH`)
+
+A console program started with CREATE_NO_WINDOW still gets a console, just an invisible one,
+hosted by its own conhost.exe: a second process per ffmpeg, and ~30 ms more per start (93.7
+vs 63.7 ms median over 45 runs from pythonw). `noconsole` now starts the programs in
+`DETACH` with DETACHED_PROCESS instead -- no console, no conhost -- deciding by the program's
+name, so `run`/`popen`/`hidden(args)` and `guard()`'s patched Popen all do it with no call
+site changed. Only programs that start no console programs themselves: a detached parent's
+console children each open a visible window, so yt-dlp (which runs ffmpeg) stays hidden.
+Checked from pythonw: ffmpeg and deno run and answer detached, with no conhost beside them;
+cmd /c ver still gets CREATE_NO_WINDOW; a caller's BELOW_NORMAL is kept.
+
+Same day: no busy cursor. CreateProcess shows the "working in background" cursor until the new
+process opens a window, or for seconds if it never does; each deno (yt-dlp's JavaScript) spun
+the cursor over the player. `hidden()` and `guard()` set STARTF_FORCEOFFFEEDBACK (0x80) on every
+child's STARTUPINFO.
+Still spun after that: multiprocessing (offload's workers; the visualiser's process, which ends
+after IDLE_STOP unasked and starts again when wanted) calls _winapi.CreateProcess itself with no
+STARTUPINFO. guard() now wraps _winapi.CreateProcess too: a start with none gets one carrying
+NO_FEEDBACK. Checked by spying under the wrapper: spawn 0x80 (was none, child ran and exited 0),
+ffmpeg/deno 0x181, plain subprocess 0x180.
+
+## 2026-12-12: `app_id` on Linux
+
+`app_id(name, display, desktop)`: on Linux `desktop` (the .desktop stem) becomes Qt's desktop
+file name -- the Wayland app_id -- before the QApplication is made, so the task manager shows
+the app's own entry, name and icon. The editor never set one and showed as a bare window;
+editor/app.py also sets it beside its application name. Checked with a KWin script: the
+editor's window now reports desktopFileName "ttml-editor", as the player's "mild-lyrics".

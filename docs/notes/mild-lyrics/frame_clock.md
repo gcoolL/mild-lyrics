@@ -151,3 +151,41 @@ Docstrings shortened in `mild-lyrics/frame_clock.py` on 2026-10-25. The full tex
 > every frame, 70 times a second, for a step that had moved
 > the playhead. What the step changed asked for its own
 > repaint, and that goes the ordinary way.
+
+## 2026-12-09 — `cap` may be a function
+
+The editor's frames can be capped, with a cap of their own while the song
+plays: settings "fps_cap" and "fps_cap_play" (editor/settings.py,
+`fps_caps`; Editor._frame_cap). `rate()` asks a callable `cap` before each
+frame, so it answers for the state at that frame; a number works as
+before. Only the editor makes a FrameClock, so the player is untouched.
+Backups `*.before-1209fpscap` (this file, editor/app.py, editor/settings.py).
+
+Why: with the GL-functions fix (gpu_canvas notes, same day) taps stopped
+waiting, but the editor still took ~1.5 cores while playing. At 240Hz a
+frame overran its 4.2ms and `_arm` ran the next one at once. Nothing changes
+by default ("screen", "same"); the cap is the person's call.
+
+Not done: a gap after an overrunning frame. A single late frame already
+causes no burst (more than a period late, `_due` restarts a period ahead),
+so a gap would only ever slow a clock that keeps overrunning, which a cap
+prevents. The person did not want a one-off hitch made worse.
+
+Checked offscreen, 240Hz faked: 240 steps a second uncapped, 120 and 60
+with a playing cap, 30 with an idle cap, each within 0.2s of the change.
+
+Measured in the real editor the same day: 240Hz screen, 1340x880 window,
+NF - FEAR playing muted, the player link off, 15s a phase (harness
+scratch run_editor_caps.py; events posted from another thread every
+10-30ms, timed to their handling, stand in for key presses):
+
+| playing cap | fps | GUI thread | process  | event wait p50/p90/max |
+|-------------|-----|------------|----------|------------------------|
+| screen      | 234 | 74%        | 1.44     | 2.2 / 4.9 / 9.3 ms     |
+| 120         | 120 | 47%        | 0.90     | 0.7 / 3.9 / 8.9 ms     |
+| 60          | 60  | 28%        | 0.57     | 0.2 / 2.4 / 11.1 ms    |
+| screen      | 235 | 71%        | 1.36     | 2.3 / 5.1 / 18.1 ms    |
+
+(paused: 30 fps, 0.09 cores.) No wait over 20ms in any phase: with the GL
+fix the cap is about CPU, not responsiveness. The step itself is ~0.1ms;
+the cost is the repaints it asks for.

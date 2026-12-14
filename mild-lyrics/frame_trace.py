@@ -12,6 +12,9 @@ import frame_clock as FCK
 
 PATH = os.environ.get("MILD_FRAME_TRACE", "")
 ON = bool(PATH)
+# MILD_FRAME_TRACE_FINISH=1: wait for the GPU after the lyrics (glFinish), so the "gpu" section
+# shows what the scene and lyrics cost it -- a test switch, it slows the frames down
+FINISH = ON and os.environ.get("MILD_FRAME_TRACE_FINISH", "") in ("1", "on", "yes")
 KEEP = 400_000          # about half an hour at 240 frames a second
 
 _rows: list = []
@@ -32,6 +35,19 @@ def sect(kind: str) -> None:
     passes with no CPU time is waiting -- on the GL driver, mostly."""
     if len(_rows) < KEEP:
         _rows.append((mono(), kind, time.thread_time()))
+
+
+_finish = None
+
+
+def finish() -> None:
+    """glFinish on the current context (for FINISH)."""
+    global _finish
+    if _finish is None:
+        import ctypes, sys
+        lib = ctypes.windll.opengl32 if sys.platform == "win32" else ctypes.CDLL("libGL.so.1")
+        _finish = lib.glFinish
+    _finish()
 
 
 def state(full: bool, w: int, h: int, gpu: bool, hz: float,

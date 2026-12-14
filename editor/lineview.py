@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import bisect
 import copy
+import time
 from dataclasses import dataclass, field
 
 from PyQt6.QtCore import QPointF, QRect, QRectF, Qt, pyqtSignal
@@ -16,7 +17,7 @@ from . import dashes, model as M, ops
 
 from . import gpu as GPU
 from . import theme as T
-import spicy_lyrics as SL  # noqa: E402  (on the path model.py sets up)
+import lyric_doc as SL  # noqa: E402  (on the path model.py sets up)
 
 def _inks() -> None:
     """The palette, re-read. Called at import and again whenever the
@@ -213,9 +214,19 @@ class LineList(QAbstractScrollArea):
             # thirty. Repainting every row on every frame anyway was the
             # largest part of each frame while the song played.
             key = (self.mode, self._live_at(t))
-            if key == getattr(self, "_live_key", None):
+            old = getattr(self, "_live_key", None)
+            if key == old:
                 return
             self._live_key = key
+            # Only the rows of the chips that stopped or started being sung
+            # look different: outside preview the playhead is drawn as that
+            # rim and nothing else (see _chip). Every visible row repainted on
+            # each change was ~13ms on a 240Hz screen, several times a second.
+            if old is not None and old[0] == key[0]:
+                rect = self._rows_rect({(x[0], x[1]) for x in old[1] + key[1]})
+                if not rect.isEmpty():
+                    self.viewport().update(rect)
+                return
         else:
             # In preview every frame moves the fill, but only through the
             # rows it is in: the rest look exactly as they did. Repainting
@@ -238,11 +249,15 @@ class LineList(QAbstractScrollArea):
         frame's worth -- a seek, a jump -- and everything should be redrawn."""
         if a is None or not 0.0 <= b - a < 0.5:
             return None
+        return self._rows_rect({(x[2], x[3]) for x in self._sounding(a, b)})
+
+    def _rows_rect(self, keys) -> QRect:
+        """The rows of these (line, voice) keys, as one viewport rect."""
         off = self.verticalScrollBar().value()
         W = self.viewport().width()
         out = QRect()
         rows = getattr(self, "_row_at", {})
-        for key in {(x[2], x[3]) for x in self._sounding(a, b)}:
+        for key in keys:
             r = rows.get(key)
             if r is not None:
                 out = out.united(QRect(0, int(r.top - off) - 6, W,
@@ -325,7 +340,7 @@ class LineList(QAbstractScrollArea):
         if anchor and want:
             self._anchor = min(want)
         self.selection_changed.emit()
-        self.viewport().update()
+        self.touch()
 
     def set_cursor(self, line: int, voice: int, syl: int, reveal: bool = True) -> None:
         g = self.doc.group(line, voice)
@@ -337,7 +352,57 @@ class LineList(QAbstractScrollArea):
         if reveal:
             self.reveal_cursor()
         self.cursor_changed.emit(line, voice, syl)
-        self.viewport().update()
+        self.touch()
+
+    def _look_state(self) -> tuple:
+        """Everything a row is drawn from besides its own line, the cursor,
+        the selection and the playhead: what touch() cannot follow row by
+        row, so any change in it repaints the lot."""
+        vp = self.viewport()
+        return (self.mode, id(self.doc), self._key, vp.width(), vp.height(),
+                self.verticalScrollBar().value(), T.LOOK, self.roman_show,
+                self.roman_detail, self.next_row, frozenset(self.finds),
+                self.found, repr(self.held), repr(self.held_at),
+                repr(self.synced), repr(self.noted), repr(self.picking),
+                self._lit_row, self._lit_at, frozenset(self._lit_set),
+                frozenset(self.word_sel), self._adding, repr(self._drag),
+                id(getattr(self, "editor", None)), getattr(self, "_edit_at", None),
+                id(getattr(self, "reditor", None)), getattr(self, "_redit_at", None))
+
+    def touch(self) -> None:
+        """Repaint what may look different since the last touch: the rows of
+        every line the document says changed, and of the cursor and the
+        selection before and after. Everything when that cannot be told --
+        another document, a change of shape, or any of _look_state.
+
+        A tap used to repaint every row, three times over (the edit, the
+        cursor moving on, the selection following it): ~13ms each on a 240Hz
+        screen, several taps a second."""
+        vp = self.viewport()
+        self._layout()                       # the rows' places, as painted
+        tracker = getattr(self, "_touch_changes", None)
+        if tracker is None:
+            tracker = self._touch_changes = M.Changes()
+        changed = tracker.lines(self.doc)
+        before = getattr(self, "_touched", None)
+        now = self._touched = (self._look_state(), self.cursor,
+                               frozenset(self.selection))
+        # And all of it at least once a second, should anything a row shows
+        # ever change without saying so: stale for a moment, not for good.
+        # (One mismatch in an offscreen check of 840 taps, not seen again.)
+        at = time.perf_counter()
+        if (changed is None or before is None or before[0] != now[0]
+                or at - getattr(self, "_touched_all", 0.0) > 1.0):
+            self._touched_all = at
+            vp.update()
+            return
+        keys = {(i, v) for i in changed if 0 <= i < len(self.doc.lines)
+                for v in range(1 + len(self.doc.lines[i].bg))}
+        keys |= {before[1][:2], now[1][:2]}
+        keys |= before[2] ^ now[2]
+        rect = self._rows_rect(keys)
+        if not rect.isEmpty():
+            vp.update(rect)
 
     def _metrics(self) -> dict:
         return {"gutter": T.px(GUTTER), "times": T.px(TIMES),

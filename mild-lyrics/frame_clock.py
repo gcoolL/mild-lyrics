@@ -85,10 +85,12 @@ class FrameClock(QObject):
     """Calls `step()` once per refresh while `busy()` says something moves.
 
     `window` is the top-level widget the frames are shown in. Read `now()`
-    inside a step for the time that step is for.
+    inside a step for the time that step is for. `cap` is the most frames a
+    second, 0 for the screen's rate, or a function asked it before each
+    frame (the editor's differs while the song plays).
     """
 
-    def __init__(self, window, step, busy=None, cap: float = 0.0) -> None:
+    def __init__(self, window, step, busy=None, cap=0.0) -> None:
         super().__init__(window)
         self.window = window
         self.step = step
@@ -170,7 +172,8 @@ class FrameClock(QObject):
     def rate(self) -> float:
         if not self._showing():
             return HIDDEN_HZ
-        full = min(self.hz, self.cap) if self.cap > 0 else self.hz
+        cap = self.cap() if callable(self.cap) else self.cap
+        full = min(self.hz, cap) if cap > 0 else self.hz
         if self.busy() or mono() - self._woke < WOKEN_FOR:
             return full
         return min(full, IDLE_HZ)

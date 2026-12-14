@@ -22,6 +22,19 @@ renderer (from `packages/core/src/lyric-player/dom/animation/{emphasize,float}/i
 and the solved spring `Spring` (from `packages/core/src/utils/spring.ts`,
 `packages/core/src/lyric-player/base/spring.ts` and `derivative.ts`).
 
+### spicetify-visualizer (NCS Visualizer)
+
+<https://github.com/Konsl/spicetify-visualizer>
+Copyright (c) Konsl and the spicetify-visualizer contributors.
+Licensed under the MIT License (see the repository's `LICENSE`).
+
+In `mild-lyrics/ncs_viz.py`, the `ncs` visualiser: the dot sheet displaced by
+fractal noise and held in a feathered sphere sized by loudness, its constants,
+and the glow taken as the max of the blurred and sharp dots (from
+`src/components/renderer/NCSVisualizer.tsx` and
+`src/shaders/ncs-visualizer/{particle,dot,blur,finalize}.ts`), redrawn with
+numpy rather than WebGL.
+
 ### Spicy Lyrics
 
 <https://github.com/Spikerko/spicy-lyrics>
@@ -32,6 +45,11 @@ In `mild-lyrics/renderers.py`, the `Spicy` renderer: a port of
 `src/utils/Lyrics/Animator/Lyrics/LyricsAnimator.ts`, its DOM applyer,
 `Emphasize.ts`, `IsLetterCapable.ts`, `Shared.ts`, `ScrollToActiveLine.ts`,
 `LyricsVirtualizer.ts` and the CSS in `src/css/Lyrics/Mixed.css`.
+
+The port is unofficial: Mild Lyrics is not made or endorsed by Spicy
+Lyrics. Its lyrics come from the Spicy Lyrics API, under the API's own
+terms (<https://developers.spicylyrics.org/terms>), which this license
+does not cover.
 
 ### spr
 
@@ -101,6 +119,23 @@ of Feather (MIT). All other copyright (c) for Lucide are held by Lucide
 Contributors 2022. Licensed under the ISC License (text below).
 
 In `mild-lyrics/home_icons.py`, the icon outlines the home page draws.
+
+
+## Data
+
+### MIT KEMAR HRTF measurements
+
+<https://sound.media.mit.edu/resources/KEMAR.html>
+Copyright 1994 MIT Media Laboratory. Bill Gardner and Keith Martin, "HRTF
+Measurements of a KEMAR Dummy-Head Microphone", MIT Media Lab Perceptual
+Computing Technical Report #280, 1994. Provided free with no restrictions on
+use, provided the authors are cited.
+
+`mild-lyrics/hrtf/kemar-crossfeed-48k.wav` is derived from two of its "normal
+pinna" head-related impulse responses (azimuth 30 degrees at 0 elevation, near
+and far ear): the far ear's response relative to the near one's (interaural
+delay and head shadow), at half strength, equalized and resampled to 48 kHz, for
+the "spatial" headphone sound in `gapless_player.py`.
 
 
 ## MIT License

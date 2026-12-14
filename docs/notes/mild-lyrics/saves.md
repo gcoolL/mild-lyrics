@@ -32,3 +32,10 @@ Docstrings shortened in `mild-lyrics/saves.py` on 2026-10-25. The full text of e
 >
 > The player's room can be moved from Settings ▸ Storage; the editor's cannot,
 > because where timed work goes is decided with Save as when it is saved.
+
+## 2026-12-12: in_cache
+
+`in_cache(path)`: whether a path lies under `lyric_sources.cache_root()`. The
+editor uses it so that a lyric opened from the cache is never kept as the file
+Save writes to (see docs/notes/editor/app.md, same date). Any error counts as
+"not in the cache", so a path that cannot be resolved behaves as before.

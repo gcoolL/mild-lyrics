@@ -51,3 +51,28 @@ Now, when Mild Lyrics plays a chosen upload whose length is off Apple's `card_ms
 Measured on that video: album 0–160.6s at +4.14s (intro), 160.8–223.7s at +19.98s (a 15.8s silence).
 
 Hand offsets on moved lyrics are kept under `#<upload>~moved`. One typed against the unmoved lyrics would otherwise be added on top of the map.
+
+## 2026-12-08 — a video's subtitles as the lyrics, word by word
+
+Setting: Player ▸ YouTube subtitles (`yt_subs`, `--yt-subs`, on by default). A YouTube video with no lyrics shows its own subtitles instead.
+
+**Which videos.**
+- Mild Lyrics' own player: the upload it plays (`meta["upload"]`, else `meta["yt"]`), once the lyric walk comes back empty.
+- A browser (Any media player): `watchable()` in lyrics_gui — a YouTube address when the player gives one (MPRIS), else any browser (Windows and macOS sessions give no address). The id comes from the address, or from `find_video`: one `ytsearch6` on title + channel, taking a result whose title is ≥0.85 alike and whose length (±3s) or channel matches. Kept per session in `_FOUND`.
+- Something that is not a song (longer than Longest song, say) used to be dropped by `SessionTransport._worth`. With `subs_videos` it is now held like an unvetted song (`pending["video"]`), and `vet_pending` asks only for its subtitles. Found, it is let through (`allow`) with them as `vet_body`, the same way a lyric answer lets a held song through.
+- A held song whose lyric walk misses also gets a subtitle ask (`vet_answer`).
+
+**The document.** `subtitles_doc` builds a `Syllable` document (`_source: "youtube"`):
+- Uploaded subtitles first (a person typed them). Each word takes the time of the same word the recogniser heard in that stretch (`difflib` over `tokens`); words between are spread by letters. Last word runs to the subtitle's end.
+- No uploaded track: the automatic captions alone, each word timed by its own `tOffsetMs`. Chunks split at a 1.5s pause; a chunk of one or two words just after a short line joins it.
+- Cues cached in `youtube-captions/<id>.subs.json` for a week (`subtitle_cues`); links come from `LINKS`, or from `video_links` (the music video's `MV.stream` lookup, so shared).
+
+Real lyrics win: `on_subs_ready` never replaces lyrics already up, and a later lyric answer replaces subtitles. `yt_retime` skips subtitle documents.
+
+Measured: Never Gonna Give You Up (`dQw4w9WgXcQ`) found by title/channel/length, 60 lines from the uploaded track, words timed from the automatic captions.
+
+## 2026-12-13: subtitles found while held were lost
+
+Seen in follow.log: a Firefox video (`7mytXbDeNFk`) had two held tids; both got subtitles at 16:25:03–04. Each `on_subs_ready` set the single `vet_body` slot, so the second overwrote the first. When the first tid came on screen, `vet_body` did not match, the lyric walk missed, and `want_subs` returned early because `_subs_asked[tid]` was already `inf`. Result: no subtitles, and no further ask.
+
+Fix (lyrics_gui.py, backup `.before-1213subskeep`): `_subs_docs` keeps the last 16 found documents by tid. `want_subs` shows a kept one instead of returning, and the tid-change step shows a kept one when `vet_body` belongs to another tid. Shared code: send to Windows.

@@ -11,7 +11,7 @@ from PyQt6.QtGui import (QBrush, QColor, QImage, QLinearGradient, QPainter,
                          QPainterPath, QPen, QPixmap)
 
 import renderers as RD
-from renderers import Spicy, _bezier, _rtl, blit, mono
+from renderers import Spicy, _bezier, _rtl, blit, blit_faded, mono
 
 # CSS's named curves, and the scroll's cubic-bezier(0.86, 0, 0.2, 1).
 EASE = _bezier(0.25, 0.1, 0.25, 1.0)
@@ -197,6 +197,13 @@ class Braccato(Spicy):
         self._em_now = 48.0
         super().__init__(view)
 
+    def rest(self) -> None:
+        super().rest()
+        self._stills.clear()
+        self._still_bytes = 0
+        self._notes.clear()
+        self._warmed.clear()        # warmed into the word pictures just dropped
+
     def _reset(self) -> None:
         super()._reset()
         self.top = None             # the column's scrollTop, content px
@@ -211,6 +218,9 @@ class Braccato(Spicy):
         self._notes: dict = {}
         self._boxes = []
         self._scales: dict = {}
+        self._box_divs = None       # (lines, n, divs, gaps), see boxes
+        self._warmed: dict = {}     # line -> its rows when _warm was done
+        self._box_key = None
 
     # ------------------------------------------------------------- the type
     def em(self, width: float) -> float:
@@ -334,30 +344,30 @@ class Braccato(Spicy):
     # ------------------------------------------------------------ the boxes
     def boxes(self, lays, H: float):
         """The column's line divs, laid out: main lines with their background
-        vocals, the gaps, the credits; y from the content's top."""
+        vocals, the gaps, the credits; y from the content's top. Kept between
+        frames: the divs and their times for the lines, their places for what
+        they hang on (heights, size, spacing, the gaps' room). Built afresh
+        every frame they cost ~0.6 ms of a 4 ms frame at 240 Hz."""
         v = self.v
         lines = v.lines
         em = self._em_now
         pad = self.PAD * em * self.knob("line_spacing", 1.0)
-        out = []
-        for i, ln in enumerate(lines):
-            if ln.get("background") and out and out[-1].kind == "line":
-                out[-1].members.append(i)
-                continue
-            kind = ("credits" if ln.get("credits") else
-                    "dots" if ln.get("dots") else "line")
-            out.append(_Box([i], kind))
-        for b in out:
-            ss = [lines[i].get("start") for i in b.members
-                  if lines[i].get("start") is not None]
-            es = [lines[i].get("end") for i in b.members
-                  if lines[i].get("end") is not None]
-            if ss and b.kind != "credits":
-                b.t = min(ss)
-                b.d = max(0.0, (max(es) if es else b.t) - b.t)
+        pos = getattr(self, "_pos", 0.0)
+        ratio = self.knob("focus_height", self.SCROLL_RATIO)
+        held = self._box_divs
+        # The list itself is held, so an equal id is the same list; lines are
+        # built afresh on any change (build_lines), never retimed in place.
+        if held is None or held[0] is not lines or held[1] != len(lines):
+            held = self._box_divs = (lines, len(lines), *self._divs(lines))
+        out, dots = held[2], held[3]
+        key = (em, pad, H, ratio,
+               tuple(v.gap_open(b.members[0], pos) for b in dots),
+               tuple(lay[2] for lay in lays))
+        if key == self._box_key:
+            return out
+        self._box_key = key
         first_h = None
         y = 0.0
-        pos = getattr(self, "_pos", 0.0)
         for b in out:
             room = v.gap_open(b.members[0], pos) if b.kind == "dots" else 1.0
             tops, yy = [], pad * room
@@ -376,12 +386,33 @@ class Braccato(Spicy):
         lead = max(0.0, H * ratio - (first_h or 0.0) / 2)
         for b in out:
             b.y += lead
+        self._content = y + lead
+        return out
+
+    def _divs(self, lines):
+        """boxes' divs for `lines`, timed, and the gaps among them: (divs,
+        gaps)."""
+        out = []
+        for i, ln in enumerate(lines):
+            if ln.get("background") and out and out[-1].kind == "line":
+                out[-1].members.append(i)
+                continue
+            kind = ("credits" if ln.get("credits") else
+                    "dots" if ln.get("dots") else "line")
+            out.append(_Box([i], kind))
+        for b in out:
+            ss = [lines[i].get("start") for i in b.members
+                  if lines[i].get("start") is not None]
+            es = [lines[i].get("end") for i in b.members
+                  if lines[i].get("end") is not None]
+            if ss and b.kind != "credits":
+                b.t = min(ss)
+                b.d = max(0.0, (max(es) if es else b.t) - b.t)
         timed = [b for b in out if b.t is not None]
         for k, b in enumerate(timed):
             nxt = timed[k + 1].t if k + 1 < len(timed) else math.inf
             b.end = max(nxt, b.t + b.d + self.LINE_GRACE)
-        self._content = y + lead
-        return out
+        return out, [b for b in out if b.kind == "dots"]
 
     def line_scale(self, i: int) -> float:
         return self._scales.get(i, 1.0)
@@ -404,13 +435,32 @@ class Braccato(Spicy):
 
     # ------------------------------------------------------------ the scroll
     def _focused(self, boxes, st: float):
+        # Overlapping lines scroll at "next start": a line still sung lets go
+        # of the column once the next one begins, as the stack does.
+        at_start = self.knob("scroll_when", "") == "next start"
         timed = [b for b in boxes if b.t is not None and b.kind != "credits"]
         out = []
         for k, b in enumerate(timed):
             nxt = timed[k + 1].t if k + 1 < len(timed) else math.inf
-            if st >= b.t - self.EARLY_SCROLL and (st < nxt or st < b.t + b.d):
+            if st >= b.t - self.EARLY_SCROLL and (
+                    st < nxt or (not at_start and st < b.t + b.d)):
                 out.append(b)
         return out
+
+    def _aimed(self, boxes, followed):
+        """The boxes the column aims at: `followed`, or the one holding the
+        neighbour line Off by one picked instead (view.troll_aim)."""
+        aim = getattr(self.v, "troll_aim", None)
+        if aim is None or self.knob("off_by_one", 0.0) <= 0:
+            return followed
+        i = followed[-1].members[0]
+        j = aim(i)
+        if j == i:
+            return followed
+        for b in boxes:
+            if j in b.members:
+                return [b]
+        return followed
 
     def _target(self, boxes, followed, st: float, H: float) -> float:
         """scrollViewport.computeActiveLinesScrollTop, with no insets."""
@@ -477,7 +527,8 @@ class Braccato(Spicy):
     def _scroll(self, boxes, pos: float, playing: bool, H: float, now: float):
         """autoScroll.scrollToFocusedLines on Braccato's clock; returns the
         lead box's index or None."""
-        st = pos + self.SCROLL_AHEAD
+        # Scroll ahead; the Braccato preset gives Braccato's own 0.5s.
+        st = pos + float(self.knob("scroll_lead", self.SCROLL_AHEAD) or 0.0)
         last, self.last_pos = self.last_pos, pos
         jumped = last is not None and (abs(pos - last) > self.DRASTIC
                                        or (not playing and pos != last))
@@ -497,14 +548,19 @@ class Braccato(Spicy):
         lead_i = boxes.index(lead)
         fresh = any(b.t is not None and st >= b.t
                     and b.members[0] not in self.committed for b in focused)
+        aimed = self._aimed(boxes, followed)
+        if (self.knob("off_by_one", 0.0) > 0
+                and aimed[0].members[0] != getattr(self, "_aimed_at", None)):
+            fresh = True        # a re-roll (or back) is a move of its own
+        self._aimed_at = aimed[0].members[0]
         if self.top is None:
-            self.top = self._target(boxes, followed, st, H)
+            self.top = self._target(boxes, aimed, st, H)
             self.committed = tuple(b.members[0] for b in followed)
             return lead_i
         if not (jumped or fresh or was_user):
             return lead_i
         self.committed = tuple(b.members[0] for b in followed)
-        to = self._target(boxes, followed, st, H)
+        to = self._target(boxes, aimed, st, H)
         if abs(to - self.top) > self.DEADBAND:
             self._start_scroll(boxes, lead_i, self.top, to, H, now,
                                not (jumped or was_user))
@@ -532,8 +588,9 @@ class Braccato(Spicy):
             self.user_top = self.user_want
 
     def animating(self) -> bool:
-        return bool(self.anims) or (self.user_want is not None
-                                    and self.user_top != self.user_want)
+        return (bool(self.anims) or self.hunt_moving()
+                or (self.user_want is not None
+                    and self.user_top != self.user_want))
 
     # ------------------------------------------------------------ the paint
     def paint(self, p, x0: float, width: float, H: int) -> None:
@@ -557,7 +614,8 @@ class Braccato(Spicy):
         lw = self._lay_width(width)
         lays = self.lays_all(lw, len(lines))
         boxes = self._boxes = self.boxes(lays, H)
-        geom = (int(width), int(H))
+        # Current line position too: a change re-aims now, not at the next line
+        geom = (int(width), int(H), self.knob("focus_height", self.SCROLL_RATIO))
         if geom != getattr(self, "_geom", geom):
             self.top, self.anims = None, {}
         self._geom = geom
@@ -566,32 +624,67 @@ class Braccato(Spicy):
         self._hand_at = now
         v.focus_idx = boxes[lead].members[0] if lead is not None else -1
         top = self.user_top if self.user_top is not None else (self.top or 0.0)
+        # Lost scrolling: the column looks away and back (Renderer.hunt_shift).
+        ratio = self.knob("focus_height", self.SCROLL_RATIO)
+        hunt = self.hunt_shift(top + H * ratio, -H * 0.25,
+                               max(H * 0.25, self._content - H * 0.30), H)
+        top += hunt
         ox = x0 + self.SIDE_PAD * self._em_now
         last_end = max((b.t + b.d for b in boxes if b.t is not None), default=None)
         rects = []
         self._scales = {}
+        # Nearby lines shown and Depth blur count lines (not gaps or credits)
+        # from the lead box, as Spicy counts them; neither while the column
+        # is held by hand or hunting, when every line is being read.
+        rank, r_ = [], -1
+        for b in boxes:
+            if b.kind == "line":
+                r_ += 1
+            rank.append(max(0, r_))
+        reading = lead is None or self.user_top is not None or hunt != 0.0
+        band = int(self.knob("focus", 0) or 0)
+        depth = 0.0 if reading else RD._blur(v)
+        flying = self.knob("float_up", 0.0) > 0
+        self._blur_left = self.BLUR_BUILDS
         for j, b in enumerate(boxes):
             gy = b.y - top + self._glide(j, now)
             for n, i in enumerate(b.members):
                 y0 = gy + (b.tops[n] if n else 0.0)
                 y1 = gy + (b.tops[n + 1] if n + 1 < len(b.members) else b.h)
                 rects.append((i, y0 + v.scroll, y1 - y0, x0, x0 + width))
-            if gy > H + 40 or gy + b.h < -40:
-                continue
             if b.kind == "credits":
                 i = b.members[0]
                 rows, fm = lays[i][0], lays[i][1]
+                cy = self.pin_credits(gy + b.tops[0], lays[i][2], fm, H)
+                if cy > H + 40 or cy + lays[i][2] < -40:
+                    continue
                 lit = last_end is not None and pos + self.SCROLL_AHEAD >= last_end
-                self._paint_credits(p, rows, fm, x0, gy + b.tops[0], width,
+                self._paint_credits(p, rows, fm, x0, cy, width,
                                     lines[i].get("credit_links") or (),
                                     self.CREDITS_LIT if lit else self.CREDITS_DIM)
                 continue
+            if gy > H + 40 or gy + b.h < -40:
+                continue
+            live = (b.kind == "line" and b.t is not None and pos >= b.t
+                    and pos < b.end + self.FADE_OUT)
+            dist = abs(rank[j] - rank[lead]) if lead is not None else 0
+            dim = 1.0
+            if band and not reading and not live and b.kind == "line":
+                if dist > band + 1:
+                    continue
+                if dist == band + 1:
+                    dim = 0.35
+            if (flying and b.kind == "line" and not live and b.t is not None
+                    and pos >= b.end):
+                continue            # Float away: its words have flown
             sc = self.box_scale(b, pos)
             for i in b.members:
                 self._scales[i] = sc
             align = v.line_align(lines[b.members[0]])
             orx = {"left": x0, "right": x0 + width}.get(align, x0 + width / 2)
             p.save()
+            if dim != 1.0:
+                p.setOpacity(p.opacity() * dim)
             p.translate(orx, gy + b.h / 2)
             p.scale(sc, sc)
             p.translate(-orx, -(gy + b.h / 2))
@@ -599,16 +692,50 @@ class Braccato(Spicy):
                 self._paint_note(p, b, lines[b.members[0]], x0, width,
                                  gy + b.tops[0], pos)
             else:
-                live = (b.t is not None and pos >= b.t
-                        and pos < b.end + self.FADE_OUT)
+                blur = min(self.BLUR_STEP * dist, self.BLUR_MAX) * depth
                 for n, i in enumerate(b.members):
                     ty = gy + b.tops[n]
                     if live:
                         self._live_line(p, i, lines[i], lays[i], ox, ty, pos, b)
                     else:
-                        self._still_line(p, i, lines[i], lays[i], ox, ty, width)
+                        self._still_line(p, i, lines[i], lays[i], ox, ty, width,
+                                         blur)
             p.restore()
         v.line_rects = rects
+        self._warm(boxes, lays, pos, ox)
+
+    WARM_AHEAD = 1.5                # s before a line starts
+    WARM_PER_FRAME = 3
+
+    def _warm(self, boxes, lays, pos: float, ox: float) -> None:
+        """Draw the resting words of the lines about to start into the word
+        cache, a few a frame. A line at rest is one picture; the frame it
+        starts, every word of it became a picture of its own at once (a
+        texture each on the GPU canvas), 10-20 in one frame, a hitch on
+        every line change (2026-12-10)."""
+        left = self.WARM_PER_FRAME
+        dpr = self.v.devicePixelRatioF() or 1.0
+        lines = self.v.lines
+        for b in boxes:
+            if b.t is None or b.kind != "line" or b.t <= pos:
+                continue
+            if b.t - pos > self.WARM_AHEAD:
+                return
+            for i in b.members:
+                lay = lays[i]
+                if self._warmed.get(i) is lay[0]:
+                    continue
+                alpha = (self.BG_INACTIVE if lines[i].get("background")
+                         else self.INACTIVE)
+                colour = QColor(255, 255, 255, round(255 * alpha))
+                parts, _groups = self.parts_of(i, lay)
+                for part in parts:
+                    if self.warm_word(lay[5], colour, ox + part.x, part.core,
+                                      lay[1], dpr):
+                        left -= 1
+                        if left <= 0:
+                            return
+                self._warmed[i] = lay[0]    # this layout of it, all asked
 
     def _static(self, p, x0: float, width: float, H: int) -> None:
         """Unsynced lyrics: every line in the active colour, scrolled by hand."""
@@ -625,6 +752,8 @@ class Braccato(Spicy):
             h = lay[2] + 2 * pad
             y = top0 + off
             rects.append((i, v.anchor() + off, h, x0, x0 + width))
+            if ln.get("credits"):
+                y = self.pin_credits(y + pad, lay[2], lay[1], H) - pad
             if -40 < y + h and y < H + 40:
                 if ln.get("credits"):
                     self._paint_credits(p, lay[0], lay[1], x0, y + pad, width,
@@ -677,8 +806,12 @@ class Braccato(Spicy):
         self._roman_rows(p, ln, lay, ox, top)
         p.restore()
 
-    def _still_line(self, p, i, ln, lay, ox, top, width) -> None:
-        """A line not playing, drawn from a kept picture."""
+    BLUR_BUILDS = 3     # blurred still pictures made a frame; see _blurred
+    _blur_left = BLUR_BUILDS
+
+    def _still_line(self, p, i, ln, lay, ox, top, width, blur=0.0) -> None:
+        """A line not playing, drawn from a kept picture; `blur` px of Depth
+        blur, through a kept blurred copy of it."""
         alpha = self.BG_INACTIVE if ln.get("background") else self.INACTIVE
         dpr = self.v.devicePixelRatioF() or 1.0
         m = math.ceil(lay[1].height() * 0.5)
@@ -707,7 +840,40 @@ class Braccato(Spicy):
                 self._still_bytes -= old[2].width() * old[2].height() * 4
         else:
             self._stills.move_to_end(key)
+        lvl = round(blur * 4) / 4
+        if lvl >= 0.3:
+            pm = self._blurred(key, pm, lvl, dpr)
         blit(p, QPointF(ox - m, top - m), pm)
+
+    def _blurred(self, key, pm, lvl: float, dpr: float):
+        """`pm` blurred `lvl` px (Spicy's _gauss), kept beside it. A line
+        change moves every line a level at once, so only BLUR_BUILDS are made
+        a frame; the rest show the nearest level already made, or sharp."""
+        bkey = key + ("blur", lvl)
+        src = pm.cacheKey()
+        hit = self._stills.get(bkey)
+        if hit is not None and hit[0] == src:
+            self._stills.move_to_end(bkey)
+            return hit[2]
+        if self._blur_left <= 0:
+            best = None
+            for k2, got in self._stills.items():
+                if (len(k2) == len(bkey) and k2[:-1] == bkey[:-1]
+                        and got[0] == src and (best is None or abs(k2[-1] - lvl)
+                                              < abs(best[0] - lvl))):
+                    best = (k2[-1], got[2])
+            return best[1] if best is not None else pm
+        self._blur_left -= 1
+        out = QPixmap.fromImage(RD._gauss(pm.toImage(), lvl * dpr))
+        out.setDevicePixelRatio(dpr)
+        if hit is not None:
+            self._still_bytes -= hit[2].width() * hit[2].height() * 4
+        self._stills[bkey] = (src, None, out)
+        self._still_bytes += out.width() * out.height() * 4
+        while self._still_bytes > self.PIX_BUDGET // 2 and len(self._stills) > 1:
+            _k, old = self._stills.popitem(last=False)
+            self._still_bytes -= old[2].width() * old[2].height() * 4
+        return out
 
     # ----------------------------------------------------------- live lines
     def _live_line(self, p, i, ln, lay, ox, top, pos, box) -> None:
@@ -730,7 +896,12 @@ class Braccato(Spicy):
             bx = ox + part.x
             cy = self._row_mid(lay, top, part.row)
             shift, sx = (self.wobble_at(g, pos) if moving else (0.0, 1.0))
+            fl = self._flight(part.s, part.e, pos, fm)
+            if fl is not None and (fl[1] <= 0.01 or abs(fl[2]) < 0.002):
+                continue                    # Float away: flown
             p.save()
+            if fl is not None:
+                self._flown(p, fl, bx + part.w / 2, cy)
             if sx != 1.0 or shift:
                 gc = ox + (g.x0 + g.x1) / 2
                 p.translate(gc + shift * em, 0.0)
@@ -746,19 +917,21 @@ class Braccato(Spicy):
             if part.letters:
                 looks = [self.wave_at(part, k, pos) if (moving and part.s is not None)
                          else (0.0, 1.0) for k in range(len(part.letters))]
+            even = self._even(looks)
             p.setPen(base_pen)
-            if part.letters:
+            if part.letters and even is None:
                 for (ch, lx, lw, *_r), (up, sc) in zip(part.letters, looks):
                     self.lifted_word(p, QPointF(bx + lx, base), ch, up * em, fm,
                                      sc, bx + lx + lw / 2, cy)
             else:
-                self.lifted_word(p, QPointF(bx, base), part.core, 0.0, fm)
+                self.lifted_word(p, QPointF(bx, base), part.core,
+                                 (even or 0.0) * em, fm)
             if lit > 0.004 and gone is None:
                 self._word_glow(p, part, ln, font, fm, bx, base, pos, lit,
                                 line_synced, a, b, looks, em)
             if lit > 0.004:
                 self._highlight(p, part, fm, bx, base, cy, a, b, sung, lit,
-                                looks, em)
+                                looks, em, even)
             p.restore()
         self._lit_ruby(p, lay, ox, top, pos, sung, alpha)
         self._roman(p, ln, lay, ox, top)
@@ -767,14 +940,34 @@ class Braccato(Spicy):
     def _row_mid(self, lay, top: float, row: int) -> float:
         return top + self._row_top(lay, row) + lay[7] / 2
 
+    @staticmethod
+    def _even(looks):
+        """The one lift (ems) every letter has, none of them scaled, or None:
+        then the word is drawn whole, one picture where it was one a letter
+        (a word's letters sit at its own shaped offsets, so they land where
+        the whole word's glyphs do). Every word but the few mid-wave is."""
+        if not looks:
+            return None
+        up0 = looks[0][0]
+        for up, sc in looks:
+            if abs(sc - 1.0) > 1e-9 or abs(up - up0) > 1e-9:
+                return None
+        return up0
+
     def _highlight(self, p, part, fm, bx, base, cy, a, b, sung, lit, looks,
-                   em) -> None:
+                   em, even=None) -> None:
         """The highlight span over the word: sung colour behind the sweep."""
         was = p.opacity()
         p.setOpacity(was * lit)
         solid = QColor(sung)
         if part.letters:
             n = len(part.letters)
+            if even is not None and all((a * n - k) * lt[2] >= lt[2] + 2.0
+                                        for k, lt in enumerate(part.letters)):
+                p.setPen(solid)
+                self.lifted_word(p, QPointF(bx, base), part.core, even * em, fm)
+                p.setOpacity(was)
+                return
             for k, ((ch, lx, lw, *_r), (up, sc)) in enumerate(zip(part.letters, looks)):
                 xa, xb = (a * n - k) * lw, (b * n - k) * lw + 1.0
                 if xb <= 0.0:
@@ -785,8 +978,11 @@ class Braccato(Spicy):
                     self.lifted_word(p, at, ch, up * em, fm, sc,
                                      bx + lx + lw / 2, cy)
                     continue
-                self._put(p, at, ch, fm, sc, up * em, bx + lx + lw / 2, cy,
-                          self._edge(bx + lx + xa, bx + lx + xb, sung))
+                # The kept sung picture faded across the edge in strips, not
+                # a gradient-filled copy made every frame (blit_faded).
+                p.setPen(solid)
+                self.lifted_word(p, at, ch, up * em, fm, sc, bx + lx + lw / 2,
+                                 cy, fade=(bx + lx + xa, bx + lx + xb))
         else:
             rtl = _rtl(part.core)
             w = part.w
@@ -799,8 +995,8 @@ class Braccato(Spicy):
                 p.setPen(solid)
                 self.lifted_word(p, at, part.core, 0.0, fm)
             elif (xb > bx) if not rtl else (xb < bx + w):
-                self._put(p, at, part.core, fm, 1.0, 0.0, bx, cy,
-                          self._edge(xa, xb, sung))
+                p.setPen(solid)
+                self.lifted_word(p, at, part.core, 0.0, fm, fade=(xa, xb))
         p.setOpacity(was)
 
     @staticmethod
@@ -861,11 +1057,16 @@ class Braccato(Spicy):
             if share <= 0.01:
                 continue
             pm, pad = self._halo(txt, font, step)
-            if cut is not None:
-                pm = self._lit_part(pm, at.x() - pad, *cut)
+            # The tint is kept against the halo; the cut to the lit part is
+            # drawn, never made (once a new picture a frame, which the tint
+            # then missed every time).
             pm = self._glow_in(pm, ln)
             p.setOpacity(was * alpha * share)
-            blit(p, QPointF(at.x() - pad, at.y() - fm.ascent() - pad - lift), pm)
+            to = QPointF(at.x() - pad, at.y() - fm.ascent() - pad - lift)
+            if cut is None:
+                blit(p, to, pm)
+            else:
+                blit_faded(p, to, pm, *cut)     # the lit part, no copy
         p.setOpacity(was)
 
     def _lit_ruby(self, p, lay, ox, top, pos, sung, alpha) -> None:

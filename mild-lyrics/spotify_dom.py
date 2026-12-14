@@ -32,6 +32,7 @@ import argparse
 import base64
 import json
 import os
+import re
 import socket
 import struct
 import threading
@@ -239,7 +240,38 @@ class CDP:
                     self._post(mid, exc=ConnectionError("connection dropped"))
 
 
+_EARLY: dict = {}          # port -> look_early's probe, for the first _listening to take
+
+
+def look_early(port: int) -> None:
+    """Probe the port on a thread now, while the app is still importing: with Spotify closed
+    the probe waits out its whole 0.25s timeout, and the window's build asked it on the GUI
+    thread (make_transport). The first _listening(port) takes this answer (2026-12-05)."""
+    if port in _EARLY:
+        return
+    box: dict = {"done": None, "up": False}
+
+    def run() -> None:
+        box["up"] = _probe(port)
+        box["done"] = time.monotonic()
+
+    box["thread"] = threading.Thread(target=run, name="port-early", daemon=True)
+    _EARLY[port] = box
+    box["thread"].start()
+
+
 def _listening(port: int) -> bool:
+    """Whether anything takes a connection on the port; look_early's answer the first time,
+    when it is fresh (Spotify started in between waits for watch_port, as it would anyway)."""
+    box = _EARLY.pop(port, None)
+    if box is not None:
+        box["thread"].join(0.3)
+        if box["done"] is not None and time.monotonic() - box["done"] < 3.0:
+            return box["up"]
+    return _probe(port)
+
+
+def _probe(port: int) -> bool:
     """Whether anything takes a connection on the port. Windows takes ~2s to report a closed
     loopback port (it retries the SYN); a listener answers in well under a millisecond."""
     try:
@@ -336,6 +368,87 @@ JS_NOW_PLAYING = """
 def js_query(selector: str, prop: str) -> str:
     sel = json.dumps(selector)
     return f"[...document.querySelectorAll({sel})].map(e => e.{prop})"
+
+
+# --------------------------------------------------------------------------
+# --------------------------------------------------------------------------
+JS_WHERE = """(() => {
+  const P = Spicetify && Spicetify.Player;
+  if (!P) return null;
+  const it = (P.data || {}).item || (P.data || {}).track || {};
+  return {uri: it.uri || "",
+          pos: (P.getProgress ? P.getProgress() : 0) / 1000,
+          playing: P.isPlaying ? !!P.isPlaying() : false};
+})()"""
+
+
+def current_track_id(cdp=None) -> str | None:
+    """The playing track's id, preferring the caller's open `cdp` connection,
+    else the session bus (Linux)."""
+    if cdp is not None:
+        try:
+            got = cdp.evaluate(JS_WHERE) or {}
+            m = re.search(r"([A-Za-z0-9]{22})", str(got.get("uri") or ""))
+            if m:
+                return m.group(1)
+        except Exception:
+            pass
+    try:
+        import dbus
+    except ImportError:
+        return None
+    try:
+        obj = dbus.SessionBus().get_object(
+            "org.mpris.MediaPlayer2.spotify", "/org/mpris/MediaPlayer2"
+        )
+        meta = dbus.Interface(obj, "org.freedesktop.DBus.Properties").Get(
+            "org.mpris.MediaPlayer2.Player", "Metadata"
+        )
+        m = re.search(r"([A-Za-z0-9]{22})", str(meta.get("mpris:trackid", "")))
+        return m.group(1) if m else None
+    except Exception:
+        return None
+
+
+# --------------------------------------------------------------------------
+# --------------------------------------------------------------------------
+_PROPS = None
+
+
+def player_state(cdp=None) -> tuple[str | None, float, str]:
+    """(track_id, position_seconds, status). Position advances 1.0s/s while playing.
+
+    Off the page where a connection is to hand -- see current_track_id for why
+    that is both the portable route and the better one -- and off the session
+    bus otherwise.
+    """
+    global _PROPS
+    if cdp is not None:
+        try:
+            got = cdp.evaluate(JS_WHERE) or {}
+            m = re.search(r"([A-Za-z0-9]{22})", str(got.get("uri") or ""))
+            return ((m.group(1) if m else None), float(got.get("pos") or 0.0),
+                    "Playing" if got.get("playing") else "Paused")
+        except Exception:
+            return None, 0.0, "Error"
+    try:
+        import dbus
+    except ImportError:
+        return None, 0.0, "NoDBus"
+    try:
+        if _PROPS is None:
+            obj = dbus.SessionBus().get_object(
+                "org.mpris.MediaPlayer2.spotify", "/org/mpris/MediaPlayer2"
+            )
+            _PROPS = dbus.Interface(obj, "org.freedesktop.DBus.Properties")
+        meta = _PROPS.Get("org.mpris.MediaPlayer2.Player", "Metadata")
+        pos = float(_PROPS.Get("org.mpris.MediaPlayer2.Player", "Position")) / 1e6
+        status = str(_PROPS.Get("org.mpris.MediaPlayer2.Player", "PlaybackStatus"))
+        m = re.search(r"([A-Za-z0-9]{22})", str(meta.get("mpris:trackid", "")))
+        return (m.group(1) if m else None), pos, status
+    except Exception:
+        _PROPS = None
+        return None, 0.0, "Error"
 
 
 # --------------------------------------------------------------------------

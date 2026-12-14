@@ -82,3 +82,16 @@ Docstrings shortened in `mild-lyrics/discord_presence.py` on 2026-10-25. The ful
 > held behind a line's gap it reached the profile seconds late. A line
 > shorter than GAP can be passed over: what goes is always the newest, never
 > a queue of stale ones.
+
+## 2026-12-08 — Only Mild Lyrics & Spotify
+
+Setting `discord_only` (Card ▸ "Only Mild Lyrics & Spotify", off by default). On, `activity()` returns None unless `state["ours"]`, which `LyricsView.discord_ours` sets for Mild Lyrics' own player (also a radio station or a Mild Connect device) and for Spotify (`io.app` containing "spotify"). Browsers, other music apps and plugin players get no card. The preview says which player was left out. The setting is part of the song key `discord_tick` sends, so switching it takes the card down at once.
+
+## 2026-12-10: covers found under older matching rules are asked again
+
+`Covers(memo, find, fetch_text, run, ua, rules)`. Each lookup stores `"rules"` in discord.json.
+A cover with a `source` and older rules (`_stale`) passes `want`'s `on_host` check, and `_one`
+calls `find(..., old=source)` again (the old one is kept unless it was another cut's). The same source keeps the GIF on the host. Another source (or "") is noted
+with `on_host` False and a new GIF is made. `find` returning None ("could not ask") raises, so
+the job is noted `failed_at` and tried again 10 minutes later. It no longer becomes a
+30-day miss. Why: Illusion's Creepy Nuts remix cover, in lyrics_gui.md under the same date.

@@ -105,6 +105,47 @@ def charge() -> float:
     return read()[3]
 
 
+_throttle_said: list = []
+
+
+def throttle(allow: bool) -> bool:
+    """Windows: whether the system may slow this process down to save power
+    (EcoQoS, Task Manager's "Efficiency mode": lower clocks, E-cores on a
+    hybrid CPU). Off while not saving power, so the frames' thread is not
+    parked on an efficiency core mid-song; back to Windows' own judgement
+    while saving. True where the call was made and taken; a no-op elsewhere
+    and on Windows before 10 1709."""
+    if os.name != "nt":
+        return False
+    if _throttle_said[-1:] == [allow]:
+        return True
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class State(ctypes.Structure):
+            _fields_ = [("Version", wintypes.ULONG),
+                        ("ControlMask", wintypes.ULONG),
+                        ("StateMask", wintypes.ULONG)]
+
+        speed = 0x1                         # PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+        # Control the bit with the bit clear: never throttled. No control at
+        # all: Windows decides, as for any other process.
+        st = State(1, 0 if allow else speed, 0)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        k32.SetProcessInformation.argtypes = (wintypes.HANDLE, ctypes.c_int,
+                                              ctypes.c_void_p, wintypes.DWORD)
+        k32.SetProcessInformation.restype = wintypes.BOOL
+        ok = bool(k32.SetProcessInformation(k32.GetCurrentProcess(), 4,  # ProcessPowerThrottling
+                                            ctypes.byref(st), ctypes.sizeof(st)))
+    except Exception:                                   # noqa: BLE001
+        ok = False
+    if ok:
+        _throttle_said[:] = [allow]
+    return ok
+
+
 def low_power(below: float = 100.0) -> bool:
     """On battery at or under `below` percent, or the system asked to save
     power."""

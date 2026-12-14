@@ -26,6 +26,15 @@ TIMEOUT = 15.0
 UA = "mild-lyrics-updater"
 
 
+def _plain_exe() -> pathlib.Path:
+    """This interpreter, or for one named for Task Manager (procname.py) the venv's pythonw.exe."""
+    try:
+        import procname
+        return pathlib.Path(procname.plain())
+    except Exception:                                       # noqa: BLE001
+        return pathlib.Path(sys.executable)
+
+
 def parse(tag: str) -> tuple:
     """"v1.0.4" -> (1, 0, 4). Anything unreadable sorts as oldest.
 
@@ -154,7 +163,7 @@ def ensure_dependencies(say=lambda _m: None) -> bool | None:
     setup = ROOT / "mild-setup.py"
     if not setup.is_file() or sys.prefix == sys.base_prefix:
         return None
-    python = pathlib.Path(sys.executable)
+    python = _plain_exe()
     if os.name == "nt" and python.name.lower() == "pythonw.exe":
         python = python.with_name("python.exe")
     say("checking dependencies…")

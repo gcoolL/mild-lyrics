@@ -2,11 +2,13 @@
 the song or 4 minutes. Notes: docs/notes/mild-lyrics/lastfm.md."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import pathlib
 import queue
+import socket
 import threading
 import time
 import urllib.error
@@ -39,6 +41,7 @@ TOO_OLD = 14 * 86400      # Last.fm ignores scrobbles older than this
 POLL_MS = 4000            # asking whether the browser sign-in was allowed
 POLL_FOR = 300.0          # seconds of asking before giving up
 BACK_OFF = (60, 300, 900, 3600)
+OFFLINE_RETRY = 30        # seconds: no connection, asked again this soon (the queue waits on disk)
 TRANSIENT = {8, 11, 16, 29}   # try again later; anything else is final
 NOT_YET = 14              # auth.getSession: the token isn't allowed yet
 BAD_SESSION = 9
@@ -56,9 +59,17 @@ def sign(params: dict) -> str:
 
 
 class Failed(Exception):
-    def __init__(self, code: int, text: str) -> None:
+    def __init__(self, code: int, text: str, offline: bool = False) -> None:
         super().__init__(text)
         self.code = code
+        self.offline = offline      # no connection at all: Last.fm was never reached
+
+
+def _offline(exc: BaseException) -> bool:
+    """Whether a failed call never got off this machine (no name lookup, no route), not a refusal."""
+    why = getattr(exc, "reason", exc)
+    return isinstance(why, (socket.gaierror, ConnectionRefusedError)) or (
+        isinstance(why, OSError) and why.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN))
 
 
 def call(method: str, params: dict | None = None, signed: bool = True,
@@ -80,6 +91,8 @@ def call(method: str, params: dict | None = None, signed: bool = True,
         except (ValueError, OSError):
             raise Failed(0 if exc.code >= 500 else -exc.code, f"HTTP {exc.code}") from None
     except (OSError, ValueError) as exc:
+        if _offline(exc):
+            raise Failed(0, "offline", offline=True) from None
         raise Failed(0, str(exc)) from None
     if isinstance(got, dict) and got.get("error"):
         raise Failed(int(got["error"]), str(got.get("message") or ""))
@@ -326,6 +339,10 @@ class Scrobbler(QObject):
             try:
                 self._call("track.scrobble", p, post=True)
             except Failed as exc:
+                if exc.offline:         # waits on disk; asked again soon, not on a back-off grown while offline
+                    self._retry_at = time.time() + OFFLINE_RETRY
+                    self.note = f"{len(self.waiting)} waiting: offline"
+                    return
                 if exc.code == 0 or exc.code in TRANSIENT:
                     self._retry_at = time.time() + BACK_OFF[min(self._tries, len(BACK_OFF) - 1)]
                     self._tries += 1

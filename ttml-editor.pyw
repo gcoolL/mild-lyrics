@@ -12,8 +12,17 @@ sys.path[:0] = [str(p) for p in (_HERE / "mild-lyrics", _HERE)
                 if str(p) not in sys.path]
 
 if __name__ == "__main__":
+    import noconsole
+    noconsole.guard()
+    import supervise
     import usevenv
-    usevenv.hop(__file__)
+    usevenv.hop(__file__, "editor-watchdog" if supervise.wanted(sys.argv[1:]) else "editor")
+    if supervise.wanted(sys.argv[1:]):
+        # The parent: runs this script again as the editor, and again after a crash.
+        raise SystemExit(supervise.run(__file__, "TTML Editor"))
+    supervise.child_init()
+    noconsole.app_id("MildLyrics.TTMLEditor", "TTML Editor", "ttml-editor")
+    noconsole.no_dialogs()
     try:
         from editor.app import main
     except SystemExit:

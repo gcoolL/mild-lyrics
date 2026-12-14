@@ -35,23 +35,45 @@ LOSSLESS = frozenset({".wav", ".flac", ".aif", ".aiff", ".w64", ".wv", ".ape"})
 LOSSLESS_GAP = 0.030    # Qt's position leads lossy sound by this much more
 
 
+def is_lossless(path) -> bool:
+    import os
+    ext = os.path.splitext(str(path or "").split("?", 1)[0])[1].lower()
+    return ext in LOSSLESS
+
+
 def for_source(path, d: float) -> float:
     """The delay to take off for this file: Qt reads lossless files ~30 ms
     later than lossy ones (2026-11-26, docs/notes/mild-lyrics/out_delay.md)."""
-    import os
-    ext = os.path.splitext(str(path or "").split("?", 1)[0])[1].lower()
-    return max(0.0, d - LOSSLESS_GAP) if ext in LOSSLESS else d
+    return max(0.0, d - LOSSLESS_GAP) if is_lossless(path) else d
+
+
+def lossy_lead(path, rate: float = 1.0) -> float:
+    """Song seconds QMediaPlayer reads a lossy file ahead of the same audio as
+    a lossless one, at `rate`: about LOSSLESS_GAP / rate (measured 2026-12-10
+    on Windows: 29-36 ms at 1x, 41-46 at 0.69x, 58 at 0.5x). Applies however
+    little `delay()` is, so it also holds where auto reads 0 (Windows)."""
+    if mode == "off" or is_lossless(path):
+        return 0.0
+    return LOSSLESS_GAP / max(0.1, float(rate))
 
 
 STRETCH_WINDOW = 0.12   # Qt's Signalsmith Stretch presetDefault block, seconds
+# On Windows the whole chain, recorded from the speakers (2026-12-10), holds
+# back less than that formula by this much times (1 - rate): 17 ms at 0.8x,
+# 26 at 0.69x, 42 at 0.5x, with clicks and with sustained tones alike. Cause
+# not pinned down (an output buffer counted in song seconds would do it).
+# Linux keeps the formula: it was confirmed by ear there and not re-measured.
+STRETCH_SLACK = 0.084 if sys.platform == "win32" else 0.0
 
 
 def stretch(rate: float, compensated: bool = True) -> float:
     """Song seconds Qt's time-stretcher (pitch compensation, any rate but 1)
-    holds back and Qt does not count: half a window in, half a window out."""
+    holds back and Qt does not count: half a window in, half a window out,
+    less STRETCH_SLACK * (1 - rate)."""
     if mode == "off" or not compensated or abs(rate - 1.0) < 1e-3:
         return 0.0
-    return STRETCH_WINDOW / 2.0 * (1.0 + rate)
+    return max(0.0, STRETCH_WINDOW / 2.0 * (1.0 + rate)
+               - STRETCH_SLACK * (1.0 - rate))
 
 
 def said() -> str:

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import colorsys
 import hashlib
+import math
 import pathlib
 import os
 import re
@@ -34,7 +35,10 @@ import stream_source as SS
 import credits as CR
 import radio as RDO
 import overlay_page as OP
+import fx_control as FX
 from home_pages import NO_DIRS, Pages, credit_names
+import sound_page as SP
+from sound_page import SoundPage
 
 W_ = QFont.Weight
 NET_POLL = 10.0       # s between connection checks while offline
@@ -53,6 +57,7 @@ DEFAULTS = {
     "home_shelf_made": True, "home_shelf_soon": True, "home_shelf_recent": True, "home_shelf_charts": True,
     "home_shelf_then": True, "home_shelf_faded": True,
     "home_shelf_wbw": True, "home_credits": True, "home_prefer_wbw": True, "home_drop_skips": True,
+    "home_motion": True,
     "home_unplayed": True, "home_look": 30, "home_mode": "history",
     "home_local_dirs": "", "home_identify": False, "home_onboarded": False, "home_key_told": False,
     "home_hidden": "", "home_recent_q": "", "home_mini_top": True,
@@ -66,6 +71,7 @@ DEFAULTS = {
     "home_seek_wave": True,             # the seek bar as the song's waveform (seek_wave), for songs on disk
     "home_guests": "ask",               # listen along: off, ask or add a listener's suggested song
     "home_fade": "off", "home_gapless": False,     # LocalPlayer.fade_s / .gapless
+    "home_space": "off",                # LocalPlayer.space: headphone sound (gapless_player.SPACES)
     "home_sing": False, "home_sing_vocal": 0,      # sing: the vocal turned down to this percent
     "home_overlay": False,              # overlay_page: the sung line as a local web page
     "home_overlay_look": "window", "home_overlay_lines": "line + next", "home_overlay_at": "bottom",
@@ -73,11 +79,13 @@ DEFAULTS = {
     "home_pitch_ease": "normal",        # pitch_score.EASE: how near the note counts as on it
     "home_strip": False, "home_strip_size": "medium", "home_strip_at": "bottom",    # desktop_strip
     "home_strip_xy": "", "home_strip_lock": False,  # where it was dragged to; clicks pass through it all
+    "home_strip_back": "off", "home_strip_glow": "normal",     # desktop_strip.BACKS, .GLOWS
     "home_mini_box": "",                # "x,y,w,h": where the mini player was last moved and sized to
 }
 KEEP = HS.SIZES
 COVERS = ("single", "album")
 FADES = ["off", "smart", "2 s", "4 s", "6 s", "8 s", "12 s"]
+SPACES = ["off", "crossfeed", "spatial"]     # gapless_player.SPACES, not imported at start
 PLAY_IN = ["auto", "Spotify", "Mild Lyrics"]
 OFFLINE = ["auto", "on", "off"]
 MAIN_PLAYERS = ["Spotify", "Mild Lyrics", "Another player"]   # which banner the home page may show
@@ -89,10 +97,12 @@ TOP_NAV = [("home", "Home", "home"), ("queue", "Queue", "queue"), ("charts", "Ch
 LIB_NAV = [("recent", "Recently played", "clock"), ("songs", "Songs", "music"),
            ("artists", "Artists", "user"), ("albums", "Albums", "disc"),
            ("playlists", "Playlists", "list"), ("lyrics", "Saved lyrics", "mic"),
-           ("local", "On this computer", "folder"), ("stats", "Your stats", "pie")]
+           ("local", "On this computer", "folder"), ("stats", "Your stats", "pie"),
+           ("sound", "Sound", "eq")]
 # The sidebar's buttons that can be hidden (Home stays), and the playlists under them: home_side_<key>.
 SIDE_KEYS = [k for k, _l, _i in TOP_NAV + LIB_NAV if k != "home"] + ["playlists_list"]
 DEFAULTS.update({f"home_side_{k}": True for k in SIDE_KEYS})
+DEFAULTS.update(FX.DEFAULTS)            # the Stereo Enhancer's (fx_control)
 KIND_LABEL = {"w": "Word-by-word", "l": "Line", "r": "Romanised", "n": "No lyrics"}
 
 
@@ -106,6 +116,8 @@ def clean(values: dict) -> dict:
                 v = bool(v)
             elif isinstance(d, int):
                 v = max(7, min(90, int(v))) if k == "home_look" else int(v)
+            elif isinstance(d, (dict, list)):   # the Stereo Enhancer's settings, rules and songs
+                v = type(d)(v) if isinstance(v, type(d)) else type(d)(d)
             else:
                 v = str(v if v is not None else d)
         except (TypeError, ValueError):
@@ -131,6 +143,10 @@ def clean(values: dict) -> dict:
         out["home_strip_size"] = "medium"
     if out["home_strip_at"] not in DS.PLACES:
         out["home_strip_at"] = "bottom"
+    if out["home_strip_back"] not in DS.BACKS:
+        out["home_strip_back"] = "off"
+    if out["home_strip_glow"] not in DS.GLOWS:
+        out["home_strip_glow"] = "normal"
     if DS.parse_xy(out["home_strip_xy"]) is None:
         out["home_strip_xy"] = ""
     for k, ok in (("home_overlay_look", OP.LOOKS), ("home_overlay_lines", OP.LINES),
@@ -182,7 +198,7 @@ def fmt_ms(ms: float) -> str:
     return f"{s // 60}:{s % 60:02d}" if s else ""
 
 
-class Home(Pages):
+class Home(Pages, SoundPage):
     """State, chrome and input for the home page; pages come from Pages."""
 
     def __init__(self, v) -> None:
@@ -193,6 +209,13 @@ class Home(Pages):
         self.dz_q = SS.Deezer()
         self.ups = SS.Deezer()          # upcoming releases: 2-6s first asks, kept off the pages' readers
         self.yt = SS.YouTube(v.clean_video)
+        # Parts of a page that scroll on their own (a shelf sideways, the song page's lyrics and
+        # sources down): (key, box, most it scrolls, "x" or "y"), made again each paint.
+        self.scrollers: list[tuple] = []
+        self.scroll_off: dict[str, float] = {}
+        self.scroll_at: dict[str, float] = {}       # when each was last scrolled by hand (monotonic)
+        self.mouse_pos = None
+        self._under = None                          # the scroller the pointer is over, by key
         self.links = PLK.Links(v.clean_video, lambda: self.online and self.play_in() == "spotify")
         self.pending_link: str | None = None
         for src in (self.spot, self.spot_q, self.dz, self.dz_q, self.ups, self.yt, self.links):
@@ -211,9 +234,16 @@ class Home(Pages):
         self.faces = SS.Faces(v.cache_dir() / "home" / "artist-faces.json")
         SS.UPCOMING_FILE = v.cache_dir() / "home" / "upcoming.json"
         self.faces.done.connect(v.update)
+        self.ties = SS.Links(v.cache_dir() / "home" / "artist-links.json")     # search's Connected row
+        self.ties.done.connect(v.update)
+        self.lyr_q = SS.LyricSearch()                   # Apple Music's search by lyrics
+        self.lyr_q.done.connect(v.update)
         self.kinds = HD.Kinds(v.sources_dir(), v.cache_dir() / "kinds.json", v.quality_of)
         self.stations = RDO.Favourites(None if v.args.no_persist else v.config_dir() / "stations.json")
         self.credits_kept = CR.Kept(None if v.args.no_persist else v.cache_dir() / "home" / "credits.json")
+        import cover_motion as CM
+        self.motion = CM.CoverMotion(self)          # an album's moving cover (apple_album "motion")
+        self._tints: dict = {}                      # cover url -> its own colour (art_tint)
         self.kinds.done.connect(v.update)
         QTimer.singleShot(8000, self.kinds.scan)
         v.fetcher.ahead_ready.connect(lambda *_: self.kinds.scan())    # fetch-ahead wrote a record
@@ -231,6 +261,7 @@ class Home(Pages):
         self.player.changed.connect(v.ahead_soon)
         self._mended = None
         self.player.changed.connect(self.mend_saved)
+        self.fx = FX.Fx(v, self.player)             # the Stereo Enhancer's settings, to the player
         self.player.resolver = self.resolver
         self.resolver.log = self.player._note       # "resolve" rows: how long each step took
         self.player.store = HS.Store(v.cache_dir() / "heard")
@@ -262,6 +293,8 @@ class Home(Pages):
         self.loud.done.connect(self._smooth_soon.start)
         self.player.cover = lambda: self.v.home_cover
         self.player.level = lambda t: self.loud.get(t) if self.v.home_level else None
+        self.measured = None                    # smart_fade.Edges of files' loudness: made when first needed
+        self.player.measure = self.measure_loudness
         self.player.can_blend = lambda: not self.v.listen.binds()   # a room has one clock
         self.set_blend()
         self.player.ran_out.connect(self.autoplay_ran_out)
@@ -269,6 +302,7 @@ class Home(Pages):
         self.auto_want = False
         self.auto_resume = False
         self.auto_rebuild = False               # two skips: autoplay's run is replaced once new picks land
+        self.auto_redo = False                  # a run made in a hurry, sources still out: made again once they land
         self.auto_anchor = ""                   # the song autoplay follows: skips below count while it leads
         self.skipped_artists: dict[str, int] = {}
         self.auto_skips = 0                     # autoplay's songs skipped in a row
@@ -291,6 +325,7 @@ class Home(Pages):
         self._here: tuple = (None, 0, {})   # (lib.tracks, its length, (title, artist) -> track)
         self.src_show: dict = {}        # song -> (source, label) its page shows, to compare
         self._song_shown: list = []     # the lines the Song page shows (a click's index is into these)
+        self._song_spicy = False        # whether they came through the Spicy Lyrics API
         self._seek_when = None          # (song, seconds, give up at): seek once it plays
         self.player.shuffle = bool(v.home_shuffle)
         self.player.repeat = v.home_repeat
@@ -321,6 +356,13 @@ class Home(Pages):
         self.mini = False
         self.mini_win = None
         self.mhits: list[tuple] = []
+        self.mini_y = 0.0                           # the mini player's lyric column: scrolled this far down
+        self.mini_goal = 0.0                        # ...gliding to here
+        self.mini_hold = 0.0                        # until when a hand scroll holds the column
+        self.mini_act: dict = {}                    # id(line) -> 0..1, how much it is the sung line
+        self._mini_t = 0.0                          # last frame, for frame-rate-free easing
+        self._mini_doc = None                       # (lyric, width) the column was laid out for
+        self._mini_h: dict = {}                     # measured line heights
         self._mini_was = None
         self.drops: list[tuple] = []
         self.u = 1.0
@@ -529,6 +571,8 @@ class Home(Pages):
     def on_got(self, key: str, val) -> None:
         if self.pending_link is not None and key == "search:" + self.pending_link:
             self.played_link(val)
+        if self._single_wait and key.startswith("album:"):
+            self.single_landed(key, val)
         if key.startswith(("radio:", "search:", "artist:", "top:", "related:")) and self.auto_want:
             QTimer.singleShot(0, self.autoplay_fill)
         if key.startswith(("radio:", "search:", "artist:", "top:", "related:")) \
@@ -834,12 +878,17 @@ class Home(Pages):
         Follows the anchor (the last song chosen by hand) and autoplay's songs heard since it,
         never skipped ones; candidates from auto_candidates, ranked by autoplay.pick. Waits while
         an ask is on its way so the sources fuse; when_online waits for a connection. On a rebuild
-        (auto_rebuild) the old run stays until new picks replace it, and stays if none come."""
+        (auto_rebuild) the old run stays until new picks replace it, and stays if none come. A run made
+        at once (the queue ran out) while a source was still out is made again when it lands (auto_redo)."""
         pl = self.player
         if not self.v.home_autoplay or not pl.queue or self.v.listen.role == "hear" or self.offline:
             self.auto_want = False              # (listening along: the sharer picks every song)
             return
         urgent = pl.ended or pl.wants_next
+        if self.auto_redo and not urgent:
+            # the hurried run went without the lists still out (Deezer's, which tells a small artist:
+            # "We Own the Night" then played YouTube's padding, Dua Lipa; 2026-12-05): made again with them
+            self.auto_rebuild = True
         queued = len(pl.queue) - pl.idx - 1
         hand = [t for t in pl.queue[pl.idx + 1:] if _kept(t)]
         ahead = len(hand) if self.auto_rebuild else queued
@@ -866,6 +915,8 @@ class Home(Pages):
         if waiting and not urgent:
             self.auto_want = True                   # the rest lands within seconds: fuse them all
             return
+        redo = self.auto_redo
+        self.auto_redo = bool(waiting and urgent)   # going now, without what is still out
         if not cands:
             self.auto_want = waiting
             if self.auto_rebuild and queued > ahead:
@@ -876,7 +927,7 @@ class Home(Pages):
             elif not waiting and queued == 0:
                 self.say("Autoplay found no songs like this one")
             return
-        self.auto_want = False
+        self.auto_want = self.auto_redo             # a hurried run: the lists still out call again when they land
         self._net_tries = 0
         banned = self.banned_keys()
         tops = self.log.top_artists(int(self.v.home_look or 30), 20)
@@ -895,6 +946,7 @@ class Home(Pages):
         for t in got:
             by[t.get("_src", "")] = by.get(t.get("_src", ""), 0) + 1
         self._auto_note("autoplay-fill", anchor=akey, rebuild=bool(self.auto_rebuild), ahead=ahead,
+                        hurried=self.auto_redo, redo=redo,
                         got=len(got), by=by, lists=self._auto_lists, spare=self._auto_spare,
                         tally={k: v for k, v in self.src_tally.items() if any(v)})
         if self.auto_rebuild:
@@ -1011,7 +1063,9 @@ class Home(Pages):
         Each song carries `_hop`: 1 from the first seed's lists, 2 from a later seed's, and `_src`:
         the list it came from. Skips of a list's songs past those heard through halve its weight
         (AP.SRC_HALF) and leave it out at AP.SRC_OUT: the skips say which radio was off. Left-out
-        lists come back as spares only when the rest cannot fill a run, so skipping never ends it."""
+        lists come back as spares only when the rest cannot fill a run, so skipping never ends it.
+        For a small artist (AP.SMALL_FANS) YouTube's rows outside its circle (AP.circle) sink to AP.FAR_W
+        and its related artists' top songs always join: its radio was others' hits (So Good, 2026-12-05)."""
         if seeds is None:
             anchor, heard = self.auto_seeds()
             seeds = [anchor] + heard if anchor else []
@@ -1029,7 +1083,25 @@ class Home(Pages):
                     state["waiting"] = True
             return got
 
+        # A small anchor artist's circle (AP.SMALL_FANS): its YouTube radios' rows by anyone else go
+        # in a list of their own at AP.FAR_W, so songs like it lead and the padding comes last.
+        near, a0 = None, None
+        if seeds:
+            a0, wait, fail = self.dz_artist_of(seeds[0])
+            state["waiting"] |= wait
+            state["failed"] |= fail
+            if a0 is not None and 0 < (a0.get("fans") or 0) < AP.SMALL_FANS:     # 0: not counted (a credit)
+                u0 = a0["uri"]
+                r0 = need(self.dz, "radio:" + u0, lambda: self.dz.radio(u0))
+                g0 = self.dz.get("artist:" + u0) or need(self.dz, "related:" + u0, lambda: self.dz.related(u0))
+                if r0 is not None and g0 is not None:
+                    near = AP.circle(a0.get("name", ""), r0.get("tracks") or [], g0.get("related") or [])
+
         def add(tracks: list, w: float, name: str, leave: str = "", hop: int = 1) -> int | None:
+            if near is not None and name.startswith("yt:") and not name.endswith("~far"):
+                far = [x for x in tracks if AP.artist_of(x) not in near]
+                tracks = [x for x in tracks if AP.artist_of(x) in near]
+                add(far, w * AP.FAR_W, name + "~far", leave, hop)
             net = AP.src_net(self.src_tally, name)
             w *= AP.SRC_HALF ** net
             self._auto_lists[name] = 0.0 if net >= AP.SRC_OUT else round(w, 3)
@@ -1061,15 +1133,13 @@ class Home(Pages):
                 if got is not None:
                     add(got.get("tracks") or [], w, "sp:" + sid, "spotify:track:" + sid, 1 + (n > 0))
         if seeds:
-            a, wait, fail = self.dz_artist_of(seeds[0])
-            state["waiting"] |= wait
-            state["failed"] |= fail
+            a = a0
             if a is not None:
                 uri = a["uri"]
                 r = need(self.dz, "radio:" + uri, lambda: self.dz.radio(uri))
                 if r is not None:
                     add(r.get("tracks") or [], 0.5, "dz:" + uri)
-                    if own is not None and AP.stray(lists[own], r.get("tracks") or []):
+                    if near is None and own is not None and AP.stray(lists[own], r.get("tracks") or []):
                         weights[own] = min(weights[own], AP.STRAY_W)    # its music video's radio stands in
                         self._auto_lists[names[own]] = round(weights[own], 3)
                         a0 = seeds[0]
@@ -1080,14 +1150,15 @@ class Home(Pages):
                             got = need(self.yt, "radio:youtube:" + mvid, lambda: self.yt.radio(mvid))
                             if got is not None:
                                 add(got.get("tracks") or [], 1.0, "yt:" + mvid)
-                if len(AP.fuse(lists)) < AP.AHEAD and not state["waiting"]:
-                    # one ask each for the related list and their top songs, not a whole artist page
+                if (near is not None or len(AP.fuse(lists)) < AP.AHEAD) and not state["waiting"]:
+                    # one ask each for the related list and their top songs, not a whole artist page;
+                    # a small artist's always: its circle is what its radios lack (2026-12-05)
                     ag = self.dz.get("artist:" + uri) or need(self.dz, "related:" + uri, lambda: self.dz.related(uri))
                     for ra in ((ag or {}).get("related") or [])[:6]:
                         ru = ra["uri"]
                         rg = self.dz.get("artist:" + ru) or need(self.dz, "top:" + ru, lambda: self.dz.top(ru))
                         if rg is not None:
-                            add((rg.get("tracks") or [])[:4], 0.25, "dz-top:" + ru)
+                            add((rg.get("tracks") or [])[:4], 0.5 if near is not None else 0.25, "dz-top:" + ru)
         out = AP.fuse(lists, weights, drop=drop, names=names)
         if spare and len(out) < AP.AHEAD and not state["waiting"]:
             # every list soured: their songs not yet played carry on after the live ones (2026-11-29)
@@ -1361,7 +1432,7 @@ class Home(Pages):
             if not item["tracks"]:
                 self.say(f"Nothing on {item.get('name', 'it')} is out yet")
                 return
-        if self.player.active or self.play_in() == "mild" or (item.get("uri") or "").startswith("deezer:"):
+        if self.player.active or self.play_in() == "mild" or (item.get("uri") or "").startswith(("deezer:", "genre:")):
             rows = item.get("tracks") or [item]
             if self.likeable(item) or item.get("tracks"):
                 self.player.enqueue([self.stream_of(r) for r in rows], next_)
@@ -1585,6 +1656,13 @@ class Home(Pages):
                 self.go(k, item)
         elif k == "song":
             self.go("song", item)
+        elif k == "web":                    # a sync maker's page (the song page's credit)
+            if str(item.get("url") or "").startswith("https://"):
+                from PyQt6.QtCore import QUrl
+                from PyQt6.QtGui import QDesktopServices
+                QDesktopServices.openUrl(QUrl(item["url"]))
+        elif k == "genre":                  # an album's genre, or a search's genre card: its page
+            self.go("genre", {"kind": "genre", "uri": item.get("uri", ""), "name": item.get("name", "")})
         else:
             self.play(item)
 
@@ -1731,8 +1809,8 @@ class Home(Pages):
         else:
             cmd += ["--source", "local", "--fetch"]
         try:
-            subprocess.Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            noconsole.popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception as e:                              # noqa: BLE001
             self.say(f"Could not start the TTML Editor: {str(e)[:80]}")
             return
@@ -1813,8 +1891,8 @@ class Home(Pages):
 
     def wrap(self, p: QPainter, x: float, y: float, w: float, s: str, px: float,
              weight=W_.Medium, colour: QColor = INK, rows: int = 3, lh: float = 1.35,
-             align=Qt.AlignmentFlag.AlignLeft) -> float:
-        """Word-wrapped text from (x, y); returns the height used."""
+             align=Qt.AlignmentFlag.AlignLeft, draw: bool = True) -> float:
+        """Word-wrapped text from (x, y); returns the height used (`draw` False: only measured)."""
         fm = self.fm(px, weight)
         words, lines, cur = (s or "").split(), [], ""
         for wd in words:
@@ -1830,7 +1908,7 @@ class Home(Pages):
             lines = lines[:rows]
             lines[-1] = fm.elidedText(lines[-1] + " …", Qt.TextElideMode.ElideRight, w)
         h = fm.height() * lh
-        for i, ln in enumerate(lines):
+        for i, ln in enumerate(lines if draw else ()):
             self.text(p, QRectF(x, y + i * h, w, h), ln, px, weight, colour, align)
         return h * len(lines)
 
@@ -1857,6 +1935,30 @@ class Home(Pages):
             c = pal[0]
             return shade(c, 0.42, 0.45), shade(c, 0.83, 0.55)
         return QColor(RED), QColor(PINK)
+
+    def art_tint(self, url: str, bg: str = "") -> tuple[QColor, QColor]:
+        """(button fill, light tint) from this cover's own colours, as accent() makes them from the
+        playing song's: Apple's `bg` when it gave one, else the cover's main colour, read once it
+        has come; accent() until then."""
+        key = (url, bg)
+        got = self._tints.get(key)
+        if got is not None:
+            return got
+        c = None
+        pm = self.v.thumb(url, 64) if url else None
+        if pm is not None and not pm.isNull():
+            from lyrics_gui import palette_of
+            pal = palette_of(pm.toImage(), 1)
+            c = pal[0] if pal else None
+        if c is None and bg:
+            c = QColor(bg)
+            if c.isValid() and c.lightnessF() < 0.12:      # a black or near-black cover: no colour to lend
+                c = None
+        if c is None:
+            return self.accent()
+        got = (shade(c, 0.42, 0.45), shade(c, 0.83, 0.55))
+        self._tints[key] = got
+        return got
 
     def placeholder(self, name: str) -> QColor:
         h = int(hashlib.sha1((name or "?").encode()).hexdigest()[:6], 16)
@@ -1974,6 +2076,7 @@ class Home(Pages):
         L = self.lay(W, H)
         self.hits = []
         self.drops = []
+        self.scrollers = []
         self.paint_ground(p, W, H)
         c = self.content
         p.save()
@@ -1996,6 +2099,7 @@ class Home(Pages):
             self.paint_ctx(p, L)
         if self.drag and self.drag.get("live"):
             self.paint_drag(p)
+        self.paint_tip(p)
         self.paint_note(p, L)
         if self.ob_step is not None:
             self.paint_onboarding(p, L)
@@ -2249,8 +2353,26 @@ class Home(Pages):
             self.v.toast(f"Playing on {away}: no Sing")
         p.set_sing(bool(self.v.home_sing), int(self.v.home_sing_vocal))
 
+    def measure_loudness(self, f: str):
+        """A file's loudness in dB measured from the file (smart_fade.loudness), for Even out
+        volume where Deezer has none for the song; None while it is read, when it cannot be
+        (no ffmpeg), or with the setting off. Read once per file on a worker, kept on disk."""
+        if not self.v.home_level or not f or self.measured is False:
+            return None
+        if self.measured is None:
+            import shutil
+            import smart_fade as SF
+            if not shutil.which("ffmpeg"):
+                self.measured = False
+                return None
+            self.measured = SF.Edges(None if self.v.args.no_persist
+                                     else self.v.cache_dir() / "home" / "measured-loudness.json",
+                                     reader=SF.loudness, need="lufs")
+        got = self.measured.get(f)
+        return got["lufs"] if got else None
+
     def set_blend(self) -> None:
-        """Crossfade and gapless, as the settings say."""
+        """Crossfade, gapless and headphone sound, as the settings say."""
         fade = self.v.home_fade
         smart = fade == "smart"
         if smart and self.edges is None:
@@ -2263,6 +2385,23 @@ class Home(Pages):
         self.player.fade_smart = smart and self.edges is not None
         self.player.fade_s = 0.0 if fade == "off" else 4.0 if smart else float(fade.split()[0])
         self.player.gapless = bool(self.v.home_gapless)
+        self.player.set_space(self.v.home_space if self.v.home_space in SPACES else "off")
+        # (set_space rechecks: the song playing onto the gapless player or off it)
+
+    def space_note(self) -> str:
+        """Why headphone sound, on, is not heard on the song now ("" when it is, or off)."""
+        p = self.player
+        if p.space == "off" or p.space_heard():
+            return ""
+        if p.rate != 1.0:
+            import gapless_player as GP
+            if not GP.stretcher():
+                return "Headphone sound plays at 1x only (this ffmpeg cannot stretch)"
+        if p.sing_on:
+            return "Headphone sound is off while Sing is on"
+        if p.cast is not None:
+            return "Headphone sound is off while casting"
+        return ""
 
     def seek_bar(self, p: QPainter, bar: QRectF, rise: float) -> None:
         """The progress bar: the song's waveform where there is one, else the plain bar."""
@@ -2301,8 +2440,10 @@ class Home(Pages):
                          icon="mic", style="accent", right=True)
         right = lb.x() - S(8)
         if not L["rail"]:
-            for k, ic in (("t_queue", "queue"), ("t_devices", "devices"), ("t_mini", "mini")):
+            for k, ic in (("t_queue", "queue"), ("t_fx", "eq"), ("t_devices", "devices"), ("t_mini", "mini")):
                 b = self.button(p, right, cy - S(20), "", k, icon=ic, style="ghost", right=True)
+                if k == "t_fx":
+                    self.fx_lit(p, b)
                 right = b.x() - S(4)
             if self.player.active and self.bp == "L":
                 right = self.paint_local_ctl(p, right, cy) - S(8)
@@ -2343,6 +2484,22 @@ class Home(Pages):
         self.artist_links(p, sub_r, it, 12.5, True)
         if heart:
             self.heart(p, QRectF(r.right() - S(30), r.center().y() - S(8), S(16), S(16)), it)
+
+    def fx_lit(self, p: QPainter, b: QRectF) -> QRectF:
+        """The EQ button in the accent's light while the enhancer is on, as shuffle is."""
+        if self.v.fx_on:
+            _acc, light = self.accent()
+            pad = (b.height() - self.S(18)) / 2
+            IC.draw(p, "eq", b.adjusted(pad, pad, -pad, -pad), light)
+        return b
+
+    def open_sound(self) -> None:
+        """The Sound page (from the popover, the settings or a key), on the home page."""
+        self.fx.check_output()                  # where the sound goes, looked at anew
+        if self.v.view != "browse":
+            self.v.open_browse("sound")
+        else:
+            self.go("sound")
 
     def paint_local_ctl(self, p: QPainter, right: float, cy: float) -> float:
         S = self.S
@@ -2409,6 +2566,7 @@ class Home(Pages):
         b = self.button(p, right, cy - S(20), "Lyrics" if self.bp != "XS" else "", "lyrics", icon="mic",
                         style="accent", right=True)
         b = self.button(p, b.x() - S(8), cy - S(20), "", "t_queue", icon="queue", style="ghost", right=True)
+        b = self.fx_lit(p, self.button(p, b.x() - S(4), cy - S(20), "", "t_fx", icon="eq", style="ghost", right=True))
         b = self.button(p, b.x() - S(4), cy - S(20), "", "t_devices", icon="devices", style="ghost", right=True)
         if self.bp == "L":
             self.button(p, b.x() - S(4), cy - S(20), "", "t_mini", icon="mini", style="ghost", right=True)
@@ -2539,10 +2697,14 @@ class Home(Pages):
                 out.append(("Suggest to the sharer", "plus", "suggest"))
             if other:
                 out.append(other)
+            # on the song's own page (its ⋯, or a right-click there): the page already has its heart,
+            # the top bar its lyrics, and "About this song" would open the page it is on
+            here = bool(self.ctx.get("here")) or (self.page == "song" and isinstance(self.arg, dict)
+                                                  and hit_key(("i", it)) == hit_key(("i", self.arg)))
             if self.likeable(it):
                 on = self.is_liked(it)
-                out += [("", "", ""), ("Remove from Liked songs" if on else "Like",
-                                      "heartF" if on else "heart", "like"),
+                out += [("", "", "")] + ([] if here else [("Remove from Liked songs" if on else "Like",
+                                                          "heartF" if on else "heart", "like")]) + [
                         ("Add to playlist", "plus", "sub")]
                 if self.ctx.get("sub"):
                     for pl in self.my_playlists(it):
@@ -2556,7 +2718,7 @@ class Home(Pages):
                 out.append(("Go to artist", "user", "artist"))
             if it.get("album_uri"):
                 out.append(("Go to album", "disc", "album"))
-            out += [("About this song", "music", "song"), ("Open lyrics", "mic", "lyrics"),
+            out += ([] if here else [("About this song", "music", "song"), ("Open lyrics", "mic", "lyrics")]) + [
                     ("Make a queue from this song", "shuffle", "radio"),
                     ("Time in the editor", "pen", "editor")]
             if k == "track":
@@ -2711,6 +2873,23 @@ class Home(Pages):
         self.rr(p, r, S(8), QColor(40, 40, 46, 230), self.a(0.18))
         self.icon(p, "music", QRectF(r.x() + S(10), r.center().y() - S(8), S(16), S(16)), self.accent()[1])
         self.text(p, QRectF(r.x() + S(34), r.y(), r.width() - S(42), r.height()), name, 14, W_.Bold)
+
+    def paint_tip(self, p: QPainter) -> None:
+        """A "tip" hit's words in a small box under it while the pointer is on it (Pages.link_line:
+        a release year's day). Only where it is drawn this frame: a scroll takes it away."""
+        h = self.hover
+        if not h or h[0] != "tip" or self.ctx or self.popover or self.mouse_pos is None:
+            return
+        r = next((r for k, pl, r in reversed(self.hits) if k == "tip" and pl == h[1]), None)
+        if r is None or not r.contains(self.mouse_pos):
+            return
+        S, c = self.S, self.content
+        box = QRectF(0, 0, self.fm(13, W_.DemiBold).horizontalAdvance(h[1]) + S(24), S(30))
+        top = r.bottom() + S(6) if r.bottom() + S(36) < c.bottom() else r.top() - S(36)
+        box.moveTo(max(c.left() + S(8), min(r.center().x() - box.width() / 2, c.right() - box.width() - S(8))), top)
+        self.shadow(p, box)
+        self.rr(p, box, S(7), QColor(40, 40, 46, 240), self.a(0.14))
+        self.text(p, box, h[1], 13, W_.DemiBold, align=Qt.AlignmentFlag.AlignHCenter, elide=False)
 
     def paint_note(self, p: QPainter, L: dict) -> None:
         """The toast with Undo, or the one-time note about the B key."""
@@ -3039,6 +3218,7 @@ class Home(Pages):
                               and v.keep_window_above(self.mini_win, True))
         # Hidden, not minimised: KWin left a minimise request on screen.
         v.hide()
+        v.rest_lyrics_soon()
 
     def exit_mini(self) -> None:
         v = self.v
@@ -3081,6 +3261,39 @@ class Home(Pages):
         f = max(0.0, min(1.0, (pos - float(start)) / span)) if start is not None else 0.0
         return lead.get("text", ""), (nxt or {}).get("text", ""), f
 
+    def mini_follow(self, lines: list, leads: list, pos: float) -> int:
+        """Which of `leads` (indices into `lines`) the song is on. Unsynced lyrics have no
+        times: there it moves through them with the song's progress."""
+        if not any(lines[i].get("start") is not None for i in leads):
+            f = self.v.static_progress() if hasattr(self.v, "static_progress") else None
+            return 0 if f is None else max(0, min(len(leads) - 1, round(f * (len(leads) - 1))))
+        k = 0
+        for n, i in enumerate(leads):
+            if (lines[i].get("start") or 0) <= pos:
+                k = n
+            else:
+                break
+        return k
+
+    def mini_browsing(self) -> bool:
+        """Whether a hand scroll still holds the mini player's column."""
+        return time.monotonic() < self.mini_hold
+
+    def mini_wheel(self, dy: float) -> None:
+        """The wheel over the mini player: the column moves by pixels (it glides there), held a
+        few seconds, then glides back to the song."""
+        if not self.v.lines:
+            return
+        self.mini_goal -= dy * 0.5 * self.u                # a notch (120) is ~60px
+        self.mini_hold = time.monotonic() + float(getattr(self.v, "HAND_HOLD", 4.0))
+
+    def mini_jump(self, start) -> None:
+        """A line clicked in the mini player: the song goes there, and the lines follow it again."""
+        self.mini_hold = 0.0
+        if isinstance(start, (int, float)):
+            self.v.jump_to_line(float(start))
+            self.v.user_scroll_until = 0.0
+
     def mini_state(self):
         """(lead line, its ad-libs, next lead line, lyric time) -- or None with no lyric."""
         lines = self.v.lines or []
@@ -3089,13 +3302,8 @@ class Home(Pages):
         if not leads:
             return None
         pos = self.mini_pos()
-        cur = leads[0]
-        for i in leads:
-            if (lines[i].get("start") or 0) <= pos:
-                cur = i
-            else:
-                break
-        k = leads.index(cur)
+        k = self.mini_follow(lines, leads, pos)
+        cur = leads[k]
         stop = leads[k + 1] if k + 1 < len(leads) else len(lines)
         bg = [ln for ln in lines[cur + 1:stop] if ln.get("background") and (ln.get("text") or "").strip()]
         nxt = lines[leads[k + 1]] if k + 1 < len(leads) else None
@@ -3116,20 +3324,97 @@ class Home(Pages):
         ends = [t for ln in leads for t in [ln.get("end", ln.get("start"))] if isinstance(t, (int, float))]
         return "end" if ends and pos >= max(ends) else None
 
-    def mini_credit(self, p: QPainter, x: float, y: float, w: float, bottom: float, alpha: float) -> float:
-        """The credit block's rows, wrapped, as far as `bottom`; returns the y under them."""
+    def mini_credit(self, p: QPainter, x: float, y: float, w: float, bottom: float, alpha: float,
+                    draw: bool = True, clip: QRectF | None = None) -> float:
+        """The credit block's rows, wrapped, as far as `bottom`; returns the y under them
+        (`draw` False: only measured, for the column's layout). The block's credit_links are
+        links here as in the lyrics view: Spicy Lyrics' makers and uploaders to their pages, as
+        its terms ask, and "Lyrics from Unison" to the song on Unison with its submitter, as
+        Unison's do; hits only where the column shows them (`clip`)."""
         block = next((ln for ln in self.v.lines or [] if ln.get("credits")), None)
-        lh = self.fm(12.5, W_.Medium).height() * 1.3
-        for row in (block or {}).get("credits") or ():
+        px, wt = 12.5, W_.Medium
+        fm = self.fm(px, wt)
+        lh = fm.height() * 1.3
+        rows = list((block or {}).get("credits") or ())
+        links = list((block or {}).get("credit_links") or ())
+        for n, row in enumerate(rows):
             fit = int((bottom - y) // lh)
             if fit < 1:
                 break
-            y += self.wrap(p, x, y, w, " ".join(str(row).split()), 12.5, W_.Medium,
-                           self.a(alpha), min(3, fit), 1.3) + self.S(2)
+            text = " ".join(str(row).split())
+            hot = [(" ".join(str(t).split()), str(u)) for t, u in (links[n] if n < len(links) else ())
+                   if str(t).strip() and str(u).startswith("https://")]
+            if not hot or not draw:
+                y += self.wrap(p, x, y, w, text, px, wt, self.a(alpha), min(3, fit), 1.3,
+                               draw=draw) + self.S(2)
+                continue
+            y += self.mini_link_rows(p, x, y, w, text, hot, fm, lh, alpha, min(3, fit), clip) + self.S(2)
         return y
 
+    def mini_link_rows(self, p: QPainter, x: float, y: float, w: float, text: str, hot: list,
+                       fm, lh: float, alpha: float, rows: int, clip: QRectF | None) -> float:
+        """One credit row wrapped as Home.wrap does it, its linked names lit and underlined on
+        hover and opened on a click ("web" links, Home.open_item); returns the height used."""
+        lines, cur = [], ""
+        for wd in text.split():
+            t = (cur + " " + wd).strip()
+            if fm.horizontalAdvance(t) <= w or not cur:
+                cur = t
+            else:
+                lines.append(cur)
+                cur = wd
+        if cur:
+            lines.append(cur)
+        whole = list(lines[:rows])           # unelided, for where each name falls
+        if len(lines) > rows:
+            lines = lines[:rows]
+            lines[-1] = fm.elidedText(lines[-1] + " \u2026", Qt.TextElideMode.ElideRight, w)
+        # Each name's place in the whole row, so one wrapped onto the next line is a link on both
+        # (the rows are its words joined by single spaces, as text is).
+        spans, at = [], 0
+        for name, url in hot:
+            k = text.find(name, at)
+            if k >= 0:
+                at = k + len(name)
+                spans.append((k, at, {"kind": "web", "name": name, "url": url}))
+        px, wt = 12.5, W_.Medium
+        off = 0
+        for i, ln in enumerate(lines):
+            ry = y + i * lh
+            self.text(p, QRectF(x, ry, w, lh), ln, px, wt, self.a(alpha))
+            full = whole[i]
+            shown = fm.horizontalAdvance(ln) if ln != full else None   # elided: cut at the "…"
+            for k0, k1, bit in spans:
+                s0, s1 = max(k0, off) - off, min(k1, off + len(full)) - off
+                if s1 <= s0:
+                    continue
+                piece = full[s0:s1].strip()
+                if not piece:
+                    continue
+                s0 += len(full[s0:s1]) - len(full[s0:s1].lstrip())
+                lx = x + fm.horizontalAdvance(full[:s0])
+                pw = fm.horizontalAdvance(piece)
+                if shown is not None:
+                    pw = min(pw, x + shown - fm.horizontalAdvance(" \u2026") - lx)
+                    if pw <= 0:
+                        continue
+                r = QRectF(lx, ry, pw, lh)
+                on = self.hot("link", bit)
+                if on:
+                    p.save()
+                    p.setClipRect(r, Qt.ClipOperation.IntersectClip)
+                    self.text(p, QRectF(lx, ry, w, lh), piece, px, wt, self.a(min(1.0, alpha + 0.4)),
+                              elide=False)
+                    p.restore()
+                p.fillRect(QRectF(lx, ry + (lh + fm.height()) / 2 - self.S(2), pw, 1),
+                           self.a(0.6 if on else 0.25))
+                if clip is None or clip.contains(r):
+                    self.hit("link", bit, r)
+            off += len(full) + 1
+        return lh * len(lines)
+
     def sweep(self, p: QPainter, x: float, y: float, w: float, ln: dict, pos: float, px: float,
-              weight, lit: QColor, dim: QColor, rows: int = 2) -> float:
+              weight, lit: QColor, dim: QColor, rows: int = 2, draw: bool = True) -> float:
         """A line laid out word by word and filled syllable by syllable; returns its height.
         A duet's second voice (`opposite`) hangs off the right, as in the lyrics view."""
         try:
@@ -3164,6 +3449,8 @@ class Home(Pages):
         f = self.font(px, weight)
         fm = self.fm(px, weight)
         lh = fm.height() * 1.12
+        if not draw:
+            return min(rows, (lay[-1][0] + 1) if lay else 1) * lh
         p.setFont(f)
         ends: dict = {}
         for row, cx, tw, *_ in lay:
@@ -3191,6 +3478,137 @@ class Home(Pages):
             p.drawText(r, al, t)
         used = min(rows, (lay[-1][0] + 1) if lay else 1)
         return used * lh
+
+    @staticmethod
+    def mix(a: QColor, b: QColor, t: float) -> QColor:
+        t = max(0.0, min(1.0, t))
+        return QColor(*(int(round(x + (y - x) * t)) for x, y in zip(a.getRgb(), b.getRgb())))
+
+    def mini_column(self, p: QPainter, x: float, top: float, bottom: float, lw: float, rows: int,
+                    light: QColor, pos: float, due=None) -> None:
+        """Every line in one column that glides: the sung line grows to full size at the top as
+        the one before it shrinks and slides up out of view, and the wheel moves it by pixels.
+        Lines are laid out at the sung line's size and scaled down, so a size change is smooth.
+        Unsynced lyrics: all one size, the column moving down with the song's progress.
+        The credit block is in the column where the lyrics view has it, under the last line
+        (above the first with Credits on top), dim until it is due (mini_credit_due): "start"
+        holds the column at the top, "end" glides the credits up to it."""
+        at_top = due == "start"
+        S, v = self.S, self.v
+        lines = v.lines or []
+        now = time.monotonic()
+        dt = max(0.0, min(0.1, now - self._mini_t)) if self._mini_t else 0.0
+        self._mini_t = now
+        doc = (id(lines), len(lines), int(lw))
+        fresh = doc[:2] != (self._mini_doc or (None, None, 0))[:2]
+        if doc != self._mini_doc or len(self._mini_h) > 4000:
+            self._mini_doc, self._mini_h = doc, {}
+        if fresh:
+            self.mini_act, self.mini_hold = {}, 0.0
+        leads = [i for i, ln in enumerate(lines) if not ln.get("background") and not ln.get("credits")
+                 and (ln.get("text") or "").strip()]
+        if not leads:
+            return
+        timed = any(lines[i].get("start") is not None for i in leads)
+        focus = leads[self.mini_follow(lines, leads, pos)] if timed and not due else -1
+        adlibs = bool(v.home_mini_adlibs)
+        BIG = 19.0
+        ease_a = 1.0 - math.exp(-dt * 10.0) if dt else 1.0
+        # Lay out: (line, top in the column, scaled height, scale, act, lead it hangs off)
+        items, cy, owner, gap = [], 0.0, -1, S(4)
+        for i, ln in enumerate(lines):
+            if ln.get("credits"):
+                want = 1.0 if due else 0.0
+                a = self.mini_act.get(id(ln), want if fresh else 0.0)
+                a = want if abs(want - a) < 0.004 else a + (want - a) * ease_a
+                self.mini_act[id(ln)] = a
+                key = ("credits", tuple(map(str, ln["credits"])), int(lw))
+                h = self._mini_h.get(key)
+                if h is None:
+                    h = self._mini_h[key] = self.mini_credit(p, 0, 0, lw, 1e6, 0.0, draw=False)
+                if items:
+                    cy += S(6)                              # set off from the last line
+                items.append((ln, cy, h, 1.0, a, -1))
+                cy += h + S(6)
+                continue
+            if not (ln.get("text") or "").strip():
+                continue
+            if ln.get("background"):
+                if not adlibs or owner < 0:
+                    continue
+                a = self.mini_act.get(id(lines[owner]), 0.0)
+                sc, r_, wt = 13.5 / BIG, 1, W_.Bold
+            else:
+                owner = i
+                want = 1.0 if i == focus else 0.0
+                a = self.mini_act.get(id(ln), want if fresh else 0.0)
+                a = want if abs(want - a) < 0.004 else a + (want - a) * ease_a
+                self.mini_act[id(ln)] = a
+                sc = (16.0 if not timed else 14.0 + 5.0 * a) / BIG
+                r_, wt = rows, W_.Black
+            w_ = lw / sc
+            key = (id(ln), int(w_), r_, wt)
+            h = self._mini_h.get(key)
+            if h is None:
+                h = self._mini_h[key] = self.sweep(p, 0, 0, w_, ln, pos, BIG, wt, INK, INK, r_, draw=False)
+            items.append((ln, cy, h * sc, sc, a, owner))
+            cy += h * sc + (S(2) if lines[i + 1:i + 2] and lines[i + 1].get("background") else gap)
+        total = cy
+        area = bottom - top
+        # Where the column wants to be.
+        if self.mini_browsing():
+            self.mini_goal = max(-S(20), min(self.mini_goal, max(0.0, total - S(30))))
+        elif due == "end":
+            self.mini_goal = next((t for ln, t, *_ in items if ln.get("credits")), 0.0)
+        elif at_top:
+            self.mini_goal = 0.0
+        elif timed:
+            self.mini_goal = next((t for ln, t, *_ in items if ln is lines[focus]), 0.0) if focus >= 0 else 0.0
+        else:
+            f = v.static_progress() if hasattr(v, "static_progress") else None
+            self.mini_goal = (f or 0.0) * max(0.0, total - area * 0.6)
+        gap_ = self.mini_goal - self.mini_y
+        if fresh or not dt or (abs(gap_) > area * 2.5 and not self.mini_browsing()):
+            self.mini_y = self.mini_goal                    # a new song or a long seek: there at once
+        else:
+            self.mini_y += gap_ * (1.0 - math.exp(-dt * 9.0))
+        # Draw what shows, fading at the edges of the area.
+        p.save()
+        p.setClipRect(QRectF(0, top, x * 2 + lw, area))
+        edge = S(16)
+        for ln, t, h, sc, a, own in items:
+            sy = top + t - self.mini_y
+            if sy + h < top or sy > bottom:
+                continue
+            fade = min(1.0, (sy + h - top) / edge, (bottom - sy) / edge) if h > 0 else 1.0
+            if ln.get("credits"):
+                p.save()
+                p.setOpacity(max(0.0, fade))
+                self.mini_credit(p, x, sy, lw, 1e6, 0.3 + 0.2 * a,
+                                 clip=QRectF(0, top, x * 2 + lw, area))
+                p.restore()
+                continue
+            timed_ln = isinstance(ln.get("start"), (int, float))
+            hot = timed_ln and self.hot("mini_line", float(ln["start"]))
+            if not timed:
+                lit = dim = self.a(0.78)
+            elif ln.get("background"):
+                lit = self.mix(self.a(0.28), self.a(0.85, light), a)
+                dim = self.a(0.25)
+            else:
+                base = self.a(0.55 if hot else 0.32)
+                lit, dim = self.mix(base, light, a), self.mix(base, self.a(0.38), a)
+            p.save()
+            p.setOpacity(max(0.0, fade))
+            p.translate(x, sy)
+            p.scale(sc, sc)
+            self.sweep(p, 0, 0, lw / sc, ln, pos, BIG, W_.Bold if ln.get("background") else W_.Black,
+                       lit, dim, 1 if ln.get("background") else rows)
+            p.restore()
+            if timed_ln and h > 0:                          # an unsynced line has nowhere in the song to go
+                self.hit("mini_line", float(ln["start"]),
+                         QRectF(x, sy, lw, h).intersected(QRectF(x, top, lw, area)))
+        p.restore()
 
     def paint_mini(self, p: QPainter, W: int, H: int) -> None:
         keep, self.hits = self.hits, []
@@ -3231,38 +3649,17 @@ class Home(Pages):
         room = ctl_y - S(6) - y
         _acc, light = self.accent()
         st = self.mini_state()
+        lw = W - 2 * pad
         if st is None:
-            self.text(p, QRectF(pad, y, W - 2 * pad, S(26)), self.v.status_text or "…", 16, W_.Bold, self.a(0.5))
+            self.text(p, QRectF(pad, y, lw, S(26)), self.v.status_text or "…", 16, W_.Bold, self.a(0.5))
         else:
-            lead, bg, nxt, pos = st
+            pos = st[3]
             bottom = ctl_y - S(4)
-            leads = self.mini_leads()
-            due = self.mini_credit_due(pos, leads)
-            if due:
-                y = self.mini_credit(p, pad, y, W - 2 * pad, bottom, 0.5)
-                queue = leads if due == "start" else []
-            else:
-                rows = 1 if room <= S(84) else 2 if room <= S(150) else 3
-                if getattr(self.v, "_sung", None) is not None:
-                    light = QColor(255, 255, 255)    # Text ▸ Sung colour: white, as in the lyrics view
-                y += self.sweep(p, pad, y, W - 2 * pad, lead, pos, 19, W_.Black, light, self.a(0.38), rows)
-                if bg and self.v.home_mini_adlibs and y + S(20) <= bottom:
-                    for ln in bg[:1]:
-                        y += S(2) + self.sweep(p, pad, y + S(2), W - 2 * pad, ln, pos, 13.5, W_.Bold,
-                                               self.a(0.85, light), self.a(0.25), 1)
-                queue = leads[next((k + 1 for k, ln in enumerate(leads) if ln is lead), len(leads)):]
-            # What follows, as far down as the window has room for.
-            lh = self.fm(14, W_.Bold).height() * 1.25
-            for ln in queue:
-                fit = int((bottom - y - S(4)) // lh)
-                if fit < 1:
-                    break
-                y += S(4) + self.wrap(p, pad, y + S(4), W - 2 * pad, ln.get("text", ""), 14, W_.Bold,
-                                      self.a(0.32), min(2, fit), 1.25,
-                                      Qt.AlignmentFlag.AlignRight if ln.get("opposite") else Qt.AlignmentFlag.AlignLeft)
-            else:
-                if due is None and not getattr(self.v, "credits_top", False):
-                    self.mini_credit(p, pad, y + S(10), W - 2 * pad, bottom, 0.3)
+            due = None if self.mini_browsing() else self.mini_credit_due(pos, self.mini_leads())
+            rows = 1 if room <= S(84) else 2 if room <= S(150) else 3
+            if getattr(self.v, "_sung", None) is not None:
+                light = QColor(255, 255, 255)        # Text ▸ Sung colour: white, as in the lyrics view
+            self.mini_column(p, pad, y, bottom, lw, rows, light, pos, due)
         cy = ctl_y + S(19)
         playing = self.v.song_playing()
         self.button(p, pad - S(2), cy - S(17), "", "t_prev", icon="prev", style="ghost", h=34)
@@ -3299,19 +3696,28 @@ class Home(Pages):
             if r is not None:
                 self.player.set_volume(max(0.0, min(1.0, (pos.x() - r.x()) / max(1.0, r.width()))))
                 self.v.update()
+        if self.press_at is not None and self.pressed and self.pressed[0].startswith("fxd_"):
+            self.fx_drag(self.pressed, pos)
+            return
         if self.press_at is not None and self.pressed and not (self.drag and self.drag.get("live")):
             item = self.pressed[1] if isinstance(self.pressed[1], dict) else None
             if (item and item.get("kind") in ("track", "local", "album", "playlist")
                     and (pos - self.press_at).manhattanLength() > 8):
                 self.drag = {"item": item, "live": True}
+        self.mouse_pos = pos
+        under = next((k for k, r, most, _a in reversed(self.scrollers) if most > 0 and r.contains(pos)), None)
+        if under != self._under:                    # a shelf's arrows show while the pointer is on it
+            self._under = under
+            self.v.update()
         if hit_key(h) != hit_key(self.hover):
             self.hover = h
             self.v.update()
+            self.warm(h)
         if self.drag and self.drag.get("live"):
             self.v.update()
         field = self.page == "search" and self.v.bq_field.under(pos)
         self.v.set_cursor(Qt.CursorShape.IBeamCursor if field else
-                          Qt.CursorShape.PointingHandCursor if h and not h[0].endswith("_bg")
+                          Qt.CursorShape.PointingHandCursor if h and not h[0].endswith("_bg") and h[0] != "tip"
                           else Qt.CursorShape.ArrowCursor)
 
     def press(self, ev) -> None:
@@ -3338,6 +3744,9 @@ class Home(Pages):
             self.v.field_drag = self.v.bq_field
             return
         if right:
+            if h and h[0] in ("vol", "t_fx"):          # the enhancer, by the volume (MusicBee's way)
+                self.v.fx_menu()
+                return
             if h and h[0] == "lyr_line":
                 self.copy_menu(h[1][1], ev.globalPosition().toPoint())
                 return
@@ -3347,6 +3756,8 @@ class Home(Pages):
                 self.v.update()
             return
         self.press_at, self.pressed = pos, h
+        if h and h[0].startswith("fxd_"):
+            self.fx_drag(h, pos)
 
     def release(self, ev) -> None:
         pos = ev.position()
@@ -3388,6 +3799,11 @@ class Home(Pages):
         if kind.startswith("pop"):
             self.pop_do(kind, payload)
             return
+        if kind.startswith("fxd_"):         # the Sound page's sliders: set as they were dragged
+            return
+        if kind.startswith("fx_"):
+            self.fx_click(kind, payload)
+            return
         if kind == "nav":
             self.go(payload)
             if payload == "search":
@@ -3425,8 +3841,11 @@ class Home(Pages):
             self.enter_mini()
         elif kind == "t_devices":
             v.connect_menu()                # Mild Connect: where it plays, and moving it
+        elif kind == "t_fx":
+            v.fx_menu()                     # the Stereo Enhancer's popover
         elif kind == "t_shuffle":
-            self.player.shuffle = v.home_shuffle = not self.player.shuffle
+            self.player.set_shuffle(not self.player.shuffle)
+            v.home_shuffle = self.player.shuffle
         elif kind == "t_repeat":
             self.player.repeat = v.home_repeat = {"off": "all", "all": "one", "one": "off"}[self.player.repeat]
         elif kind == "vol" and pos is not None:
@@ -3501,6 +3920,24 @@ class Home(Pages):
         else:
             ov.pin(row["who"], row["name"])
 
+    def warm(self, h) -> None:
+        """The pointer is on an artist: ask for their page now, behind anything a page waits
+        on, so a click finds it read (it took the page's whole first second, and YouTube's
+        top songs another two)."""
+        if not h or h[0] not in ("item", "link") or not isinstance(h[1], dict):
+            return
+        it = h[1]
+        uri = it.get("uri") or ""
+        if it.get("_single") and uri and not self.offline and not (uri.startswith("spotify:") and not self.online):
+            self.src(uri).album(uri, first=False)       # a single: its song, for open_single
+            return
+        if it.get("kind") != "artist" or self.offline:
+            return
+        if uri and not (uri.startswith("spotify:") and not self.online):
+            self.src(uri).artist(uri, first=False)
+        if it.get("name"):
+            self.yt.artist_top(it["name"])
+
     def release_pin_for(self, target: str) -> None:
         """Playing something picked here is choosing a player: a pin on another one gives way."""
         pin = self.pinned()
@@ -3519,7 +3956,44 @@ class Home(Pages):
             self.side_scroll = max(0.0, min(self._side_max, self.side_scroll - ev.angleDelta().y() * 0.5))
             self.v.update()
             return
-        self.v.browse_scroll_target -= ev.angleDelta().y() * 0.7
+        dx, dy = ev.angleDelta().x(), ev.angleDelta().y()
+        shift = bool(ev.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        now_ = time.monotonic()
+        paging = now_ - getattr(self, "_page_wheel_at", 0.0) < 0.6
+        for key, r, most, axis in reversed(self.scrollers):
+            if most <= 0 or not r.contains(ev.position()):
+                continue
+            if axis == "y" and paging:
+                # The page is being scrolled and a box (the song page's lyrics) came under the
+                # pointer: the page goes on. A box takes the wheel only when it starts there.
+                continue
+            # A shelf takes a sideways swipe, or Shift and the wheel; the wheel alone still
+            # scrolls the page. A box down takes the wheel until its end, then the page does.
+            d = (dx or (dy if shift else 0)) if axis == "x" else (0 if shift else dy)
+            if not d:
+                continue
+            was = self.scroll_off.get(key, 0.0)
+            if axis == "x" and abs(d) >= 120 and d % 120 == 0:
+                # a mouse wheel's notch (Shift and the wheel): slid there, not jumped; a trackpad's
+                # small steps already come smooth and stay direct
+                aim = self.rail_aim(key)
+                to = max(0.0, min(most, aim - d * 0.7))
+                if to != aim:
+                    self.rail_glide_to(key, to, most, self.RAIL_NOTCH)
+                    self.scroll_at[key] = now_
+                    self._page_wheel_at = 0.0
+                    return
+                continue
+            now = max(0.0, min(most, was - d * (0.7 if axis == "x" else 0.5)))
+            if now != was:
+                self.scroll_off[key] = now
+                self.scroll_at[key] = now_
+                self._page_wheel_at = 0.0
+                self.v.update()
+                return
+        if dy:
+            self._page_wheel_at = now_
+        self.v.browse_scroll_target -= dy * 0.7
 
     def key(self, ev) -> None:
         v = self.v
@@ -3582,12 +4056,18 @@ class Home(Pages):
     def tick(self) -> bool:
         """Per-frame upkeep; True while something on the page is moving."""
         now = time.monotonic()
+        if self.rail_glide():
+            return True
         if self.ob_step == 3 and self.ob_pct < 1.0:
             got = len(self.v.index.songs or [])
             self.ob_pct = 1.0 if (got and not self.v.indexing) else min(0.95, self.ob_pct + 0.004)
             return True
         if self.page == "album" and self.cd_at and int(time.time()) != self.cd_sec:
             return True                     # the release countdown's next second: one frame
+        if self.page == "sound" and now - getattr(self, "_meter_at", 0.0) >= 1.0 / SP.METER_HZ \
+                and self.meter_live():
+            self._meter_at = now            # the stereo image's next frame
+            return True
         return bool(self.note and self.note[2] > now) or bool(self.drag)
 
     def observe(self) -> None:
@@ -3656,6 +4136,7 @@ class MiniWindow(QWidget):
         self.setMinimumSize(300, 150)
         self.resize(int(400 * home.u), int(250 * home.u))
         self.pressed = None
+        self._press_at = QPointF()
         self._script = None                 # KWin's placing script (Wayland), unloaded on the next one
         self._settle = QTimer(self, singleShot=True, interval=400, timeout=self._landed)
         self._placed = False                # the saved spot put back once the window is on its screen
@@ -3782,6 +4263,7 @@ class MiniWindow(QWidget):
                     handle.startSystemResize(Qt.Edge.RightEdge | Qt.Edge.BottomEdge)
             return
         self.pressed = h
+        self._press_at = ev.position()
 
     def mouseReleaseEvent(self, ev) -> None:                 # noqa: N802
         h, self.pressed = self.pressed, None
@@ -3789,7 +4271,9 @@ class MiniWindow(QWidget):
             return
         home, v = self.home, self.home.v
         kind, payload = h
-        if kind in ("mini_exit", "mini_exit2"):
+        if kind == "mini_line":
+            home.mini_jump(payload)
+        elif kind in ("mini_exit", "mini_exit2"):
             home.exit_mini()
         elif kind == "mini_pin":
             v.home_mini_top = not v.home_mini_top
@@ -3804,14 +4288,34 @@ class MiniWindow(QWidget):
         self.update()
 
     def mouseMoveEvent(self, ev) -> None:                    # noqa: N802
+        # The lines fill most of the window: a drag that starts on one still moves it.
+        if (self.pressed is not None and self.pressed[0] == "mini_line"
+                and (ev.buttons() & Qt.MouseButton.LeftButton)
+                and (ev.position() - self._press_at).manhattanLength() > 6):
+            self.pressed = None
+            handle = self.windowHandle()
+            if handle is not None:
+                handle.startSystemMove()
+            return
         h = self.at(ev.position())
         self.home.hover = h
         self.setCursor(Qt.CursorShape.SizeFDiagCursor if h and h[0] == "mini_grip" else
                        Qt.CursorShape.PointingHandCursor if h else Qt.CursorShape.ArrowCursor)
 
+    def wheelEvent(self, ev) -> None:                        # noqa: N802
+        self.home.mini_wheel(ev.angleDelta().y())
+        self.update()
+
     def keyPressEvent(self, ev) -> None:                     # noqa: N802
         if ev.key() == Qt.Key.Key_Escape:
             self.home.exit_mini()
+            return
+        import keymap as KM
+        v = self.home.v
+        name = KM.key_name(ev)
+        if name and v.key_actions.get(name) == "reload":       # R (or its rebinding): lyrics again
+            v.do_action("reload")
+            self.update()
             return
         self.home.v.transport_key(ev.key(), bool(ev.modifiers() & Qt.KeyboardModifier.ShiftModifier))
 
@@ -3838,12 +4342,12 @@ def LS_apple_instead(tid: str, meta: dict):
 
 
 def TTML_of(doc) -> str:
-    import spicy_lyrics as SL
+    import lyric_doc as SL
     return SL.render(doc, "ttml")
 
 
 def TL(doc, split: str, threshold: float) -> list[dict]:
-    import spicy_lyrics as SL
+    import lyric_doc as SL
     return SL.timeline(doc, split=split, threshold=threshold)
 
 

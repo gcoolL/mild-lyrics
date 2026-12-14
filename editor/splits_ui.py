@@ -172,7 +172,8 @@ class _Relay(QObject):
 
 class SplitsPage(QWidget):
     """Browse the shared list for a language, add to it, and lock entries
-    with the owner's secret."""
+    with the owner's secret. Showing your own corrections, Save and Remove
+    edit those instead, and nothing is shared."""
 
     def __init__(self, current_lang=None, parent=None) -> None:
         super().__init__(parent)
@@ -301,10 +302,15 @@ class SplitsPage(QWidget):
 
     def _enable(self) -> None:
         owner = bool(self.secret.text().strip())
-        for b in (self.share, self.remove, self.again):
+        mine = self.mine.isChecked()
+        for b in (self.share, self.remove):
             b.setEnabled(not self._busy)
+        # Your own corrections are not filed by language nor fetched.
+        for b in (self.again, self.lang):
+            b.setEnabled(not mine and not self._busy)
         for b in (self.lock_btn, self.unlock_btn):
-            b.setEnabled(owner and not self._busy)
+            b.setEnabled(owner and not mine and not self._busy)
+        self.secret.setEnabled(not mine)
 
     # --------------------------------------------------------------- the list
     def refresh(self, ask: bool = False) -> None:
@@ -331,6 +337,12 @@ class SplitsPage(QWidget):
         self.mine.setText("Show the shared list" if on else "Show my own corrections")
         self.search.setPlaceholderText("Search my own corrections" if on
                                        else "Search the shared list")
+        self.share.setText("Save" if on else "Share")
+        self.share.setToolTip("Keep this split as your own correction." if on
+                              else "Send this split to the shared list.")
+        self.remove.setToolTip("Forget your correction for the picked words." if on
+                               else "Take the picked words out of the shared list.")
+        self.status.setText("")
         self._fill()
 
     def _fill(self) -> None:
@@ -373,7 +385,8 @@ class SplitsPage(QWidget):
     def _say_picked(self) -> None:
         n = len(self.rows.selectedItems())
         if n > 1:
-            self.status.setText(f"{n} picked — Share, Remove, Lock and Unlock "
+            self.status.setText(f"{n} picked — Remove acts on all of them" if self.mine.isChecked()
+                                else f"{n} picked — Share, Remove, Lock and Unlock "
                                 "act on all of them")
 
     def _each(self, verb: str, doing: str, n: int, many, same_word: str) -> None:
@@ -422,7 +435,40 @@ class SplitsPage(QWidget):
             return word, [], f"“{bad}” is not another way of {word}"
         return word, [[b.lower() for b in w] for w in ways], ""
 
+    def _save_mine(self) -> None:
+        """Keep the typed split as your own correction, as the Auto split
+        preview does when told to remember."""
+        word, ways, bad = self._typed()
+        if bad or not ways:
+            self.status.setText(bad or "type how it is split")
+            return
+        SY.let_go(word)
+        if SY.remember_split(word, ways[0], also=ways[1:]):
+            self.status.setText(f"Saved {word}.")
+        else:
+            self.status.setText(f"Not saved: that does not spell {word}.")
+        self._fill()
+
+    def _forget_mine(self) -> None:
+        rows = self._picked_rows()
+        words = [w for w, _ways, _l in rows] if len(rows) > 1 else [self._word()]
+        if not words[0]:
+            self.status.setText("type a word")
+            return
+        gone = [w for w in words if SY.let_go(w) | SY.forget_split(w)]
+        if not gone:
+            self.status.setText(f"No change: {words[0]} is not among your corrections."
+                                if len(words) == 1 else "No change: none of those are yours.")
+        elif len(gone) == 1:
+            self.status.setText(f"Forgot {gone[0]}.")
+        else:
+            self.status.setText(f"Forgot {len(gone)} words.")
+        self._fill()
+
     def _share(self) -> None:
+        if self.mine.isChecked():
+            self._save_mine()
+            return
         rows = self._picked_rows()
         if len(rows) > 1:
             plan = {w: ways for w, ways, _l in rows if ways}
@@ -439,6 +485,9 @@ class SplitsPage(QWidget):
                  lambda err: self._one("Shared", word, err))
 
     def _remove(self) -> None:
+        if self.mine.isChecked():
+            self._forget_mine()
+            return
         rows = self._picked_rows()
         if len(rows) > 1:
             plan = {w: [] for w, _ways, _l in rows}
@@ -455,6 +504,8 @@ class SplitsPage(QWidget):
                  if err == SH.UNCHANGED else self._one("Removed", word, err))
 
     def _lock(self, on: bool) -> None:
+        if self.mine.isChecked():
+            return
         word = self._word()
         secret = self.secret.text().strip()
         rows = self._picked_rows()

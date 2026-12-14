@@ -36,6 +36,7 @@ from . import (backups, collab_ui, dashes, keys as K,                # noqa: E40
 from .lineview import LineList                                        # noqa: E402
 from .link import Link                                                # noqa: E402
 from .player import LocalPlayer, Player, SpotifyPlayer                # noqa: E402
+from . import player as PLAYER                                        # noqa: E402
 from .ribbon import Ribbon                                            # noqa: E402
 from .syncbar import SyncBar                                          # noqa: E402
 from .start import (AudioPick, GeniusRomanFind, StartPage,             # noqa: E402
@@ -51,7 +52,7 @@ from . import splits_ui as SU
 from . import vocal_look as VL
 from . import history as H
 import interface as IFACE  # noqa: E402  (mild-lyrics/interface.py)
-import spicy_lyrics as SL  # noqa: E402
+import lyric_doc as SL  # noqa: E402
 import lyric_formats as F  # noqa: E402  (mild-lyrics/lyric_formats.py)
 import audio_analysis as AA  # noqa: E402  (mild-lyrics/audio_analysis.py)
 import out_delay as OD  # noqa: E402  (mild-lyrics/out_delay.py)
@@ -192,12 +193,17 @@ class Editor(QMainWindow):
         self.discord_status = discord_rpc.Status(self)
 
         self._build()
+        # Read once: a player made later (Calibrate's) must play as this one.
+        PLAYER.ENGINE = "qt" if str(K.config().get(
+            "play_engine", "ffmpeg")).lower() == "qt" else "ffmpeg"
         self.set_source(args.source)
 
         # Once per refresh while anything moves -- see frame_clock -- and the
         # thirty a second the editor always ran at while nothing does.
         self._chrome_at = 0.0
-        self.frames = FrameClock(self, self._frame, busy=self._moving)
+        self._caps = settings.fps_caps(K.config())
+        self.frames = FrameClock(self, self._frame, busy=self._moving,
+                                 cap=self._frame_cap)
         self.frames.start()
         self.key_clock = keytime.KeyClock(self)
         self.push_timer = QTimer(self)
@@ -346,12 +352,21 @@ class Editor(QMainWindow):
         self.wave.lanes_all = bool(K.config().get("lanes_all", True))
         self.wave.show_loose = bool(K.config().get("wave_loose", True))
         self.wave.drag_edit = bool(K.config().get("wave_drag", True))
+        self._wave_scroll()
         self._beat_setup(K.config())
         self.wave.look = VL.look()
         self.wave.setMinimumHeight(T.px(120))
         self.wave.setMaximumHeight(
             T.px(float(K.config().get("wave_height", 210.0))))
         self.wave.seeked.connect(self.seek)
+        self._scrub_pace()
+        from . import scrub as SCRUB
+        self.scrubber = SCRUB.Scrubber(self)
+        self._scrub_resume = None
+        self._scrub_voiced = False
+        self.wave.scrub_began.connect(self._scrub_began)
+        self.wave.scrubbed.connect(self.scrubber.to)
+        self.wave.scrub_ended.connect(self._scrub_ended)
         self.wave.follow_changed.connect(
             lambda on: self.follow_box.setChecked(on))
         self.wave.retimed.connect(self._dragged)
@@ -944,8 +959,8 @@ class Editor(QMainWindow):
                 ("Tidy ends", self.b_snap, "End each line before the next "
                  "one starts."),
                 ("Offset…", self.b_offset, "Shift the selected lines, or the "
-                 "whole song, by a set amount or by the offset measured from "
-                 "the audio."),
+                 "whole song, by a set amount, by the offset measured from "
+                 "the audio, or to match Spotify's copy of the song."),
                 ("−0.05s", lambda: self.b_shift(-0.05), ""),
                 ("+0.05s", lambda: self.b_shift(0.05), ""),
                 ("−0.01s", lambda: self.b_shift(-0.01), ""),
@@ -956,7 +971,7 @@ class Editor(QMainWindow):
             ("Vocal", ["timing"], [
                 ("Vocal view", self.b_vocal_view, "Isolate the vocal with "
                  "demucs and show its spectrogram, with marks where singing "
-                 "starts and stops. Needs torch, torchaudio and demucs."),
+                 "starts and stops. Needs torch and demucs."),
                 ("Spectrogram", self.b_spectrogram, "Show the full mix's "
                  "spectrogram. Vocal view is better for finding word starts."),
                 ("Marks", self.b_vocal_marks, "Show or hide the marks."),
@@ -1013,7 +1028,7 @@ class Editor(QMainWindow):
         self.play_btn.clicked.connect(self.toggle)
         self._set_play_btn()
         put(self.play_btn)
-        self.clock_lbl = QLabel("0:00.000")
+        self.clock_lbl = Clock("0:00.000")
         self.clock_lbl.setFont(T.font(15, 500, mono=True))
         self.clock_lbl.setMinimumWidth(T.px(108))
         self.clock_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -1110,8 +1125,7 @@ class Editor(QMainWindow):
         self.lag_box.setSuffix(" ms")
         self.lag_box.setValue(float(K.config().get("tap_lag_ms", 0.0)))
         OD.mode = str(K.config().get("out_delay", "auto"))
-        self.lag_box.setToolTip(
-            "Your reaction time. Tapped times are moved earlier by this much.")
+        self.lag_box.setToolTip(settings.TAP_LAG_NOTE)
         self.lag_box.valueChanged.connect(
             lambda v: K.remember(tap_lag_ms=float(v)))
         put(self.lag_box)
@@ -1599,6 +1613,10 @@ class Editor(QMainWindow):
             self.wave.unsetCursor()
         if "out_delay" in changed:
             OD.mode = str(cfg.get("out_delay", "auto"))
+        if "out_delay_ms" in changed:
+            self._hand_keep(cfg.get("out_delay_ms", 0.0))
+        if "play_engine" in changed:
+            self.say("the audio engine changes when the editor next starts")
         if "tap_lag_ms" in changed:
             self.lag_box.setValue(float(cfg.get("tap_lag_ms", 0.0)))
         if "drag_preroll" in changed:
@@ -1612,6 +1630,10 @@ class Editor(QMainWindow):
             self.fill_bar()
         if "rate" in changed and not self.rate_slider.isSliderDown():
             self.bump_rate_to(float(cfg.get("rate", 1.0)))
+        if {"fps_cap", "fps_cap_play"} & set(changed):
+            self._caps = settings.fps_caps(cfg)
+        if "wave_scroll" in changed:
+            self._wave_scroll()
         if "gpu" in changed:
             # After the click that changed it has been handled: turning it
             # on throws the native window away.
@@ -1652,6 +1674,10 @@ class Editor(QMainWindow):
         else:
             waited = 0.0
         pos = max(0.0, self.player.position() - self.tap_lag() - waited)
+        if self.wave.scrub_at is not None:
+            # Scrubbing: the word goes where the playhead is (and the sound
+            # with it), no reaction time to take off.
+            pos, waited = self.wave.scrub_at, 0.0
         if waited:
             _flog("tap-waited", ms=round(waited * 1000.0, 1))
         self.push_undo()
@@ -1723,6 +1749,8 @@ class Editor(QMainWindow):
             voice = at[1] if at is not None else 0
         if vocal is None or not bool(cfg.get("tap_attack_snap", False)):
             return pos, ""
+        if self.wave.scrub_at is not None:
+            return pos, ""          # placed by hand at the playhead: left there
         if voice and not bool(cfg.get("tap_attack_adlibs", False)):
             return pos, ""
         reach = float(cfg.get("tap_attack_reach", 40.0)) / 1000.0
@@ -1960,6 +1988,8 @@ class Editor(QMainWindow):
 
     def now(self) -> float:
         """The moment a gesture just happened, in lyric time."""
+        if self.wave.scrub_at is not None:
+            return self.wave.scrub_at
         return max(0.0, self.player.position() - self.tap_lag())
 
     def preroll(self) -> float:
@@ -2283,6 +2313,52 @@ class Editor(QMainWindow):
         K.remember(wave_folded=folded)
 
     # -------------------------------------------------------------- sources
+    def _scrub_pace(self) -> None:
+        """How often scrubbing the strip seeks: a local file every frame or
+        so; Spotify goes through its client, so far less often."""
+        wave, player = getattr(self, "wave", None), getattr(self, "player", None)
+        if wave is not None and player is not None:
+            local = getattr(player, "kind", None) == "local"
+            wave.scrub_every = 0.05 if local else 0.25
+
+    def _scrub_began(self, t: float) -> None:
+        """A local file is heard from under the pointer through the scrubber
+        (see scrub), the player paused meanwhile and only seeked on letting
+        go. Spotify, or a file not decoded for it yet, seeks as it goes."""
+        self._scrub_resume = None
+        self._scrub_voiced = False
+        p = self.player
+        if getattr(p, "kind", None) != "local":
+            return
+        # A local song never plays on under a scrub, heard or not.
+        self._scrub_resume = p.playing()
+        if self._scrub_resume:
+            p.toggle()
+        cfg = K.config()
+        if not cfg.get("scrub_audio", True):
+            return
+        path = p.heard()
+        if not self.scrubber.ready(path):
+            self.scrubber.load(path)        # heard from the next scrub on
+            return
+        self.wave.scrub_seeks = False
+        self._scrub_voiced = True
+        out = getattr(p, "out", None)
+        self.scrubber.begin(t, out.device() if out is not None else None,
+                            out.volume() if out is not None else 1.0,
+                            pitch=bool(cfg.get("scrub_pitch", True)))
+
+    def _scrub_ended(self, t: float) -> None:
+        if self._scrub_resume is None:
+            return
+        if self._scrub_voiced:
+            self.scrubber.end()
+            self.seek(t)                    # the strip seeked as it went otherwise
+        self._scrub_voiced = False
+        if self._scrub_resume:
+            self.player.toggle()
+        self._scrub_resume = None
+
     def set_source(self, kind: str) -> None:
         """Swap what the words are timed against; a no-op when nothing changes,
         so the player is not rebuilt."""
@@ -2306,12 +2382,62 @@ class Editor(QMainWindow):
                 self.say(f"cannot reach Spotify — {exc}")
                 self.player = Player(self)
         self._rate_enabled(kind == "local")
+        self._scrub_pace()
         if kind == "local":
             self.player.set_volume(float(K.config().get("volume", 0.9)))
         self.sync_volume()
         self.sync_vocal_mix()
+        self._hand_sync()
         self.player.changed.connect(self._track_changed)
         self._track_changed()
+
+    # ------------------------------------------- output delay set by hand
+    # editor.json keeps out_delay_by {output name: ms}; out_delay_ms is the
+    # entry of the output in use, the key both settings windows show and set.
+    @staticmethod
+    def _hand_table() -> dict:
+        got = K.config().get("out_delay_by")
+        out = {}
+        for name, ms in (got.items() if isinstance(got, dict) else ()):
+            try:
+                out[str(name)] = float(ms)
+            except (TypeError, ValueError):
+                pass
+        return out
+
+    def _hand_sync(self) -> None:
+        """Load the table into the player and show this output's entry."""
+        by = self._hand_table()
+        PLAYER.BY_HAND.clear()
+        PLAYER.BY_HAND.update({k: v / 1000.0 for k, v in by.items()})
+        name = self.player.out_name()
+        settings.OUT_NAME = name
+        want = by.get(name, 0.0)
+        try:
+            shown = float(K.config().get("out_delay_ms", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            shown = None
+        if shown != want:
+            K.remember(out_delay_ms=want)
+
+    def _hand_keep(self, ms) -> None:
+        """A new value for the output in use, from either settings window."""
+        try:
+            ms = float(ms or 0.0)
+        except (TypeError, ValueError):
+            return
+        name = self.player.out_name()
+        by = self._hand_table()
+        if abs(by.get(name, 0.0) - ms) < 1e-6:
+            return
+        by[name] = ms
+        # Soon: the drawer's slider sends one per step while it is dragged.
+        K.remember_soon(out_delay_by=by)
+        PLAYER.BY_HAND[name] = ms / 1000.0
+        said = f"extra output delay for {name or 'this output'}: {ms:.0f} ms"
+        if self.player.kind == "local" and self.doc.timed_lines():
+            said += " — times already placed were tapped against the old one"
+        self.say(said)
 
     def _track_changed(self) -> None:
         name = " — ".join(x for x in (self.player.artist(), self.player.title()) if x)
@@ -2519,6 +2645,8 @@ class Editor(QMainWindow):
                 return
             self.wave.env, length = res
             self.wave.length = length or self.player.duration()
+            if getattr(self.player, "kind", None) == "local":
+                self.scrubber.load(self.player.heard())
             self.wave.update()
             self.say(f"waveform ready — {self.wave.length:.0f}s")
             self.collab.envelope_ready()
@@ -2642,7 +2770,9 @@ class Editor(QMainWindow):
             self.push_undo()
             self.doc = doc
             self._song_gen += 1
-            self.path = pathlib.Path(path) if path else None
+            # A copy in the cache is not where to save: Save asks, in lyrics/made/.
+            self.path = (pathlib.Path(path) if path and not saves.in_cache(path)
+                         else None)
             self.song_id = None
             from . import syllables as SY
             SY.let_go_all()
@@ -2793,7 +2923,11 @@ class Editor(QMainWindow):
         if cut:
             said += f" — {cut} hyphenated word{'s' if cut != 1 else ''} split"
         self._stash_current("replaced")
-        self.doc, self.path = doc, pathlib.Path(path)
+        # Mild Lyrics hands a song over as a copy in its cache (home_page.
+        # time_in_editor); keeping that as the file sent every Ctrl+S there.
+        # Opened, but not saved to: the first Save asks, in lyrics/made/.
+        self.doc = doc
+        self.path = None if saves.in_cache(path) else pathlib.Path(path)
         self.song_id = None
         self._undo.clear()
         self._redo.clear()
@@ -3167,7 +3301,10 @@ class Editor(QMainWindow):
         self.fill_bar()
         if relayout:
             self.list.relayout(force=True)
-        self.list.viewport().update()
+            self.list.viewport().update()
+        else:
+            # A tap or a nudge: only the rows it changed (see LineList.touch).
+            self.list.touch()
         self.wave.shown = self.list.selected_rows()
         self.wave.cursor = self.list.cursor
         if relayout:
@@ -3204,7 +3341,21 @@ class Editor(QMainWindow):
     def _moving(self) -> bool:
         """Whether the frames have anything to animate: the song, or a drag."""
         return (self.player.playing() or self.bar.dragging()
-                or self.list.mode == "preview")
+                or self.list.mode == "preview"
+                or getattr(self.player, "gliding", lambda: None)() is not None)
+
+    def _wave_scroll(self) -> None:
+        """Setting "wave_scroll": how the waveform moves (waveform.SCROLLS)."""
+        got = str(K.config().get("wave_scroll", "sharp"))
+        self.wave.scroll = got if got in waveform.SCROLLS else "sharp"
+        self.wave.update()
+
+    def _frame_cap(self) -> float:
+        """The most frames a second, 0 for the screen's rate: the settings
+        "fps_cap", or "fps_cap_play" while the song plays. Asked before every
+        frame, so kept from the config file rather than read from it."""
+        cap, playing = self._caps
+        return playing if self.player.playing() else cap
 
     def frame_pos(self) -> float:
         """Where the song is at the time of the frame being drawn -- see
@@ -3215,6 +3366,12 @@ class Editor(QMainWindow):
         if self.player.playing():
             rate = float(getattr(self.player, "_rate", 1.0) or 1.0)
             pos = max(0.0, pos + self.frames.lag() * rate)
+        else:
+            # Just after a pause the playhead runs on to where the sound stops.
+            glide = getattr(self.player, "gliding", None)
+            got = glide(self.frames.lag()) if glide is not None else None
+            if got is not None:
+                pos = got
         return pos
 
     def _frame(self) -> None:
@@ -4416,7 +4573,8 @@ class Editor(QMainWindow):
 
     def b_offset(self) -> None:
         """Shift the selection (or every line) by a typed amount; Measure hears
-        the voice's lateness against these timings (AA.lyric_offset)."""
+        the voice's lateness against these timings (AA.lyric_offset); Match
+        Spotify finds how far Spotify's copy sits from the file (spotify_match)."""
         rows = self.list.selected_rows()
         dlg = QDialog(self)
         dlg.setWindowTitle("Offset")
@@ -4427,7 +4585,7 @@ class Editor(QMainWindow):
         box.addWidget(what)
         bar = QHBoxLayout()
         spin = QDoubleSpinBox()
-        spin.setRange(-30.0, 30.0)
+        spin.setRange(-90.0, 90.0)
         spin.setDecimals(3)
         spin.setSingleStep(0.01)
         spin.setSuffix(" s")
@@ -4435,6 +4593,12 @@ class Editor(QMainWindow):
         meas = QPushButton("Measure")
         meas.setToolTip("Measure the offset from the audio.")
         bar.addWidget(meas)
+        spot = QPushButton("Match Spotify")
+        spot.setToolTip(
+            "How far Spotify's copy of the song sits from the file these words "
+            "were timed on. Have Spotify on this song (playing or paused): its "
+            "own analysis of the track is lined up with the file. Nothing is played.")
+        bar.addWidget(spot)
         use = QPushButton("Use")
         use.setEnabled(False)
         bar.addWidget(use)
@@ -4443,6 +4607,12 @@ class Editor(QMainWindow):
         heard.setProperty("hint", "1")
         heard.setWordWrap(True)
         box.addWidget(heard)
+        stretch = QCheckBox("")
+        stretch.setToolTip(
+            "Spotify's copy plays at another speed: stretch every time to it "
+            "(time × the factor + the shift in the box) instead of only shifting.")
+        stretch.hide()
+        box.addWidget(stretch)
         btns = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
                                 | QDialogButtonBox.StandardButton.Cancel)
         btns.accepted.connect(dlg.accept)
@@ -4450,11 +4620,36 @@ class Editor(QMainWindow):
         box.addWidget(btns)
         alive = [True]
         got_delta = [0.0]
+        got_warp = [None]       # spotify_match's warp, while its box is offered
+
+        def no_warp() -> None:
+            got_warp[0] = None
+            stretch.hide()
+
+        def suggested() -> float:
+            w = got_warp[0]
+            return float(w["at"]) if w and stretch.isChecked() else got_delta[0]
+
+        def flip(_state) -> None:
+            """The box's other answer in the spin, if it still holds this one's."""
+            w = got_warp[0]
+            if w is None:
+                return
+            was = got_delta[0] if stretch.isChecked() else float(w["at"])
+            if abs(spin.value() - was) < 5e-4:
+                spin.setValue(suggested())
+
+        stretch.stateChanged.connect(flip)
+
+        def idle(on: bool) -> None:
+            meas.setEnabled(on)
+            spot.setEnabled(on)
 
         def measured(res, err) -> None:
             if not alive[0]:
                 return
-            meas.setEnabled(True)
+            idle(True)
+            no_warp()
             if err or not res:
                 heard.setText(f"Nothing heard — {err or f'needs {AA.OFFSET_MIN_ANCHORS}+ entries after a silence in these lines'}.")
                 return
@@ -4484,15 +4679,70 @@ class Editor(QMainWindow):
                 return AA.lyric_offset(vr, L.sung_spans(lines), L.anchors_of(lines)) if vr else {}
 
             if self.run(job, measured, lane="offset"):
-                meas.setEnabled(False)
+                idle(False)
                 heard.setText("Listening…")
 
+        file_name = [""]
+
+        def matched(res, err) -> None:
+            if not alive[0]:
+                return
+            idle(True)
+            if err or not res:
+                why = (err.split(": ", 1)[-1] if err else
+                       f"couldn't read {file_name[0]}").rstrip()
+                heard.setText("Couldn't match Spotify — " + why
+                              + ("" if why.endswith(("?", "!", ".")) else "."))
+                return
+            text, usable = _spotify_said(res, file_name[0])
+            if self.player.kind == "spotify":
+                text += (" (The editor is following Spotify: lines tapped along "
+                         "to it are already on its clock.)")
+            heard.setText(text)
+            if usable:
+                got_delta[0] = float(res["delta"])
+                use.setEnabled(True)
+            w = res.get("warp")
+            if w:
+                got_warp[0] = w
+                stretch.setText(f"Warp to Spotify's speed: times × {float(w['scale']):.5f}, "
+                                f"plus the shift in the box")
+                stretch.setChecked(True)
+                stretch.show()
+
+        def match_spotify() -> None:
+            path = self.player.audio_path() or getattr(self.wave, "_from", "")
+            if not path:
+                heard.setText("Open the audio these words were timed on first — "
+                              "it is what Spotify's copy is compared with.")
+                return
+            file_name[0] = pathlib.Path(path).name
+            port = int(getattr(self.args, "port", 9222) or 9222)
+
+            def job(_say):
+                from . import spotify_match as SM
+                track = SM.spotify_track(port)
+                got = SM.measure(path, track)
+                return dict(got, track=track) if got else {}
+
+            if self.run(job, matched, lane="offset"):
+                idle(False)
+                use.setEnabled(False)
+                no_warp()
+                heard.setText("Lining the file up with what Spotify is playing…")
+
         meas.clicked.connect(measure)
-        use.clicked.connect(lambda: spin.setValue(got_delta[0]))
+        spot.clicked.connect(match_spotify)
+        use.clicked.connect(lambda: spin.setValue(suggested()))
         ok = dlg.exec() == QDialog.DialogCode.Accepted
         alive[0] = False
         delta = round(spin.value(), 3)
-        if ok and delta:
+        warp = got_warp[0] if stretch.isChecked() else None
+        if ok and warp:
+            self.push_undo()
+            self.do(ops.warp(self.doc, rows or range(len(self.doc.lines)),
+                             float(warp["scale"]), delta), structural=False)
+        elif ok and delta:
             self.push_undo()
             self.do(ops.shift(self.doc, rows or range(len(self.doc.lines)), delta),
                     structural=False)
@@ -4524,6 +4774,10 @@ class Editor(QMainWindow):
         self.wave.update()
 
     def toggle(self) -> None:
+        if self.wave.scrub_at is not None:
+            # Not under a scrub: the playhead is the pointer's until let go.
+            self.say("let go of the playhead to play")
+            return
         self.player.toggle()
 
     # ---------------------------------------------------------------- storage
@@ -4591,7 +4845,7 @@ class Editor(QMainWindow):
 
         bar = QHBoxLayout()
         creds = QPushButton("Forget credentials")
-        creds.setToolTip("Your Genius token and the saved Apple Music "
+        creds.setToolTip("Your Genius access token and the saved Apple Music "
                          "key.")
         creds.clicked.connect(lambda: self._forget_creds(dlg))
         bar.addWidget(creds)
@@ -4615,7 +4869,7 @@ class Editor(QMainWindow):
         if QMessageBox.question(
                 parent, "Forget credentials",
                 "Forget " + " and ".join(held) + "?\n\n"
-                "The Apple key re-fetches itself. The Genius token is yours "
+                "The Apple key re-fetches itself. The Genius access token is yours "
                 "and would have to be typed in again.") != \
                 QMessageBox.StandardButton.Yes:
             return
@@ -5138,7 +5392,7 @@ class Editor(QMainWindow):
         if said is None:
             if self._undo:
                 self._undo.pop()
-            import spicy_lyrics as SLx
+            import lyric_doc as SLx
             words = [s.text for ln in self.doc.lines for g in ln.groups()
                      for s in g.syls]
             self.say("every syllable already has a reading" if
@@ -5173,7 +5427,7 @@ class Editor(QMainWindow):
         title = str(self.doc.meta.get("Title") or self.player.title() or "")
         artist = str(self.doc.meta.get("Artist") or self.player.artist() or "")
         if not token:
-            self.say("From Genius needs a Genius token — set one in Mild "
+            self.say("From Genius needs a Genius access token — set one in Mild "
                      "Lyrics' Settings ▸ Romanisation")
             return
         ja = ops.japanese(self.doc)
@@ -5362,6 +5616,7 @@ class Editor(QMainWindow):
             self._vol_save.stop()
             self._keep_volume()
         K.flush()
+        self.scrubber.close()
         # Before the player is let go: leaving must not redraw and push again.
         self.collab.leave(closing=True)
         self.discord_status.stop()
@@ -5374,6 +5629,8 @@ class Editor(QMainWindow):
             self.link.wait_sent()
         if hasattr(self.player, "close"):
             self.player.close()
+        import supervise as SV
+        SV.down()                                # quitting: a crash from here on is not restarted
         ev.accept()
 
 
@@ -5406,6 +5663,48 @@ def _rows_scroller(widget) -> QScrollArea:
     area.setFrameShape(QFrame.Shape.NoFrame)
     area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
     return area
+
+
+def _spotify_said(res: dict, name: str) -> tuple[str, bool]:
+    """spotify_match's answer in a sentence, and whether its shift is worth
+    offering (not when the two do not look like one recording)."""
+    def mmss(s: float) -> str:
+        return f"{int(s // 60)}:{s % 60:04.1f}"
+
+    tr = res.get("track") or {}
+    song = f"“{tr['name']}”" if tr.get("name") else "copy"
+    if tr.get("name") and tr.get("artist"):
+        song += f" by {tr['artist']}"
+    d, why = float(res["delta"]), res.get("why")
+    n, ok = int(res.get("stretches") or 0), int(res.get("agree") or 0)
+    if why == "sure":
+        text = (f"Spotify's {song} sits {d:+.3f}s from {name}: {ok} of {n} "
+                f"stretches agree, within {res.get('spread_ms') or 0:.0f} ms. Sure.")
+    elif why == "edit":
+        a, b = res.get("fits") or (0.0, 0.0)
+        text = (f"Spotify's {song} fits {d:+.3f}s from {name} only from "
+                f"{mmss(a)} to {mmss(b)} ({ok} of {n} stretches): the two look "
+                f"like different edits, so no one shift fits it all.")
+    elif why == "speed":
+        ms = float(res.get("drift_ms_min") or 0.0)
+        w = res.get("warp")
+        rate = (f"{abs(ms):.0f} ms a minute" if abs(ms) < 600
+                else f"{abs(ms) / 600:.1f}%")
+        text = (f"Spotify's {song} runs {'slower' if ms > 0 else 'faster'} than "
+                f"{name}, by about {rate}")
+        if w:
+            text += (f" (×{float(w['scale']):.5f}). Warped to that and shifted "
+                     f"{float(w['at']):+.3f}s, {w['agree']} of {w['stretches']} "
+                     f"stretches agree, within {w.get('spread_ms') or 0:.0f} ms. Sure.")
+        else:
+            text += f": {d:+.3f}s fits only part of the song."
+    else:
+        text = (f"Spotify's {song} doesn't line up with {name}. Is Spotify "
+                f"on this same song?")
+    a, b = res.get("local_len"), res.get("spotify_len")
+    if a and b and abs(a - b) >= 0.5:
+        text += f" (Lengths: {mmss(a)} here, {mmss(b)} on Spotify.)"
+    return text, why != "unlike"
 
 
 def _offset_lines(doc, rows) -> list[dict]:
@@ -5489,6 +5788,48 @@ def _shrinkable(label: QLabel, most: int) -> None:
                         QSizePolicy.Policy.Preferred)
 
 
+class Clock(QLabel):
+    """The transport's time, which changes thirty times a second while the
+    song plays. A QLabel's setText asks its layout to measure again on every
+    change; here that was the toolbar's Wrap packed twelve times over, ~360
+    packings a second. The text Qt knows stays a widest-case template, so
+    the label's size never changes, and the time is drawn over its style
+    sheet's box by paintEvent: a new time is a repaint of the clock only.
+
+    The template is the time with every digit a 0 -- the font is mono, so it
+    is exactly as wide -- and changes, with one measuring, only when the time
+    gains or loses a digit (past 10:00)."""
+
+    def __init__(self, text: str = "", parent=None) -> None:
+        super().__init__(self._shape(text), parent)
+        self._shown = text
+
+    @staticmethod
+    def _shape(text: str) -> str:
+        return "".join("0" if c.isdigit() else c for c in text)
+
+    def text(self) -> str:                               # noqa: D102
+        return self._shown
+
+    def setText(self, text: str) -> None:                # noqa: N802 (Qt name)
+        if text == self._shown:
+            return
+        self._shown = text
+        shape = self._shape(text)
+        if shape != super().text():
+            super().setText(shape)          # a new width: measured once
+        self.update()
+
+    def paintEvent(self, _ev) -> None:                    # noqa: N802 (Qt name)
+        p = QPainter(self)
+        # The style sheet's background, border and radius: QLabel's own way.
+        self.drawFrame(p)
+        self.style().drawItemText(p, self.contentsRect(), int(self.alignment()),
+                                  self.palette(), self.isEnabled(), self._shown,
+                                  QPalette.ColorRole.WindowText)
+        p.end()
+
+
 class Caption(QLabel):
     """A one-line label that asks for its width but is cut with an ellipsis
     rather than widening the window."""
@@ -5563,6 +5904,49 @@ def _flog(event: str, **kw) -> None:
         pass
 
 
+def _watch_for_crashes(win: "Editor") -> None:
+    """Started by supervise.py's parent: tell it what is open, and after a crash
+    open it again -- the last autosave (30s at most) when it had unsaved work."""
+    import os
+    import supervise as SV
+    import lyrics_gui as L
+    if not SV.supervised():
+        return
+
+    def tell() -> None:
+        SV.up(log=str(L.LOG_FILE[0]) if L.LOG_FILE else None,
+              lyric=str(win.path) if win.path else "",
+              audio=str(getattr(win.player, "path", "") or "") if win.player.kind == "local" else "",
+              dirty=bool(win.dirty and win.doc.lines))
+
+    tell()
+    win._crash_watch = QTimer(win, interval=2000, timeout=tell)
+    win._crash_watch.start()
+    note = SV.recovered()
+    if not note:
+        return
+
+    def back() -> None:
+        audio, lyric = note.get("audio") or "", note.get("lyric") or ""
+        if audio and os.path.exists(audio):
+            win.open_audio(audio)
+        if note.get("dirty"):
+            started = float(note.get("started") or 0)
+            kept = next((e for e in backups.entries()
+                         if e["why"] == "working" and e["when"] >= started), None)
+            doc = read_lyric(str(kept["path"]))[0] if kept else None
+            if doc is not None:
+                win.take_doc(doc, "the editor closed unexpectedly — your last autosave is back",
+                             False, path=lyric if lyric and os.path.exists(lyric) else "", cut=False)
+                win.dirty = True                 # not saved to the file yet
+                return
+        if lyric and os.path.exists(lyric):
+            win.open_lyric(lyric)
+        win.say("the editor closed unexpectedly and was restarted")
+
+    QTimer.singleShot(500, back)
+
+
 def _hrule() -> QFrame:
     f = QFrame()
     f.setFrameShape(QFrame.Shape.HLine)
@@ -5590,10 +5974,13 @@ def main(argv=None) -> int:
     os.environ["PIPEWIRE_PROPS"] = ('{ application.name = "Mild Lyrics TTML Editor" application.icon_name = '
                                     f'"multimedia-player" application.process.binary = "ttml-editor" '
                                     f'application.process.id = "{os.getpid()}" }}')
-    app = QApplication(sys.argv[:1])
+    app = QApplication(sys.argv[:1] + GC.platform_args())
+    GC.settle_fonts(app)
     app.setApplicationName("Mild Lyrics TTML Editor")
+    app.setDesktopFileName("ttml-editor")   # Wayland app_id: ttml-editor.desktop's name and icon in the task manager
     win = Editor(args)
     win.show()
+    _watch_for_crashes(win)
     return app.exec()
 
 

@@ -12,7 +12,7 @@ _HERE = pathlib.Path(__file__).resolve().parent
 sys.path[:0] = [str(p) for p in (_HERE.parent / "mild-lyrics", _HERE.parent)
                 if str(p) not in sys.path]
 
-import spicy_lyrics as SL       # noqa: E402
+import lyric_doc as SL       # noqa: E402
 
 from .model import Doc, Group, Line, Syl  # noqa: E402
 
@@ -900,6 +900,35 @@ def shift(doc: Doc, indices, delta: float) -> str | None:
                     setattr(ln, attr, max(0.0, v + delta))
     return (f"{delta:+.2f}s" if round(delta, 2) == round(delta, 3)
             else f"{delta:+.3f}s") if hit else None
+
+
+def warp(doc: Doc, indices, scale: float, at: float) -> str | None:
+    """Put lines on a copy of the song played at another speed: every time t
+    becomes t * scale + at (shift's rows, line and voice alike)."""
+    def to(t: float) -> float:
+        return max(0.0, t * scale + at)
+
+    hit = 0
+    for row in indices:
+        i, voice = row if isinstance(row, tuple) else (row, None)
+        if not 0 <= i < len(doc.lines):
+            continue
+        ln = doc.lines[i]
+        groups = (ln.groups() if voice is None
+                  else ([ln.groups()[voice]] if voice < len(ln.groups()) else []))
+        for g in groups:
+            for s in g.syls:
+                if s.timed:
+                    s.start = to(s.start)
+                    if s.end is not None:
+                        s.end = to(s.end)
+                    hit += 1
+        if voice in (None, 0):
+            for attr in ("start", "end"):
+                v = getattr(ln, attr)
+                if v is not None:
+                    setattr(ln, attr, to(v))
+    return f"warped ×{scale:.5f}, {at:+.3f}s" if hit else None
 
 
 def spread(doc: Doc, idx: int, voice: int = 0) -> str | None:
@@ -1916,7 +1945,7 @@ def from_first(doc: Doc, idx: int, voice: int = 0,
 # ------------------------------------------------------------- romanisation
 # Readings per syllable (Syl.roman) or per voice (Group.roman); typed ones are
 # never replaced, and the romaniser is the player's own
-# (spicy_lyrics.readings).
+# (lyric_doc.readings).
 PARTICLES_WRITTEN = {"は": "ha", "へ": "he", "を": "wo"}
 
 

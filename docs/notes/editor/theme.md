@@ -165,3 +165,9 @@ Comments lifted out of `editor/theme.py` on 2026-08-23, before the work that fol
 > Times and line numbers have to line up vertically down a column or
 > they cannot be compared at a glance, which is the only reason
 > anybody reads a column of times.
+
+## 2026-12-08: downloaded fonts registered as Mild Lyrics registers them
+
+`_load_app_fonts` uses gpu_canvas.register_fonts, so the editor gets a family's single weights
+where Mild Lyrics fetched them (on Linux its Outfit toolbar drew bolder than asked; lyrics_gui.md),
+not every .ttf in fonts/ at once. The old glob stays as the fallback without gpu_canvas.

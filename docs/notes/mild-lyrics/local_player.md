@@ -245,3 +245,86 @@ every 16 ms (two thirds of 240 Hz frames stood still); in the tray, every
 on their machine with the strip's rate probe (follow.log `strip`/`rate`):
 in the tray, 460 of ~480 frames still and 250 ms jumps per reading. Renamed
 the cache variable `kept`. In since 475bb28.
+
+## 2026-12-08: gapless that is gapless; Even out volume for songs Deezer lacks
+
+**Gapless.** The waiting song was played on the old one's EndOfMedia, and a QMediaPlayer told to
+play is heard ~0.17 s later (Windows, Qt 6.12's FFmpeg backend): every join had the same
+0.17 s of silence as with gapless off. `_blend_watch` now sets a precise timer, once the watch
+sees GAP_LEAD + GAP_LOOK (0.17 + 0.25 s) left, that plays the waiting song GAP_LEAD before the
+end at its own volume (`_gap_start`, follow.log `local-gapless`); the old song plays out and
+its EndOfMedia hands over as before (`_blend_swap`, which finds the spare already playing).
+Only with gapless on and crossfade off. Recorded from the laptop speakers (perf/out/play3,
+play4: a 330 Hz tone split across two files): the join had 168-177 ms of silence; now ~30 ms
+where both sound and at most a 19 ms dip. Not sample-exact: two players, two clocks.
+
+**Even out volume.** Songs without a Deezer loudness were not turned down at all, 3-6 dB over
+the rest. `_loudness(t)` gives Deezer's (`level`), else the loudness measured from the song's
+file (`measure`: the home page's `measure_loudness`, smart_fade.loudness through an Edges,
+kept in cache/home/measured-loudness.json): own files, and streams once kept. Both on the
+same scale (Deezer's gain is within 1.6 dB of the measured LUFS). `_cut_of`, `_cut_want` and
+the prefetch use it; a song still being measured starts uncut and glides down (LEVEL_GLIDE)
+once its loudness lands, as a late Deezer answer did.
+
+## 2026-12-09: gapless on one output
+
+With gapless on and crossfade off, songs now play on `gapless_player.GaplessPlayer`. It is one
+output, with the next song's samples written straight after the last one's (gapless_player.md).
+`_gap_fits(src)`: `gap_one`, gapless on, crossfade off, 1x, not casting, not a song for the
+Sing player, and ffmpeg found. `_load` calls `_gap_pick` around `_sing_pick` (off it first, so
+the Sing player never keeps it as the plain pair; onto it after). The plain pair waits in
+`_gap_whole` with its source let go.
+
+While it plays, `_blend_watch` hands over to `_gap_watch`. BLEND_LOAD 4 s before the end, it
+names the next song (`set_next(src, volume)`, follow.log `local-gap-next`). It names none
+when the queue, repeat, sleep or the settings say otherwise. What was named stands through a
+seek or a fresh link. `advanced` -> `_gap_on`: the queue moves on as `_blend_swap(start=True)`
+did (`local-step`, caller `gapless`), loading nothing. If the song it went on to is no longer
+next (the queue, repeat one or sleep changed in the last ~0.25 s), it gives way:
+`step(1, ended=True)`, or for repeat one this song again. A speed change moves off it at once
+(`_gap_leave`, through `_swap_player`). Turning crossfade on mid-song takes effect from the next
+load. At quit, `sing_close` closes it with the Sing players.
+
+The two-player path stays for `gap_one = False` and without ffmpeg. Its early start
+(GAP_LEAD) is now for files only: a stream waiting at 0:00 was heard ~0.2 s sooner than a
+file, so starting it 0.17 s early had both songs sounding for 0.21 s (from the speakers,
+three runs).
+Backup: `local_player.py.before-1209gapless`.
+
+## 2026-12-09: crossfade changed mid-song: onto the gapless player or off it then
+
+The pick above happened only when a song was loaded fresh (`_load` with nothing in hand).
+Songs that go on by themselves on two players (`_blend_swap`) never are, so after crossfade
+was turned on and off again, every later join stayed on two players until a song was skipped
+to. Seen in their log: the gapless player at 01:46 (`caller: gapless`), crossfade on at 01:49,
+and after it was turned off again, five joins (01:53-02:09) on two players (`local-gapless`).
+`home_page.set_blend` now calls `gap_recheck()`, which moves the song playing at once, where it
+is: onto the gapless player through `_swap_player`, keeping the plain pair in `_gap_whole`,
+or off it through `_gap_leave`. This is the same as turning Sing on or off, a moment's break
+at the click. It is left alone while a song loads, is cued, casts or is on a Sing player;
+their own `_load` picks at the next song. This replaces "turning crossfade on mid-song takes
+effect from the next load" above. Tests: `RecheckTests` (3) in tests/test_gapless_player.py.
+Backups: `local_player.py.before-1209recheck`, `home_page.py.before-1209recheck`.
+In the app (perf `gap_recheck`, muted, Meteora streams: smart crossfade, off at 4 s, smart at
+24 s, off at 28 s, then a seek to Don't Stay's end): each change moved the song at once, and
+it carried on from where it was. Its position stood still about 0.4 s onto the gapless player
+(ffmpeg starting on the stream), 0.07 s off it, and 0.2 s back on. Both joins after went through
+it (`caller: gapless`).
+
+## 2026-12-12: a stream error while loading froze the lyric clock
+Seen on Linux (In the End: lyrics stuck at 0:17, audio and animated art fine), but the code is shared.
+`_load` found no link, so it set `loading` and stopped the old source. That old source then reported
+"Could not open file" (relay 403), and `_error` treated it as the new song's, which started a refetch
+under the same key. The first link then came back through the refetch branch (`_switch`), so `loading`
+was never cleared. From then on, `reading()` said Paused at `_resume_at`. Each clicked line went
+through the early "held" seek path and re-armed `_resume_at`, so the audio never moved there either.
+Fix: `_error` ignores errors while `loading` is set. `on_resolved` takes the refetch branch only when the
+key isn't the one still loading, and the first-load path clears `_refetch` too.
+Test: tests/test_local_loading_refetch.py. Not caused by the direct (glwindow) presenter.
+
+## 2026-12-12: Qt's gain is 0 at volume 0
+
+`_level()` replaces the two `(1.0 if self._gain_one else MV.gain(...))`
+spots (`_base`, `_apply_gain`). At volume 0 it gives 0 even with
+`_gain_one`, so a mute (such as following the editor) holds on a new stream
+that the desktop mixer has not set yet. See mixer_volume.md, same date.

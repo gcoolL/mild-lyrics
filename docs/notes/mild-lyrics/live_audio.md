@@ -72,3 +72,14 @@ Docstrings shortened in `mild-lyrics/live_audio.py` on 2026-10-25. The full text
 > stream through parec on Linux, the output loopback through soundcard on
 > Windows. Nothing is kept; each hop becomes one row of what Beat reads.
 > Notes: docs/notes/mild-lyrics/live_audio.md.
+
+## 2026-12-08: whole() gives way to the next song
+
+Ten quick skips had six whole-song decodes (ffmpeg over the stream) going at once, each running
+to its end (up to 9 s) though only the last song's answer was wanted. Now only the newest ask is
+worked on: it waits `WHOLE_SETTLE` (1 s) first, and an ask overtaken by a newer one stops --
+`audio_analysis.decode(stop=)` kills its ffmpeg -- and emits `analysed(src, None)`.
+`on_analysed` forgets a src that ended so, so it is asked again on a return, and asks at once if
+that song is already back (A, B, A). Checked: five asks 0.3 s apart started one ffmpeg, four said
+None, the last was analysed; a decode stopped at 0.15 s returned in 0.23 s with its ffmpeg gone;
+A, B, A loaded A's beats.

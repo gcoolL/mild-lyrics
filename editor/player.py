@@ -23,6 +23,33 @@ sys.path[:0] = [str(p) for p in (_HERE.parent / "mild-lyrics", _HERE.parent)
 
 import out_delay as OD  # noqa: E402
 
+# Seconds of output delay set by hand, by output name: what out_delay cannot
+# see (a Bluetooth headset's radio and codec; anything off PipeWire). The app
+# fills it from editor.json's out_delay_by. Notes: mild-lyrics/out_delay.md.
+BY_HAND: dict[str, float] = {}
+
+# What a local file plays through, for players made from now on (editor.json's
+# play_engine; the app sets it): "ffmpeg", Mild Lyrics' gapless_player -- ffmpeg
+# decoding ahead into one output written by a high-priority thread, slowed down
+# through ffmpeg's rubberband -- or "qt", Qt's QMediaPlayer, as before 12-10.
+# Qt's dropped out on Windows (a 40 ms hole recorded 12-10) and its clock needs
+# the guessed corrections in out_delay; ffmpeg's says where its own sound is.
+ENGINE = "ffmpeg"
+
+# On a pause, how much of ffmpeg's sound past its clock stays in Qt's output
+# unplayed (it plays first on resume). 2026-12-11, Realtek speakers, matching
+# the recorded sound to the song: 34-38 ms; the resume picked up within ~7 ms
+# of the last sound out. Likely Qt's own buffer, so similar on other outputs,
+# but only that one was measured. Off Windows, unmeasured: None keeps the
+# paused playhead a full output delay back, as before.
+PAUSE_HELD = 0.036 if sys.platform == "win32" else None
+
+
+def default_out() -> str:
+    """The system's default output, by name ("" with none)."""
+    from PyQt6.QtMultimedia import QMediaDevices
+    return QMediaDevices.defaultAudioOutput().description()
+
 
 class Player(QObject):
     """The shape both ends share. Times are always seconds, always lyric time."""
@@ -86,19 +113,45 @@ class Player(QObject):
     def nudge(self, delta: float) -> None:
         self.seek(max(0.0, self.position() + delta))
 
+    def out_name(self) -> str:
+        """The output this plays to, which the hand-set delay is kept by."""
+        return default_out()
+
 
 # --------------------------------------------------------------------------
 class LocalPlayer(Player):
-    """A file on disk, through Qt's own audio output."""
+    """A file on disk: through ffmpeg into one output (gapless_player), or
+    Qt's own player -- see ENGINE."""
 
     kind = "local"
+    # Just after a pause: (when, where the playhead was); see gliding.
+    _glide: tuple | None = None
+    GLIDE = 0.3
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
+        from PyQt6.QtCore import QCoreApplication
         from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
-        self.out = QAudioOutput(self)
-        self.mp = QMediaPlayer(self)
+        self.engine, self._closed = "qt", False
+        if ENGINE == "ffmpeg":
+            import gapless_player as GP
+            if not GP.usable():
+                self.engine = "ffmpeg"
+        if self.engine == "ffmpeg":
+            GP.prewarm()
+            self.mp = GP.GaplessPlayer(self)
+            self.out = GP.GaplessOut(self.mp)
+            self.mp.gap.connect(self._gap)
+            app = QCoreApplication.instance()
+            if app is not None:             # its writer thread stopped before Qt goes
+                app.aboutToQuit.connect(self.close)
+        else:
+            self.out = QAudioOutput(self)
+            self.mp = QMediaPlayer(self)
         self.mp.setAudioOutput(self.out)
+        # Qt keeps the device it opened, so the name is read once.
+        self._out = self.out.device().description()
+        self.hand = True        # BY_HAND applies; the calibration turns it off
         self._vol = 0.9
         self._apply_volume()
         self.path = self._heard = ""
@@ -106,11 +159,30 @@ class LocalPlayer(Player):
         self._resume_at, self._resume_going = None, False
         self._rate = 1.0
         self._restart(0.0)
-        self.mp.positionChanged.connect(self._moved)
-        self.mp.playbackStateChanged.connect(lambda *_: self._moved(
-            self.mp.position()))
+        if self.engine == "qt":             # ffmpeg's position is read as it is
+            self.mp.positionChanged.connect(self._moved)
+            self.mp.playbackStateChanged.connect(lambda *_: self._moved(
+                self.mp.position()))
         self.mp.durationChanged.connect(lambda *_: self.changed.emit())
         self.mp.errorOccurred.connect(lambda *_: self.changed.emit())
+
+    def close(self) -> None:
+        """Stop ffmpeg's writer thread (a QThread must not outlive the app)."""
+        if self.engine == "ffmpeg" and not self._closed:
+            self._closed = True
+            try:
+                self.mp.close()
+            except RuntimeError:                         # already gone with its parent
+                pass
+
+    def _gap(self, late: float, silent: float, was: float, now: float) -> None:
+        """The writer ran later than its queue lasted: a hole in the sound."""
+        try:                                            # TEMPORARY follow log
+            import lyrics_gui as L
+            L.follow_log("editor", "engine-gap", late=late, silent=silent,
+                         queue_was=was, queue_now=now, rate=self._rate)
+        except Exception:                               # noqa: BLE001
+            pass
 
     def open(self, path: str) -> bool:
         p = pathlib.Path(path).expanduser()
@@ -154,8 +226,10 @@ class LocalPlayer(Player):
         if at is None:
             return
         st = self.mp.mediaStatus()
-        if st in (QMediaPlayer.MediaStatus.LoadingMedia,
-                  QMediaPlayer.MediaStatus.NoMedia):
+        # ffmpeg's takes a seek straight after the load, in order: not decoded
+        # from 0:00 first only to be thrown away.
+        if self.engine == "qt" and st in (QMediaPlayer.MediaStatus.LoadingMedia,
+                                          QMediaPlayer.MediaStatus.NoMedia):
             QTimer.singleShot(20, self._place)
             return
         self._resume_at = None
@@ -179,6 +253,7 @@ class LocalPlayer(Player):
         seeks while playing. `lag`: see toggle."""
         self._pos = self._floor = max(0.0, float(pos))
         self._lag = max(0.0, float(lag))
+        self._glide = None
         self._at = self._set_at = _now()
         self._waiting = self._at + self.WAIT if wait else None
         self._read_at = None
@@ -225,18 +300,60 @@ class LocalPlayer(Player):
     def held(self) -> bool:
         """Playing, but holding still until the file is heard to move (a
         seek or a resume -- see WAIT)."""
+        if self.engine == "ffmpeg":
+            return self.playing() and not self.mp.sounding()
         return (self.playing() and self._waiting is not None
                 and _now() < self._waiting)
 
     def position(self) -> float:
         """Where the sound is heard: the file clock less the output's own
-        delay (out_delay), while playing; never back before a seek or resume."""
+        delay (out_delay, plus this output's BY_HAND), while playing; never
+        back before a seek or resume."""
         p = self._file_pos()
         if not self.playing():
-            return max(0.0, p - self._lag)
-        d = (OD.for_source(self.heard(), OD.delay()) * self._rate
-             + OD.stretch(self._rate, self._compensated()))
+            x = self.gliding()
+            return max(0.0, p - self._lag) if x is None else x
+        if self.engine == "ffmpeg":
+            # Its clock is where its sound leaves Qt's output, whatever the
+            # file or the speed: only the output's own delay is left. The
+            # floor within 2 ms: a seek reaches the engine in whole ms, so it
+            # can start up to 1 ms short of it, and without the slack the
+            # playhead waited the whole delay back, then skipped ahead.
+            d = (OD.delay() + self.by_hand()) * self._rate
+            return (max(p - d, self._floor) if d and self._floor <= p + 0.002
+                    else p - d)
+        # Auto is taken as for a lossless file (what Calibrate's click track
+        # is), and a lossy file's own lead added on top: before 12-10 that
+        # lead came only out of auto, so on Windows (auto 0) an m4a ran ~30 ms
+        # early at 1x and ~45 at 0.69x.
+        d = ((OD.for_source(".wav", OD.delay()) + self.by_hand()) * self._rate
+             + OD.stretch(self._rate, self._compensated())
+             + OD.lossy_lead(self.heard(), self._rate))
         return max(p - d, self._floor) if d and self._floor <= p else p - d
+
+    def gliding(self, ahead: float = 0.0) -> float | None:
+        """For GLIDE seconds after a pause, where the playhead is `ahead`
+        seconds from now on its way to where the sound stops; else None."""
+        g = self._glide
+        if g is None or self.playing():
+            return None
+        run = _now() + ahead - g[0]
+        if run >= self.GLIDE:
+            return None
+        stop = max(0.0, self._file_pos() - self._lag)
+        return min(g[1] + max(0.0, run) * self._rate, stop)
+
+    def by_hand(self) -> float:
+        """Seconds of output delay set by hand for this output."""
+        return BY_HAND.get(self._out, 0.0) if self.hand else 0.0
+
+    def out_name(self) -> str:
+        return self._out
+
+    def use_device(self, dev) -> None:
+        """Play to this QAudioDevice."""
+        self.out.setDevice(dev)
+        self._out = self.out.device().description()
 
     def _compensated(self) -> bool:
         """Qt keeps the pitch at other rates (its default), through the stretcher."""
@@ -248,6 +365,10 @@ class LocalPlayer(Player):
 
     def _file_pos(self) -> float:
         """Where Qt is in the file: ahead of the sound by the output delay."""
+        if self.engine == "ffmpeg":
+            if self._resume_at is not None:              # a rendering swapped in
+                return self._resume_at
+            return min(self.duration() or 1e9, self.mp.position_s())
         if not self.playing():
             return self._pos
         now = _now()
@@ -280,7 +401,19 @@ class LocalPlayer(Player):
             # Frozen where the clock says, before Qt reports its own reading
             # of the pause -- which is within a few milliseconds of it now.
             # Shown where the sound was, not the file: the output delay held.
-            self._lag = self._file_pos() - self.position()
+            heard = self.position()
+            self._lag = self._file_pos() - heard
+            if self.engine == "ffmpeg" and PAUSE_HELD is not None:
+                # Not all of the output delay: most of what is past the clock
+                # still plays out, so held back that much the playhead sat
+                # behind the last sound heard (~30 ms at a 65 ms delay). Shown
+                # where that sound ends; on resume the floor holds it there
+                # until the sound comes back.
+                self._lag = min(self._lag, PAUSE_HELD * self._rate)
+                # Run on there with the sound rather than step: stepped, it
+                # skipped ahead twice (at the press, then ~25 ms on when the
+                # engine said where it stopped).
+                self._glide = (_now(), heard)
             self._pos, self._at = self._file_pos(), _now()
             self._waiting = None
             self.mp.pause()
@@ -288,12 +421,20 @@ class LocalPlayer(Player):
             # The heard clock runs on from where it stopped while the
             # file's next sound comes through the output.
             lag = self._lag
-            self._restart(self._pos, wait=True)
-            self._floor = max(0.0, self._pos - lag)
+            here = self._file_pos() if self.engine == "ffmpeg" else self._pos
+            self._restart(here, wait=True)
+            self._floor = max(0.0, here - lag)
             self.mp.play()
         self.changed.emit()
 
     def set_rate(self, rate: float) -> None:
+        if self.engine == "ffmpeg":
+            # Decoded again at the new speed from where the engine is (what
+            # is already on its way to the ears plays out first: nothing
+            # heard twice), held there as after a seek until it sounds.
+            self._rate = max(0.1, float(rate))
+            self.mp.set_tempo(self._rate)
+            return
         here = self._file_pos()
         self._rate = max(0.1, float(rate))
         self._pos, self._at = here, _now()

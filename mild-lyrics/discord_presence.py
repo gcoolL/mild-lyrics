@@ -72,6 +72,7 @@ DEFAULTS = {
     "discord_button": True,
     "discord_ad": False,
     "discord_listen": False,       # on: shares listen along by itself
+    "discord_only": False,         # on: no card for players but Mild Lyrics' own and Spotify
     "discord_app": "",
 }
 # The rows typed into: templates, and the application id.
@@ -172,6 +173,8 @@ def activity(state: dict, cfg: dict) -> dict | None:
     playhead and links; `cfg` the discord_* settings."""
     if not state or not state.get("title"):
         return None
+    if cfg.get("discord_only") and not state.get("ours", True):
+        return None                     # a browser, another music app: not ours to tell
     playing = bool(state.get("playing"))
     if not playing and paused_out(state, cfg):
         return None
@@ -563,9 +566,14 @@ class Covers:
     """Animated covers on the Worker, album by album, from a thread of its own;
     `url()` is "" until a GIF exists. Lookups are kept in `memo`."""
 
-    def __init__(self, memo: pathlib.Path, find, fetch_text, run, ua: str):
+    def __init__(self, memo: pathlib.Path, find, fetch_text, run, ua: str,
+                 rules: int = 0):
+        """`find(artist, album, title, old="")` gives the stream, "" for none,
+        or None when it could not ask; a cover found under `rules` older than
+        these is looked up once more, as `old`."""
         self.memo_path = memo
         self.find, self.fetch_text, self.run, self.ua = find, fetch_text, run, ua
+        self.rules = rules
         self._lock = threading.Lock()
         self._jobs: list = []
         self._busy: set = set()
@@ -592,7 +600,7 @@ class Covers:
         if not ART_HOST or not album.strip("|"):
             return
         got = self.memo.get(album) or {}
-        if got.get("on_host"):
+        if got.get("on_host") and not self._stale(got):
             return
         if (got and not got.get("source")
                 and time.time() - float(got.get("at") or 0) < COVER_MISS_TTL):
@@ -649,13 +657,27 @@ class Covers:
                     with self._lock:
                         self._busy.discard(job[0])
 
+    def _stale(self, got: dict) -> bool:
+        """A cover found under older matching rules, to be looked up again."""
+        return bool(got.get("source")) and int(got.get("rules") or 0) < self.rules
+
     def _one(self, album: str, artist: str, name: str, title: str) -> None:
-        source = (self.memo.get(album) or {}).get("source") or ""
-        if not source:
-            source = self.find(artist, name, title) or ""
-            self._note(album, source=source)
+        got = self.memo.get(album) or {}
+        source = got.get("source") or ""
+        if not source or self._stale(got):
+            found = self.find(artist, name, title, old=source)
+            if found is None:                 # noted as failed: asked again later
+                raise RuntimeError("Apple Music could not be asked")
+            if found != source:
+                self._note(album, source=found, on_host=False, ready_at=0,
+                           rules=self.rules)
+            else:
+                self._note(album, rules=self.rules)
+            source = found
             if not source:
                 return
+        if (self.memo.get(album) or {}).get("on_host"):
+            return                            # the same cover, already up
         where = f"{ART_HOST.rstrip('/')}/a/{cover_key(source)}.gif"
         if self._has(where):
             self._note(album, on_host=True)
@@ -751,6 +773,9 @@ def paint_preview(p, rect, act: dict | None, state: dict, cfg: dict,
     grey, white = QColor(181, 186, 193), QColor(242, 243, 245)
     if act is None:
         why = ("Nothing is playing" if not state.get("title") else
+               f"{state.get('player') or 'Another player'} — only Mild Lyrics "
+               "and Spotify are shown"
+               if cfg.get("discord_only") and not state.get("ours", True) else
                "Paused — hidden while paused"
                if not state.get("playing") and cfg["discord_paused"] == "hide"
                else "Paused — hidden after "

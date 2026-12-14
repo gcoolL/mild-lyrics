@@ -55,19 +55,16 @@ Formats:
           writes into it; nothing else discarded
 
 Usage:
-    ./spicy_lyrics.py get <trackid>               # any track, plain text
-    ./spicy_lyrics.py get                         # whatever Spotify is playing
-    ./spicy_lyrics.py get --format elrc           # word-synced (A2)
-    ./spicy_lyrics.py get --format lrc            # line-synced
-    ./spicy_lyrics.py get <trackid> --format json # the document itself
-    ./spicy_lyrics.py get --format elrc -o song.lrc
     ./spicy_lyrics.py keys                        # track ids fetched so far
-    ./spicy_lyrics.py dump ./lyrics-export        # export those, elrc
     ./spicy_lyrics.py watch                       # karaoke; overlapping lines and
                                                   #   backing vocals both shown
     ./spicy_lyrics.py watch --offset -0.3         # show lines 300ms earlier
     ./spicy_lyrics.py watch --split long          # also break up held words
     ./spicy_lyrics.py watch --no-karaoke          # plain line-at-a-time
+
+`get` and `dump` refuse: Spicy Lyrics' terms let its syncs be shown, never
+downloaded. The player's save (S) writes Apple Music's sync instead. `watch`
+shows them in a terminal only, and refuses a pipe or a redirect.
 
 None of that needs a key: Spicy Lyrics is asked through its relay (see
 LS._spicy_relayed), which spends a few seconds on a proof of work about once
@@ -3022,7 +3019,7 @@ def main() -> None:
 
     sub.add_parser("keys", help="track ids fetched to this machine so far")
 
-    g = sub.add_parser("get", help="lyrics for a track")
+    g = sub.add_parser("get", help="(refused: Spicy Lyrics syncs are not handed out)")
     g.add_argument("track", nargs="?", help="track id (default: currently playing)")
     g.add_argument("--format", choices=["text", "lrc", "elrc", "ttml", "json"], default="text")
     g.add_argument("--background", action="store_true", help="include backing vocals")
@@ -3030,13 +3027,15 @@ def main() -> None:
                    help="ask the API again even if this track is already held")
     g.add_argument("-o", "--out", help="write to file instead of stdout")
 
-    d = sub.add_parser("dump", help="export every track held here, one file each")
+    d = sub.add_parser("dump", help="(refused: Spicy Lyrics syncs are not handed out)")
     d.add_argument("outdir")
     d.add_argument("--format", choices=["text", "lrc", "elrc", "ttml", "json"], default="elrc")
     d.add_argument("--background", action="store_true")
     d.add_argument("--batch", type=int, default=100, help="entries read per page")
 
-    w = sub.add_parser("watch", help="follow lyrics live against playback position")
+    w = sub.add_parser("watch", help="follow lyrics live against playback position "
+                                     "(to a terminal only: Spicy Lyrics' terms let its syncs "
+                                     "be shown, not piped or saved)")
     w.add_argument("--interval", type=float, default=0.15)
     w.add_argument("--karaoke", action=argparse.BooleanOptionalAction, default=True,
                    help="highlight syllables as they are sung (default: on)")
@@ -3074,10 +3073,10 @@ def main() -> None:
                 sys.exit(f"{track}: {exc}")
             if not body:
                 sys.exit(f"Spicy Lyrics has no lyrics for {track}.")
-            if LS.community_sync(body):
-                sys.exit(f"{track}: a Spicy Lyrics community sync, which is "
-                         f"not handed out. The player's save (S) writes "
-                         f"Apple Music's instead.")
+            if LS.spicy_made(body):
+                sys.exit(f"{track}: a Spicy Lyrics sync, which is not handed "
+                         f"out. The player's save (S) writes Apple Music's "
+                         f"instead.")
             try:
                 text = render(body, a.format, a.background)
             except ValueError as exc:
@@ -3089,36 +3088,17 @@ def main() -> None:
                 print(text)
 
         elif a.cmd == "dump":
-            outdir = pathlib.Path(a.outdir)
-            outdir.mkdir(parents=True, exist_ok=True)
-            ext = {"text": "txt", "lrc": "lrc", "elrc": "lrc", "ttml": "ttml", "json": "json"}[a.format]
-            offset = written = held = 0
-            while True:
-                batch = LS.spicy_page(offset, a.batch)
-                if not batch:
-                    break
-                for e in batch:
-                    if LS.community_sync(e["body"]):
-                        held += 1
-                        continue
-                    try:
-                        body = render(e["body"], a.format, a.background)
-                    except Exception as exc:
-                        print(f"  skip {e['id']}: {exc}", file=sys.stderr)
-                        continue
-                    (outdir / f"{e['id']}.{ext}").write_text(body + "\n", encoding="utf-8")
-                    written += 1
-                offset += len(batch)
-                print(f"  {written} exported...", file=sys.stderr)
-            print(f"wrote {written} files to {outdir}", file=sys.stderr)
-            if held:
-                print(f"left out {held} community syncs -- those are not "
-                      f"handed out", file=sys.stderr)
-            if not written:
-                print("nothing held here yet -- `get` a few tracks first",
-                      file=sys.stderr)
+            # Everything held here came from the Spicy Lyrics API, whose
+            # terms let it be shown, never downloaded.
+            sys.exit("Spicy Lyrics syncs are not handed out as files. The "
+                     "player's save (S) writes Apple Music's instead.")
 
         elif a.cmd == "watch":
+            if not sys.stdout.isatty():
+                # Every line here is the Spicy Lyrics API's, and a pipe or a
+                # redirect is a copy of them (Terms 5: no export of any kind).
+                sys.exit("watch shows Spicy Lyrics syncs in a terminal only; it "
+                         "will not write them to a pipe or a file.")
             cdp = _player(a)
             colour = sys.stdout.isatty() and not a.no_colour and not os.environ.get("NO_COLOR")
             track, lines, unsynced = None, [], False

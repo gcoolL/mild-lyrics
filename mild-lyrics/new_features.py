@@ -21,9 +21,18 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 SETUP = ROOT / "mild-setup.py"
 
 
+def _plain_exe() -> pathlib.Path:
+    """This interpreter, or for one named for Task Manager (procname.py) the venv's pythonw.exe."""
+    try:
+        import procname
+        return pathlib.Path(procname.plain())
+    except Exception:                                       # noqa: BLE001
+        return pathlib.Path(sys.executable)
+
+
 def python() -> str:
     """The interpreter running the app, as one that prints (python.exe, not pythonw.exe)."""
-    exe = pathlib.Path(sys.executable)
+    exe = _plain_exe()
     if os.name == "nt" and exe.name.lower() == "pythonw.exe" and exe.with_name("python.exe").exists():
         exe = exe.with_name("python.exe")
     return str(exe)

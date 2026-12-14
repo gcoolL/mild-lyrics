@@ -1,22 +1,32 @@
 """An animated cover read off disk a few frames ahead of the clock, for Memory
-use "low": ~3 decoded frames instead of all of them (70-280MB), for ~1.8ms of
-a worker thread per frame. Looks like the frame list it replaces."""
+use "low" and, since 2026-12-10, "normal": ~3 decoded frames instead of all of
+them (70-280MB, and on the GPU canvas a texture for each as well), for a few ms
+of a worker thread per frame. Looks like the frame list it replaces."""
 from __future__ import annotations
 
 import threading
 
-from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QImage, QPixmap
+from PyQt6.QtCore import QSize, Qt
+from PyQt6.QtGui import QImage, QImageReader, QPixmap
 
 AHEAD = 3
 
 
 def decode(path: str, cap: int) -> QImage | None:
-    """One frame, no wider than cap. QImage only: safe off the GUI thread."""
-    img = QImage()
-    if not img.load(str(path)) or img.isNull():
+    """One frame, no wider than cap. QImage only: safe off the GUI thread.
+
+    Scaled while it is decoded: the JPEG reader reads it at a fraction of its
+    size and scales the rest of the way. 5.2ms against 7.2ms for a 720px frame
+    to 486 (2026-12-10, the machine busy), and no difference to see: 1.2/255
+    on average against loading it whole and smooth-scaling."""
+    reader = QImageReader(str(path))
+    size = reader.size()
+    if size.isValid() and size.width() > cap:
+        reader.setScaledSize(QSize(cap, max(1, round(size.height() * cap / size.width()))))
+    img = reader.read()
+    if img.isNull():
         return None
-    if img.width() > cap:
+    if img.width() > cap:               # a reader that could not tell its size first
         img = img.scaledToWidth(cap, Qt.TransformationMode.SmoothTransformation)
     return img
 

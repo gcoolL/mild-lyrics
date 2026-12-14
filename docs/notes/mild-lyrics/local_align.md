@@ -3033,3 +3033,11 @@ Comments lifted out of `mild-lyrics/local_align.py` on 2026-08-23, before the wo
 > whole, packaged divides, around divides in front of the r. What it did not
 > fix, and what no amount of it will: a chorus matched to the wrong repetition
 > is still 16.4 seconds out, and now it is 16.4 seconds out in syllables.
+
+## 2026-12-08: find(stop=)
+
+The stream resolver's search (`stream_source._candidates` -> `find`) ran its yt-dlp searches to
+the end after a skip past the song; the resolver only gave way between steps. `find(stop=)` now
+checks `stop()` before each search and every 0.2 s during one (`_run_until`), killing the
+process; the resolver passes `self._passed(k, urgent)`. Killing the venv stub ends the real
+python too (its launcher's job object): checked, none left.

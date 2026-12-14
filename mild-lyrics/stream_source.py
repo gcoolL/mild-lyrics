@@ -12,6 +12,7 @@ import concurrent.futures as CF
 import csv
 import functools
 import hashlib
+import html
 import io
 import json
 import pathlib
@@ -136,6 +137,20 @@ def norm(s: str) -> str:
 
 
 # ================================================================ Deezer
+def _dz_cover(*objs) -> str:
+    """The cover of the first of `objs` (Deezer albums or tracks) that has one. A pre-release's own
+    album object leaves cover_xl empty (Breaking Benjamin's Endless) but still names the image by
+    its md5_image, which the CDN serves."""
+    for o in objs:
+        if isinstance(o, dict) and (o.get("cover_xl") or o.get("cover_big")):
+            return o.get("cover_xl") or o.get("cover_big")
+    for o in objs:
+        md5 = o.get("md5_image") if isinstance(o, dict) else ""
+        if md5 and re.fullmatch(r"[0-9a-f]{32}", md5) and o.get("type", "album") in ("album", "track"):
+            return f"https://cdn-images.dzcdn.net/images/cover/{md5}/1000x1000-000000-80-0-0.jpg"
+    return ""
+
+
 def _dz_track(t: dict, album: dict | None = None) -> dict | None:
     if not isinstance(t, dict) or not t.get("id"):
         return None
@@ -146,7 +161,7 @@ def _dz_track(t: dict, album: dict | None = None) -> dict | None:
             "sub": ", ".join(n for n in names if n),
             "artists": [{"name": ar.get("name", ""), "uri": f"deezer:artist:{ar['id']}" if ar.get("id") else ""}],
             "album": al.get("title", ""), "album_uri": f"deezer:album:{al['id']}" if al.get("id") else "",
-            "art": al.get("cover_xl") or al.get("cover_big") or "", "ms": int(t.get("duration") or 0) * 1000,
+            "art": _dz_cover(al, t), "ms": int(t.get("duration") or 0) * 1000,
             "plays": int(t.get("rank") or 0), "isrc": t.get("isrc") or "", "kind": "track",
             "clean": t.get("explicit_content_lyrics") == 3,     # Deezer's 3: the edited (clean) cut
             "disc": int(t.get("disk_number") or 0), "no": int(t.get("track_position") or 0)}
@@ -158,23 +173,36 @@ def _dz_album(a: dict, artist: dict | None = None) -> dict:
     year = day[:4]
     return {"uri": f"deezer:album:{a['id']}", "kind": "album", "name": a.get("title", ""),
             "sub": ar.get("name", "") + (f" · {year}" if year and ar.get("name") else year), "year": year,
-            "art": a.get("cover_xl") or a.get("cover_big") or "", "type": (a.get("record_type") or "").lower(),
+            "artists": [{"name": ar.get("name", ""), "uri": f"deezer:artist:{ar['id']}"}] if ar.get("id") else [],
+            "art": _dz_cover(a), "type": (a.get("record_type") or "").lower(),
+            "date": day, "count": int(a.get("nb_tracks") or 0),
             "release": f"{day}T00:00:00" if day > time.strftime("%Y-%m-%d") else ""}   # out at local midnight
 
 
 def _dz_artist(a: dict) -> dict:
-    return {"uri": f"deezer:artist:{a['id']}", "kind": "artist", "name": a.get("name", ""), "sub": "Artist",
-            "art": a.get("picture_xl") or a.get("picture_big") or "", "fans": int(a.get("nb_fan") or 0)}
+    out = {"uri": f"deezer:artist:{a['id']}", "kind": "artist", "name": a.get("name", ""), "sub": "Artist",
+           "art": a.get("picture_xl") or a.get("picture_big") or "", "fans": int(a.get("nb_fan") or 0)}
+    if a.get("nb_album") is not None:       # left out where Deezer did not say: unknown is not none
+        out["n_albums"] = int(a.get("nb_album") or 0)
+    return out
 
 
 def best_artist(artists: list, name: str):
     """The artist called `name`: spelt exactly that first, then the best-known of the names that
-    only match without punctuation. Deezer lists "NF!" (48 fans) before NF (661k) for "NF"."""
+    only match without punctuation. Deezer lists "NF!" (48 fans) before NF (661k) for "NF".
+    An exact spelling with no albums of its own gives way to a better-known namesake that has some:
+    Deezer keeps a renamed artist's new spelling as an artist of guest credits alone ("JAŸ-Z", 3.9k
+    fans, 0 albums) beside the real page ("JAY Z", 3.6M fans, 67 albums) (2026-12-10)."""
     same = [a for a in artists if norm(a.get("name", "")) == norm(name)]
     if not same:
         return None
-    return max(same, key=lambda a: (a.get("name", "").casefold() == (name or "").casefold(),
+    pick = max(same, key=lambda a: (a.get("name", "").casefold() == (name or "").casefold(),
                                     int(a.get("fans") or 0)))
+    if pick.get("n_albums") == 0:
+        own = [a for a in same if a.get("n_albums") and int(a.get("fans") or 0) > int(pick.get("fans") or 0)]
+        if own:
+            return max(own, key=lambda a: int(a.get("fans") or 0))
+    return pick
 
 
 def spelt_like(hits: list, name: str, said):
@@ -219,6 +247,10 @@ def dz_search(q: str) -> dict:
     top = ""
     named = best_artist(artists, q)
     genre = genre_of(q)
+    album = None if genre else _named_album(q, albums, tracks, artists, named)
+    got = None if album is None else _album_leads(album, tracks, artists, albums)
+    if got is not None:
+        return got
     if genre and (named is None or named.get("fans", 0) < GENRE_OVER_FANS):
         got = dz_genre(genre, q)
         if got["tracks"]:
@@ -235,7 +267,21 @@ def dz_search(q: str) -> dict:
         said = _title_and_artist(q, tracks) or _catalogue_song(q, tracks)
         if said is not None:
             tracks = [t for t in tracks if t["uri"] != said["uri"]]
-            tracks = [said] + [t for t in tracks if t is not said]
+            # its other releases with it: "v0yager - starset" led with the album's, the single 14th
+            k = (_song_title_key(said.get("name", "")), (said.get("artists") or [{}])[0].get("uri"))
+            also = [t for t in tracks if (_song_title_key(t.get("name", "")),
+                                          (t.get("artists") or [{}])[0].get("uri")) == k]
+            if k[0] not in _song_title_key(q):              # found by its styled spelling: asked for by its own
+                by = (said.get("artists") or [{}])[0].get("name", "")    # ("voyager starset" had no single)
+                try:
+                    more = _laned(_get)(f"{DZ}/search?limit=10&q=" + urllib.parse.quote(
+                        f'artist:"{by}" track:"{said.get("name", "")}"')).get("data") or []
+                except (OSError, ValueError):
+                    more = []
+                have = {t["uri"] for t in tracks} | {said["uri"]}
+                also += [x for x in (_dz_track(r) for r in more) if x and x["uri"] not in have
+                         and (_song_title_key(x["name"]), (x.get("artists") or [{}])[0].get("uri")) == k]
+            tracks = [said] + also + [t for t in tracks if t is not said and t not in also]
             have = {a["uri"] for a in artists}
             artists = [dict(a, kind="artist", sub="Artist", art=f"{DZ}/artist/{_id(a['uri'])}/image?size=xl")
                        for a in said.get("artists") or [] if a.get("uri") and a["uri"] not in have] + artists
@@ -243,6 +289,108 @@ def dz_search(q: str) -> dict:
             tracks, artists = _title_points_to_artists(q, tracks, artists)
         top = tracks[0]["uri"]
     return {"tracks": tracks, "artists": artists, "albums": albums, "playlists": [], "top": top}
+
+
+def _album_base(name: str) -> tuple[str, bool]:
+    """An album's title as _song_title_key, an edition tag dropped ("Hybrid Theory (Bonus Edition)"),
+    and whether it had one."""
+    m = VERSION_TAG.match(name or "")
+    if m and (m.group(2) or m.group(3) or "").strip():
+        return _song_title_key(m.group(1)), True
+    return _song_title_key(name), False
+
+
+def _fans_of(uri: str, artists: list) -> int:
+    got = next((a for a in artists if a.get("uri") == uri), None)
+    if got is not None and got.get("fans"):
+        return int(got["fans"])
+    try:
+        return int(_get(f"{DZ}/artist/{_id(uri)}").get("nb_fan") or 0)
+    except (OSError, ValueError):
+        return 0
+
+
+def _named_album(q: str, albums: list, tracks: list, artists: list, named) -> dict | None:
+    """The album `q` names, by its title alone or with its artist's name, to lead the search.
+    "Hybrid Theory" led with a tribute act called that (74225) and its songs, Linkin Park's album
+    second in the albums row. Not a single, not where a song by someone else has that name ("numb"),
+    and not over an artist spelt exactly as typed who is at least as known (self-titled albums)."""
+    qk = _song_title_key(q)
+    if len(qk) < 3:
+        return None
+    hits = []
+    for i, a in enumerate(albums):
+        if a.get("type") == "single" or not a.get("artists"):
+            continue
+        key, edition = _album_base(a.get("name", ""))
+        ak = _song_title_key(a["artists"][0].get("name", ""))
+        if key and (qk == key or (ak and qk in (key + ak, ak + key))):
+            hits.append((edition, i, a))
+    if not hits:
+        return None
+    album = min(hits, key=lambda h: h[:2])[2]
+    lead = album["artists"][0].get("uri", "")
+    if named is not None and named.get("uri") == lead:
+        return None                         # self-titled ("Weezer"): the artist, whose page has it
+    fans = _fans_of(lead, artists)
+    if named is not None and named.get("name", "").casefold() == q.strip().casefold()             and int(named.get("fans") or 0) >= fans:
+        return None
+    others = {}
+    for t in tracks[:5]:
+        by = (t.get("artists") or [{}])[0].get("uri")
+        if by and by != lead and _song_title_key(t.get("name", "")) == qk:
+            others.setdefault(by, None)
+    for by in list(others)[:2]:             # a song of that name by someone at least as known: "numb"
+        if _fans_of(by, artists) >= fans:
+            return None
+    return album
+
+
+def _one_song_release(album: dict, own: list) -> bool:
+    """A release that is one song in several cuts, named for it: Gunna's "fukumean" EP is the song
+    sped up, chopped 'n screwed, reversed and instrumental, and led "fukumean" with its most played cut."""
+    base = _album_base(album.get("name", ""))[0]
+
+    def root(name: str) -> str:
+        name = re.sub(r"\s*[\(\[]\s*(?:feat|ft|featuring|with)\.?\s[^\)\]]*[\)\]]", "", name, flags=re.I)
+        m = VERSION_TAG.match(name)
+        return _song_title_key(m.group(1) if m else name)
+    return bool(base) and len(own) > 1 and all(root(t.get("name", "")) == base for t in own)
+
+
+def _album_leads(album: dict, tracks: list, artists: list, albums: list) -> dict | None:
+    """The search answered by an album: its songs most played first, then the album artist's, then
+    the rest; the album artist first among the artists, its other editions after it. None for one
+    song's cuts named for it, which the song itself answers."""
+    lead = album["artists"][0]
+    try:
+        full = dz_album(album["uri"])
+        own = sorted(full.get("tracks") or [], key=lambda t: -t.get("plays", 0))
+        item = dict(album, **{k: full[k] for k in ("tracks", "date", "type", "label") if full.get(k)})
+    except Exception:                                        # noqa: BLE001
+        own, item = [], album
+    if _one_song_release(album, own):
+        return None
+    item["sub"] = " · ".join(x for x in (lead.get("name", ""), album.get("year") or (item.get("date") or "")[:4]) if x)
+    have = {t["uri"] for t in own} | {_song_title_key(t.get("name", "")) for t in own}
+    rest = [t for t in tracks if t["uri"] not in have and _song_title_key(t.get("name", "")) not in have]
+    by = [t for t in rest if (t.get("artists") or [{}])[0].get("uri") == lead.get("uri")]
+    rest = by + [t for t in rest if t not in by]
+    a0 = next((a for a in artists if a.get("uri") == lead.get("uri")), None) or dict(
+        lead, kind="artist", sub="Artist", art=f"{DZ}/artist/{_id(lead['uri'])}/image?size=xl")
+    base = _album_base(album.get("name", ""))[0]
+    seen = {(album.get("name", "").casefold(), lead.get("uri"))}
+    kept = []
+    for a in albums:                        # Deezer lists some releases twice, under two ids
+        k = (a.get("name", "").casefold(), (a.get("artists") or [{}])[0].get("uri"))
+        if a is not album and k not in seen:
+            seen.add(k)
+            kept.append(a)
+    same = [a for a in kept if _album_base(a.get("name", ""))[0] == base
+            and (a.get("artists") or [{}])[0].get("uri") == lead.get("uri")]
+    return {"tracks": own + rest, "artists": [a0] + [a for a in artists if a.get("uri") != lead.get("uri")],
+            "albums": [album] + same + [a for a in kept if a not in same],
+            "playlists": [], "top": album["uri"], "top_item": item}
 
 
 GENRE_OVER_FANS = 200_000   # an artist named like the genre leads only past this many fans ("Metal" has 16k)
@@ -288,6 +436,43 @@ def dz_genre(genre: str, typed: str) -> dict:
             "uris": {t["uri"] for t in tracks} | {a["uri"] for a in artists}}
 
 
+GENRE_PAGE_ARTISTS = 18
+
+
+def genre_key(name: str) -> str:
+    """A genre's name to compare and keep pages by: "Hard Rock" -> "hard rock"."""
+    return " ".join((name or "").casefold().replace("’", "'").split())
+
+
+def genre_page(name: str) -> dict:
+    """A genre's page (an album's genre clicked, "Hard Rock"): dz_genre's songs, the albums they
+    come from (their singles left out) and every artist with a song in it, most songs first.
+    `name` as Apple Music or Deezer spells it; GENRES.ASKED says how a few are asked."""
+    k = genre_key(name)
+    got = dz_genre(GENRES.ASKED.get(k) or genre_of(k) or k, name)
+    tracks = got["tracks"]
+    albums, seen = [], set()
+    for t in tracks:
+        u, title = t.get("album_uri") or "", t.get("album") or ""
+        if not u or u in seen or not title:
+            continue
+        seen.add(u)
+        if _song_title_key(title) == _song_title_key(t.get("name", "")):
+            continue                        # the song's own single
+        lead = (t.get("artists") or [{}])[0]
+        albums.append({"uri": u, "kind": "album", "name": title, "art": t.get("art", ""),
+                       "sub": lead.get("name", ""), "by": lead.get("name", ""), "artists": [lead] if lead else []})
+    count: dict = {}
+    for i, t in enumerate(tracks):
+        for a in t.get("artists") or []:
+            if a.get("uri"):
+                n, first, _a = count.get(a["uri"], (0, i, a))
+                count[a["uri"]] = (n + 1, first, a)
+    artists = [dict(a, kind="artist", sub="Artist", art=f"{DZ}/artist/{_id(a['uri'])}/image?size=xl")
+               for _n, _i, a in sorted(count.values(), key=lambda c: (-c[0], c[1]))][:GENRE_PAGE_ARTISTS]
+    return {"name": name, "uri": "genre:" + k, "tracks": tracks, "albums": albums, "artists": artists}
+
+
 VERSION_TAG = re.compile(r"^(.*?\S)\s*(?:[\(\[]([^\)\]]*)[\)\]]|\s-\s(.*))$")
 
 
@@ -319,8 +504,9 @@ def _guests_of_twins(tracks: list) -> list:
 
 
 def _plain_before_versions(q: str, tracks: list) -> list:
-    """A remix or other version nobody typed goes after the plain song by the same artist.
-    Deezer put "Do It (Yves Remix)" before underscores' own "Do It" for "do it underscores"."""
+    """A remix or other version nobody typed goes after the plain song by the same artist, and after
+    its single, which joins it. Deezer put "Do It (Yves Remix)" before underscores' own "Do It" for
+    "do it underscores", and "fukumean" had Gunna's single 7th, after its cuts and "umean"."""
     typed = set(re.findall(r"\w+", q.casefold()))
 
     def split(t) -> tuple:
@@ -332,32 +518,47 @@ def _plain_before_versions(q: str, tracks: list) -> list:
         return _song_title_key(name), lead, False
     keys = [split(t) for t in tracks]
     plain = {k[:2] for k in keys if not k[2]}
-    out = [t for t, k in zip(tracks, keys) if not (k[2] and k[:2] in plain)]
-    for t, k in zip(tracks, keys):
-        if k[2] and k[:2] in plain:
-            at = next(i for i, x in enumerate(out) if split(x) == (k[0], k[1], False))
-            while at + 1 < len(out) and split(out[at + 1])[:2] == k[:2]:
-                at += 1
-            out.insert(at + 1, t)
+    first: dict = {}
+    for i, k in enumerate(keys):
+        if not k[2]:
+            first.setdefault(k, i)
+
+    def moved(i: int) -> bool:      # a version, or a release named for the song that other songs parted
+        k = keys[i]                 # from it (compilations stay put)
+        if k[2]:
+            return k[:2] in plain
+        return (_album_base(tracks[i].get("album", ""))[0] == k[0]
+                and any(x[:2] != k[:2] for x in keys[first[k] + 1:i]))
+    out = [t for i, t in enumerate(tracks) if not moved(i)]
+    later = sorted(((t, keys[i]) for i, t in enumerate(tracks) if moved(i)), key=lambda p: p[1][2])
+    for t, k in later:                      # its singles first, then its versions, each after the song
+        at = next(i for i, x in enumerate(out) if split(x) == (k[0], k[1], False))
+        while at + 1 < len(out) and split(out[at + 1])[:2] == k[:2]:
+            at += 1
+        out.insert(at + 1, t)
     return out
 
 
 def _title_and_artist(q: str, tracks: list):
     """The song `q` names as its title and one of its artists, in either order, best played first.
-    "without you the kid laroi" led with Descape's "Without You (The Kid Laroi Cover)"."""
-    qk = _song_title_key(q)
-    best = None
-    for t in tracks:
-        name = _song_title_key(t.get("name", ""))
-        m = VERSION_TAG.match(t.get("name", ""))
-        names = {name, _song_title_key(m.group(1))} if m else {name}
-        for a in t.get("artists") or []:
-            ak = _song_title_key(a.get("name", ""))
-            if ak and any(n and qk in (n + ak, ak + n) for n in names):
-                if best is None or t.get("plays", 0) > best.get("plays", 0):
-                    best = t
-                break
-    return best
+    "without you the kid laroi" led with Descape's "Without You (The Kid Laroi Cover)". As spelt,
+    else with a styled spelling undone: "voyager starset" is Starset's "v 0 y a g e r"."""
+    for key in (_song_title_key, _loose_key):
+        qk = key(q)
+        best = None
+        for t in tracks:
+            name = key(t.get("name", ""))
+            m = VERSION_TAG.match(t.get("name", ""))
+            names = {name, key(m.group(1))} if m else {name}
+            for a in t.get("artists") or []:
+                ak = key(a.get("name", ""))
+                if ak and any(n and qk in (n + ak, ak + n) for n in names):
+                    if best is None or t.get("plays", 0) > best.get("plays", 0):
+                        best = t
+                    break
+        if best is not None:
+            return best
+    return None
 
 
 CATALOGUE_RELEASES = 30   # releases read when a typed song is missing from Deezer's search
@@ -380,8 +581,8 @@ def _catalogue_song(q: str, tracks: list):
             rest = words[len(aw):]
         else:
             continue
-        want = _song_title_key(" ".join(rest))
-        if any(want in (_song_title_key(x.get("name", "")), _song_title_key(x.get("album", "")))
+        want = _loose_key(" ".join(rest))                   # "voyager" is "v 0 y a g e r"
+        if any(want in (_loose_key(x.get("name", "")), _loose_key(x.get("album", "")))
                for x in tracks if (x.get("artists") or [{}])[0].get("uri") == ar["uri"]):
             continue        # the index has it, or the words name one of its albums: nothing to look for
         try:
@@ -396,9 +597,9 @@ def _catalogue_song(q: str, tracks: list):
         for a, got in lists:
             for x in got.get("data") or []:
                 m = VERSION_TAG.match(x.get("title", ""))
-                if _song_title_key(x.get("title", "")) == want:
+                if _loose_key(x.get("title", "")) == want:
                     hits.append((0, -int(x.get("rank") or 0), x, a))
-                elif m and _song_title_key(m.group(1)) == want:
+                elif m and _loose_key(m.group(1)) == want:
                     hits.append((1, -int(x.get("rank") or 0), x, a))
         if hits:
             _, _, x, a = min(hits, key=lambda h: h[:2])
@@ -474,6 +675,17 @@ def _song_title_key(title: str) -> str:
     return re.sub(r"[\W_]+", "", t.casefold())
 
 
+_LEET = str.maketrans("013457", "oieast")
+
+
+def _loose_key(title: str) -> str:
+    """_song_title_key with a styled spelling undone: spaces were already gone, digits standing for
+    letters are read as them, so Starset's "v 0 y a g e r" is voyager and "n0stalg1a" nostalgia.
+    Tried after the plain key across artists ("7 rings" is no one's "t rings"), and alone within one
+    artist's own releases."""
+    return _song_title_key(title).translate(_LEET)
+
+
 def _dz_album_tracks(i: str) -> list[dict]:
     """Every song of an album, with its disc and its number on it. The album object's own list
     stops at 25 (a 57-song deluxe edition showed under half) and says nothing of discs."""
@@ -498,8 +710,14 @@ def dz_album(uri: str) -> dict:
     out = _dz_album(a)
     ar = a.get("artist") or {}
     tracks = [x for x in (_dz_track(t, a) for t in rows) if x]
+    if out.get("release"):              # a pre-release: only the songs already out can play (Endless:
+        for t, raw in zip(tracks, [r for r in rows if isinstance(r, dict) and r.get("id")]):   # 6, 8, 10)
+            t["locked"] = raw.get("readable") is False
     tracks = [t for _n, t in sorted(enumerate(tracks), key=lambda e: (max(1, e[1]["disc"]), e[1]["no"] or e[0]))]
+    genres = ((a.get("genres") or {}).get("data") or [{}])
     out.update(type=(a.get("record_type") or "album").lower(), label=a.get("label", ""),
+               date=a.get("release_date") or "", upc=str(a.get("upc") or ""),
+               genre=(genres[0] or {}).get("name", "") if genres else "",
                artists=[{"name": ar.get("name", ""), "uri": f"deezer:artist:{ar['id']}" if ar.get("id") else ""}],
                tracks=tracks)
     return out
@@ -644,9 +862,9 @@ class Deezer(HD.Spot):
     def playlist(self, uri: str, keep: float = 600):
         self.want("pl:" + uri, lambda: dz_playlist(uri), keep=keep, first=True)
 
-    def album(self, uri: str):
+    def album(self, uri: str, first: bool = True):
         fn = sp_album if uri.startswith("spotify:") else dz_album
-        self.want("album:" + uri, lambda: fn(uri), keep=1800, first=True)
+        self.want("album:" + uri, lambda: fn(uri), keep=1800, first=first)
 
     def artist(self, uri: str, first: bool = True):
         self.want("artist:" + uri, lambda: dz_artist(uri), keep=1800, first=first)
@@ -695,6 +913,51 @@ def apple_face(name: str) -> dict:
         if norm(at.get("name", "")) == norm(name) and (at.get("artwork") or {}).get("url"):
             return {"art": LS.apple_art(at["artwork"], 1000)}
     return {}
+
+
+def apple_text(s: str) -> str:
+    """Apple's editorial text (an album's note, an artist's bio) without its markup, its
+    paragraphs kept as blank lines."""
+    s = re.sub(r"(?i)<br\s*/?>|</p>", "\n", s or "")
+    s = re.sub(r"<[^>]+>", "", s)
+    s = html.unescape(s) if "&" in s else s
+    paras = [re.sub(r"[ \t\r\f\v]+", " ", q).strip() for q in s.split("\n")]
+    return "\n\n".join(q for q in paras if q)
+
+
+def apple_artist_look(name: str) -> dict:
+    """What Apple Music's page for the artist shows beyond the catalogue: their name as a
+    wordmark the artist's team set (editorialArtwork's musicContentColorLogoTrimmed, as a
+    transparent PNG) and Apple's bio of them: {"logo": url, "bio": text}, either missing when
+    Apple has none, {} when it has no one called that. Raises when Apple cannot be asked."""
+    tok = LS._apple_token()
+    if not tok:
+        raise OSError("no Apple Music key")
+    head = {"Authorization": "Bearer " + tok, "Origin": "https://music.apple.com",
+            "Referer": "https://music.apple.com/", "User-Agent": LS.APPLE_UA}
+
+    def ask(path: str) -> dict:
+        req = urllib.request.Request(LS.APPLE_AMP + path, headers=head)
+        with urllib.request.urlopen(req, timeout=8) as r:
+            return json.loads(r.read())
+    found = ask(f"/search?types=artists&limit=5&term={urllib.parse.quote(name)}")
+    a = spelt_like(((found.get("results") or {}).get("artists") or {}).get("data") or [], name,
+                   lambda a: (a.get("attributes") or {}).get("name", ""))
+    if a is None:
+        return {}
+    got = ask(f"/artists/{a['id']}?extend=artistBio,editorialArtwork")
+    at = ((got.get("data") or [{}])[0].get("attributes") or {})
+    out = {}
+    bio = apple_text(at.get("artistBio") or "")
+    if bio:
+        out["bio"] = bio
+    logo = ((at.get("editorialArtwork") or {}).get("musicContentColorLogoTrimmed") or {})
+    url = str(logo.get("url") or "")
+    if url:
+        # Its template asks for a .jpg, which would fill the clear background in white.
+        url = url.replace("{w}", "1200").replace("{h}", "400").replace("{c}", "bb").replace("{f}", "png")
+        out.update(logo=re.sub(r"\.jpg$", ".png", url), w=logo.get("width") or 0, h=logo.get("height") or 0)
+    return out
 
 
 @functools.lru_cache(maxsize=64)
@@ -780,6 +1043,292 @@ class Faces(QObject):
             return                                          # not a miss, unreachable: asked again next start
         with self._lock:
             self.known[name.lower()] = dict(got, t=time.time())
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                self.path.write_text(json.dumps(self.known), encoding="utf-8")
+            except OSError:
+                pass
+        self.done.emit()
+
+
+LINK_HOPS = 6        # members whose other bands are read (a request a second each)
+LINK_FANS = 100      # a Deezer namesake with fewer fans is taken for someone else
+LINK_MOST = 8        # connected artists kept per artist
+
+
+def _mb_artist_id(name: str) -> str:
+    """The MusicBrainz id of the artist called exactly `name`, or ""."""
+    got = _mb("artist?fmt=json&limit=5&query=" + urllib.parse.quote(f'artist:"{name}"'))
+    same = [a for a in got.get("artists") or [] if norm(a.get("name", "")) == norm(name)]
+    return max(same, key=lambda a: int(a.get("score") or 0))["id"] if same else ""
+
+
+def _mb_rels(mbid: str) -> list[tuple[str, str, str, bool]]:
+    """(relation, other artist's id, their name, ended), founders first, for the band and person ties MusicBrainz
+    records: "member" (they are in it), "band" (it is theirs), "sub", "part", "alias"."""
+    got = _mb(f"artist/{mbid}?fmt=json&inc=artist-rels")
+    out = []
+    for r in got.get("relations") or []:
+        a = r.get("artist") or {}
+        fwd = r.get("direction") == "forward"
+        kind = {"member of band": "band" if fwd else "member", "subgroup": "part" if fwd else "sub",
+                "is person": "alias"}.get(r.get("type", ""))
+        if kind and a.get("id"):
+            out.append((kind, a["id"], a.get("name", ""), bool(r.get("ended")),
+                        "original" not in (r.get("attributes") or [])))
+    seen, uniq = set(), []
+    for *x, late in sorted(out, key=lambda x: (x[3], x[4])):   # current before former, once each
+        if x[1] not in seen:
+            seen.add(x[1])
+            uniq.append(tuple(x))
+    return uniq
+
+
+def artist_links(name: str) -> list[dict]:
+    """Artists tied to `name` by band membership, MusicBrainz's, one step further through a member:
+    Fort Minor -> Mike Shinoda (member) -> Linkin Park ("With Mike Shinoda"). Each as its Deezer
+    artist with a "why"; [] when MusicBrainz has no one called that. Raises when it cannot be asked."""
+    mbid = _mb_artist_id(name)
+    if not mbid:
+        return []
+    why = {"member": "Member", "band": "Band", "sub": "Part of it", "part": "Part of", "alias": "Also as"}
+    rels = _mb_rels(mbid)
+    found: dict[str, tuple[str, str]] = {}                  # mbid -> (name, why)
+    for kind, oid, oname, ended in rels:
+        w = why[kind]
+        found[oid] = (oname, ("Former " + w.lower()) if ended and kind in ("member", "band") else w)
+    people = [(oid, oname) for kind, oid, oname, ended in rels if kind == "member" and not ended][:LINK_HOPS]
+    for oid, oname in people:
+        try:
+            theirs = _mb_rels(oid)
+        except Exception:                                    # noqa: BLE001
+            continue
+        for kind, bid, bname, ended in theirs:
+            if kind == "band" and not ended and bid != mbid and bid not in found:
+                found[bid] = (bname, f"With {oname}")
+    out, have = [], set()
+    for oname, w in found.values():
+        try:
+            got = _get(f"{DZ}/search/artist?q={urllib.parse.quote(oname)}&limit=5")
+        except (OSError, ValueError):
+            continue
+        a = best_artist([_dz_artist(x) for x in got.get("data") or [] if x.get("id")], oname)
+        if a and a["uri"] not in have and norm(a["name"]) != norm(name) and a.get("fans", 0) >= LINK_FANS:
+            have.add(a["uri"])
+            out.append(dict(a, sub=w, why=w))
+    out.sort(key=lambda a: (a["why"].startswith("Former"), -a.get("fans", 0)))
+    return out[:LINK_MOST]
+
+
+LYRIC_ROWS = 5      # songs a lyric search keeps
+VERSION_SHARE = 0.6     # a title is another version of a song's when the shorter is this much of the longer
+
+
+def lyric_key(name: str, artist: str) -> tuple[str, str]:
+    """A song as Apple's lyric search and the catalogue both name it: its title without a version or
+    feat tag (Apple's "[Epic Trailer Version]" is Deezer's "(Epic Trailer Version)"), its lead artist."""
+    m = VERSION_TAG.match(name or "")
+    return _song_title_key(m.group(1) if m else name or ""), norm(re.split(r",|&", artist or "")[0])
+
+
+def title_words(name: str) -> list[str]:
+    """A song title's words, its version or feat tag dropped and its brackets opened:
+    "(I Just) Died in Your Arms [Epic Trailer Version]" is i just died in your arms."""
+    m = VERSION_TAG.match(name or "")
+    return norm(re.sub(r"[\(\)\[\]]", " ", m.group(1) if m else name or "")).split()
+
+
+ODD_TAKE = re.compile(r"instrumental|karaoke|re-?record|\blive\b|acoustic|remix|sped|slowed|nightcore|"
+                      r"\bdemo\b|a ?cappella|\bpiano\b|lullaby|8-?bit", re.I)
+
+
+def odd_take(name: str) -> bool:
+    """A take other than the song's own recording, by its tags: "Tainted Love (Instrumental)", "I Will
+    Survive (Rerecorded)", "- Live". A remaster, an edit or a single version is the recording itself."""
+    tags = re.findall(r"[\(\[]([^\)\]]*)[\)\]]|\s-\s(.*)$", name or "")
+    return any(ODD_TAKE.search(a or b) for a, b in tags)
+
+
+def plain_take(name: str) -> bool:
+    """A title with no tag at its end but a feat clause: "Tainted Love", not "Tainted Love (… Retouch)";
+    "(I Just) Died In Your Arms" is untagged."""
+    t = re.sub(r"\s*[\(\[]\s*(?:feat|ft|featuring|with)\.?\s[^\)\]]*[\)\]]", "", name or "", flags=re.I)
+    return not VERSION_TAG.match(t)
+
+
+def one_song_title(a: list[str], b: list[str]) -> bool:
+    """Two titles' words (title_words) name one song: the shorter runs unbroken in the longer and is
+    most of it. Smokie's "(I Just) Died in Your Arms Tonight" is Cutting Crew's "(I Just) Died In Your
+    Arms"; Amerie's "I Just Died" is not."""
+    short, long_ = sorted((a, b), key=len)
+    n = len(short)
+    if not n or n < VERSION_SHARE * len(long_):
+        return False
+    return any(long_[i:i + n] == short for i in range(len(long_) - n + 1))
+
+
+_FIRST = r"(?:the\s+)?(?:original|orig|og|first|1st|oldest|earliest)(?:\s+(?:version|recording|release|one))?"
+_FIRST_HEAD = re.compile(rf"^\s*[\(\[]?\s*{_FIRST}(?!\w)\s*[\)\]]?\s*[,:\-–—]?\s*", re.I)
+_FIRST_TAIL = re.compile(rf"\s*[,:\-–—]?\s*[\(\[]?\s*(?<!\w){_FIRST}\s*[\)\]]?\s*$", re.I)
+
+
+def asks_first(q: str) -> tuple[str, bool]:
+    """`q` without a word at either end asking for a song's first recording ("original", "og",
+    "first", "1st", "the original version"...), and whether it had one. Not a bare "1": lines end
+    in numbers ("we're number 1"); not "v1": Apple's lyric search found 2 songs for "v1 woah, i
+    just died in your arms", where "og" or "original version" left its answer as good."""
+    for at in (_FIRST_HEAD, _FIRST_TAIL):
+        rest = at.sub("", q or "", count=1).strip()
+        if rest != (q or "").strip() and rest:
+            return rest, True
+    return (q or "").strip(), False
+
+
+LYRIC_DEEP = 2          # pages of 25 Apple is asked for when the first recording is wanted
+
+
+def apple_lyric_search(q: str, sung: dict | None = None, deep: bool = False) -> list[dict]:
+    """Songs whose lyrics hold the words of `q`, by Apple Music's search, which matches a line
+    half-remembered or out of order ("i walk a lonely road the only one that i have ever known"),
+    where Genius wants it nearly as written. Only hits Apple marks with a lyric snippet, each as
+    its Deezer track (by ISRC) with that snippet as "line". `sung`, if given, gets every song Apple
+    found the words in, the ones past LYRIC_ROWS too: lyric_key -> (release date, place, name,
+    artist), its earliest release's. `deep` asks for LYRIC_DEEP pages of 25 rather than 15 songs,
+    where the first recording is often found (Gloria Jones's Tainted Love was 16th, Dolly Parton's
+    I Will Always Love You 25th). Raises when Apple cannot be asked."""
+    tok = LS._apple_token()
+    if not tok:
+        raise OSError("no Apple Music key")
+
+    def ask(off: int):
+        more = dict(limit=25, offset=off) if deep else dict(limit=15)
+        return LS._amp(tok, "search?" + LS._qs(term=q, types="songs", **more) + "&with=lyrics", "")
+    if deep:
+        with CF.ThreadPoolExecutor(LYRIC_DEEP) as ex:
+            pages = list(ex.map(ask, range(0, 25 * LYRIC_DEEP, 25)))
+    else:
+        pages = [ask(0)]
+    if pages[0] is None:
+        raise OSError("Apple Music did not answer")
+    rows, seen = [], {}
+    hits = [d for got in pages if got for d in ((got.get("results") or {}).get("songs") or {}).get("data") or []]
+    for place, d in enumerate(hits):
+        at = d.get("attributes") or {}
+        line = next((s_.get("text", "") for s_ in (d.get("meta") or {}).get("snippets") or []
+                     if s_.get("kind") == "lyric" and s_.get("text")), "")
+        if not line:
+            continue                                        # matched by its name, not its words
+        k = lyric_key(at.get("name", ""), at.get("artistName", ""))
+        day = at.get("releaseDate") or "9999"
+        if sung is not None and (k not in sung or day < sung[k][0]):
+            sung[k] = (day, sung[k][1] if k in sung else place, at.get("name", ""), at.get("artistName", ""))
+        if not at.get("isrc"):
+            continue
+        m = VERSION_TAG.match(at.get("name", ""))
+        if k in seen:                                       # another release of the same song:
+            if seen[k][1] and not m:                        # the plain one over a cast or live take
+                rows[seen[k][0]] = (at, line)
+                seen[k] = (seen[k][0], False)
+            continue
+        seen[k] = (len(rows), bool(m))
+        rows.append((at, line))
+    medley = re.compile(r"\s/\s|medley", re.I)    # "Holiday / Boulevard of Broken Dreams"
+    rows = sorted(rows, key=lambda r: bool(medley.search(r[0].get("name", ""))))[:LYRIC_ROWS]
+    get = _laned(_get)
+
+    def as_deezer(row) -> dict | None:
+        at, line = row
+        try:
+            t = _dz_track(get(f"{DZ}/track/isrc:{at['isrc']}"))
+        except (OSError, ValueError):
+            t = None
+        if t is None:
+            return None
+        return dict(t, line=line, art=t.get("art") or (LS.apple_art(at["artwork"], 600) if at.get("artwork") else ""))
+    with CF.ThreadPoolExecutor(4) as ex:
+        return [t for t in ex.map(as_deezer, rows) if t]
+
+
+class LyricSearch(QObject):
+    """apple_lyric_search per query, off the paint thread; the last few kept."""
+    done = pyqtSignal()
+    KEEP = 1800                    # s
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.data: dict[str, tuple[float, list]] = {}
+        self._busy: set[str] = set()
+        self._pool = CF.ThreadPoolExecutor(2)
+
+    def search(self, q: str) -> None:
+        q = q.strip()
+        got = self.data.get(q)
+        if q in self._busy or (got and time.time() - got[0] < self.KEEP):
+            return
+        self._busy.add(q)
+        self._pool.submit(self._look, q)
+
+    def found(self, q: str) -> list[dict] | None:
+        got = self.data.get(q.strip())
+        return got[1] if got else None
+
+    def sung_in(self, q: str) -> dict:
+        """Every song Apple found the words of `q` in (apple_lyric_search's `sung`); empty until it answers."""
+        got = self.data.get(q.strip())
+        return got[2] if got else {}
+
+    def _look(self, q: str) -> None:
+        sung: dict = {}
+        try:                                                # "...in your arms original": deeper, as typed
+            rows = apple_lyric_search(q, sung, deep=asks_first(q)[1])
+        except Exception:                                    # noqa: BLE001
+            rows = None
+        self._busy.discard(q)
+        if rows is None:
+            return
+        if len(self.data) > 40:
+            self.data.pop(next(iter(self.data)))
+        self.data[q] = (time.time(), rows, sung)
+        self.done.emit()
+
+
+class Links(QObject):
+    """artist_links per artist name, kept on disk, looked up off the paint thread."""
+    done = pyqtSignal()
+    KEEP = 30 * 86400              # s: ties found are asked again after this
+    MISS_KEEP = 7 * 86400          # s: an artist MusicBrainz had nothing for
+
+    def __init__(self, path: pathlib.Path) -> None:
+        super().__init__()
+        self.path = path
+        try:
+            self.known: dict[str, dict] = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self.known = {}
+        self._asked: set[str] = set()
+        self._pool = CF.ThreadPoolExecutor(1)                # MusicBrainz takes one a second anyway
+        self._lock = threading.Lock()
+
+    def get(self, name: str) -> list[dict] | None:
+        """The connected artists, [] if none, None while they are looked for."""
+        k = norm(name)
+        if not k:
+            return []
+        got = self.known.get(k)
+        if got is not None and time.time() - got.get("t", 0) < (self.KEEP if got.get("a") else self.MISS_KEEP):
+            return got.get("a") or []
+        if k not in self._asked:
+            self._asked.add(k)
+            self._pool.submit(self._look, name, k)
+        return got.get("a") or [] if got is not None else None
+
+    def _look(self, name: str, k: str) -> None:
+        try:
+            found = artist_links(name)
+        except Exception:                                    # noqa: BLE001
+            return                                          # unreachable: asked again next start
+        with self._lock:
+            self.known[k] = {"a": found, "t": time.time()}
             try:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 self.path.write_text(json.dumps(self.known), encoding="utf-8")
@@ -1163,7 +1712,30 @@ def explicit_twin(sid: str) -> str:
 
 
 CAA = "https://coverartarchive.org"
-SINGLE_V = 5         # single_art's rules: bump to ask every song again (2: remixes matched; 3: guests; 4: title guests; 5: CAA cover of another cut)
+SINGLE_V = 10        # single_art's rules: bump to ask every song again (2: remixes matched; 3: guests; 4: title guests; 5: CAA cover of another cut; 6: guest cuts too; 7: store releases first, no disc photos; 8: the picture most CDs share, its squarest sharpest scan; 9: TheAudioDB's clean copy of it; 10: Genius' too)
+NOT_OUT = {"bootleg", "cancelled"}   # MusicBrainz statuses no cover is taken from (withdrawn ones did come out: We Are's)
+
+
+def _may_pass(e: Exception) -> bool:
+    """A failed request that may well work next time: busy (429, 5xx), timed out, offline."""
+    return not isinstance(e, urllib.error.HTTPError) or e.code == 429 or e.code >= 500
+
+
+def _release_rank(rel: dict) -> tuple:
+    """Which of a single's MusicBrainz releases to take the cover from, best first: one sold in
+    stores (a barcode or a label) before an upload; a CD or download before a record or tape; an
+    official release before a promo; then the earliest, a bare year counting as that year's end.
+    All Girls Are the Same's first release is its 2017 SoundCloud post, which wore a cartoon; the
+    single's own drawing is on the Interscope release four months on. A record's front is often
+    the disc itself: Before I Forget's two official 7"s are picture discs, its promo CDs carry the
+    masks, and Smells Like Teen Spirit's 7" was filed in DGC's plain sleeve (2026-12-09)."""
+    labels = [((li.get("label") or {}).get("name") or "") for li in rel.get("label-info") or []]
+    sold = bool(rel.get("barcode")) or any(n and n != "[no label]" for n in labels)
+    fmts = [m.get("format") or "" for m in rel.get("media") or []]
+    record = bool(fmts) and all(re.search(r"vinyl|cassette|shellac|flexi", f, re.I) for f in fmts)
+    day = str(rel.get("date") or "9999")
+    day += "-99-99"[len(day) - 4:] if len(day) in (4, 7) else ""     # "1991" after "1991-09-10"
+    return not sold, record, (rel.get("status") or "").lower() != "official", day
 
 
 def _same_name(release: str, title: str) -> bool:
@@ -1191,10 +1763,155 @@ def _no_one_else(credited: list, artist: str) -> bool:
     return all(norm(n) in ours for n in credited if norm(n))
 
 
+LOOK_NEAR = 12       # bits two scans' looks may differ by and be one picture (a banner, a sticker, a scan's edge)
+
+
+def _caa_get(url: str, head: int = 0) -> tuple[bytes, int]:
+    """A Cover Art Archive file, or its first `head` bytes, and its whole size. Asked twice: the
+    archive's servers drop a connection now and then."""
+    for attempt in (0, 1):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": MB_UA}), timeout=10) as r:
+                return (r.read(head) if head else r.read()), int(r.headers.get("Content-Length") or 0)
+        except Exception as e:                           # noqa: BLE001
+            if attempt or not _may_pass(e):
+                raise
+            time.sleep(1)
+    return b"", 0
+
+
+def _caa_scan(rel: dict) -> dict | None:
+    """A release's front on the Cover Art Archive, looked at: its look (_look of the 250 px copy),
+    its shape, the shorter side of the copy shown and that copy's link. None for no front."""
+    from PyQt6.QtCore import QBuffer, QByteArray, QIODevice
+    from PyQt6.QtGui import QImage, QImageReader
+    imgs = json.loads(_caa_get(f"{CAA}/release/{rel['id']}")[0]).get("images") or []
+    # a photo of the disc filed as the front ("Medium" too: Gold Cobra's, The Kids Aren't
+    # Alright's, Reborn's) is not the cover
+    front = next((i for i in imgs if i.get("front") and "Medium" not in (i.get("types") or [])), None)
+    if not front:
+        return None
+    th = front.get("thumbnails") or {}
+    https = lambda u: re.sub(r"^http:", "https:", u or "")     # noqa: E731
+    small = QImage.fromData(_caa_get(https(th.get("250") or th.get("small")))[0])
+    if small.isNull():
+        return None
+    # the copy shown: the 1200 px one, or for a scan from before the archive made those (Smells
+    # Like Teen Spirit's 1628 px maxi-single) the scan itself when it is not huge, else its 500 px
+    url = https(th.get("1200"))
+    head, whole = _caa_get(url or https(front.get("image")), 1 << 16)
+    buf = QBuffer()
+    buf.setData(QByteArray(head))
+    buf.open(QIODevice.OpenModeFlag.ReadOnly)
+    size = QImageReader(buf).size()
+    w, h = small.width(), small.height()
+    side = min(size.width(), size.height()) if size.isValid() else min(w, h) if max(w, h) < 250 else 500
+    if not url:
+        if 0 < whole <= 3 << 20:
+            url = https(front.get("image"))
+        else:
+            url, side = https(th.get("large") or th.get("500") or front.get("image")), min(side, 500)
+    return {"rel": rel, "url": url, "look": _look(small), "shape": max(w, h) / max(1, min(w, h)), "side": side,
+            "sheet": bool({"Back", "Spine"} & set(front.get("types") or []))}   # the whole sleeve, folded open
+
+
+ADB = "https://www.theaudiodb.com/api/v1/json/123"   # TheAudioDB's free key: "a free API that anyone can use", 30 asks a minute
+
+
+def _adb_cover(group: str) -> dict | None:
+    """TheAudioDB's cover for a MusicBrainz release group, looked at as _caa_scan looks, or None. A
+    clean copy more often than a scan, but at times another edition's (In the End's UK CD, with its
+    "Includes previously unreleased material" strip) or a photo of the case (Basket Case's), so
+    _best_scan takes it only as a copy of the picture the releases settled on."""
+    from PyQt6.QtGui import QImage
+    try:
+        with urllib.request.urlopen(urllib.request.Request(
+                f"{ADB}/album-mb.php?i={group}", headers={"User-Agent": MB_UA}), timeout=10) as r:
+            rows = json.loads(r.read()).get("album") or []
+        url = next((a.get("strAlbumThumbHQ") or a.get("strAlbumThumb") for a in rows
+                    if a.get("strAlbumThumbHQ") or a.get("strAlbumThumb")), "")
+        if not url:
+            return None
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": MB_UA}), timeout=10) as r:
+            img = QImage.fromData(r.read())
+    except Exception:                                    # noqa: BLE001
+        return None
+    if img.isNull():
+        return None
+    w, h = img.width(), img.height()
+    return {"url": url, "look": _look(img), "shape": max(w, h) / max(1, min(w, h)), "side": min(w, h)}
+
+
+def _genius_cover(title: str, artist: str) -> dict | None:
+    """Genius' song art, looked at as _caa_scan looks, or None; asked only with the user's Genius
+    access token (the API's, never the site's). Often the single's own cover uploaded clean
+    (Lithium's, 600 px), at times the album's, so like _adb_cover's it is only taken as a copy of
+    the picture the releases settled on."""
+    import genius_roman as GR
+    from PyQt6.QtGui import QImage
+    token, lead = LS.genius_token(), artist.split(",")[0]
+    if not token:
+        return None
+    try:
+        js = json.loads(GR._get(f"{GR.API}/search?" + urllib.parse.urlencode({"q": f"{lead} {title}"}),
+                                {"Authorization": f"Bearer {token}"}, 10))
+        hits = [h.get("result") or {} for h in (js.get("response") or {}).get("hits") or []]
+        song = next((r for r in hits if _same_name(r.get("title") or "", title)
+                     and norm((r.get("primary_artist") or {}).get("name") or "") == norm(lead)), {})
+        url = song.get("song_art_image_url") or ""
+        if not url or "default_cover" in url:
+            return None
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": MB_UA}), timeout=10) as r:
+            img = QImage.fromData(r.read())
+    except Exception:                                    # noqa: BLE001
+        return None
+    if img.isNull():
+        return None
+    w, h = img.width(), img.height()
+    return {"url": url, "look": _look(img), "shape": max(w, h) / max(1, min(w, h)), "side": min(w, h)}
+
+
+def _best_scan(scans: list, clean: list | None = None) -> dict:
+    """The cover a single's releases show, in its best scan. The picture is the one the most official
+    CDs and downloads share (a record's own is often the disc or the label's plain sleeve, a promo's
+    a design of its own), then the one most releases share, then the earliest. Its scan: not tiny,
+    then square (the window crops a cover square), then the sharpest; a record's or a promo's scan
+    is fine once the picture is settled. Smells Like Teen Spirit's CDs say "Compact Disc
+    Maxi-Single" over the picture its UK record shows bare, square and 760 px; In the End's first CD
+    was kept at 244 x 207, which the crop cut "LINKIN PARK" from, and its 1000 px European CD shows
+    the same picture; Basket Case's cartoon is on its UK CD at 416 px and its German 7" square at
+    600 (the band's photo is on its German CD and US promo) (2026-12-10). The largest `clean` copy
+    of that picture (_adb_cover's, _genius_cover's), square and 500 px or more, is shown over every
+    scan of it: Lithium's
+    sharpest scan prints "Compact Disc Maxi-Single" under the doll, TheAudioDB's 700 px copy is
+    the bare cover (2026-12-11)."""
+    sold = [s for s in scans if not _release_rank(s["rel"])[0]] or scans
+    scans = [s for s in sold if not s["sheet"]] or sold           # the whole sleeve: the cover is a part of it
+
+    def near(s: dict) -> list:
+        return [o for o in scans if bin(s["look"] ^ o["look"]).count("1") <= LOOK_NEAR]
+
+    def picture(s: dict) -> tuple:
+        ranks = [_release_rank(o["rel"]) for o in near(s)]
+        return -sum(not r[1] and not r[2] for r in ranks), -len(ranks), min(ranks)
+
+    def scan(s: dict) -> tuple:
+        sharp = 3 if s["side"] >= 1000 else 2 if s["side"] >= 700 else 1 if s["side"] >= 500 else 0
+        return s["side"] < 400, s["shape"] > 1.05, -sharp, _release_rank(s["rel"])
+    pic = near(min(scans, key=picture))
+    best = min(pic, key=scan)
+    copies = [c for c in clean or [] if c["shape"] <= 1.05 and c["side"] >= 500
+              and any(bin(c["look"] ^ o["look"]).count("1") <= LOOK_NEAR for o in pic)]
+    if copies:
+        return dict(best, url=max(copies, key=lambda c: c["side"])["url"])
+    return best
+
+
 def single_art(title: str, artist: str) -> str | None:
     """The cover of the single this song first came out on: Apple's earliest single of that name, or
     MusicBrainz's where no store still has it (Hope's, folded into "?", 2026-11-29). "" for a song
-    with no single; None when Apple did not answer, so it is asked again next time."""
+    with no single; None when Apple, MusicBrainz or the Cover Art Archive did not answer, so it is
+    asked again next time (a busy MusicBrainz was kept as "no single" for good, 2026-12-09)."""
     want, who = norm(title), norm(artist.split(",")[0])
     if not want or not who:
         return ""
@@ -1216,13 +1933,15 @@ def single_art(title: str, artist: str) -> str | None:
     # single holds a remix single's cover on CAA)
     cuts = [LS.apple_art(a.get("artwork") or {}, 64) for a in rows
             if a.get("isSingle") and who in norm(a.get("artistName") or "")
-            and want in norm(a.get("name") or "") and not _same_name(a.get("name") or "", title)]
+            and want in norm(a.get("name") or "")]    # all refused: other names, or other guests (Levitating feat. DaBaby)
     cut_looks: list | None = None
     try:
         q = f'releasegroup:"{title}" AND artist:"{artist.split(",")[0]}" AND primarytype:single'
         groups = _mb("release-group?fmt=json&limit=10&query=" + urllib.parse.quote(q)).get("release-groups") or []
-    except Exception:                                    # noqa: BLE001
-        return ""
+    except Exception as e:                               # noqa: BLE001
+        return None if _may_pass(e) else ""
+    upload = ""          # the best so far is an upload's: a later group may hold the release sold in stores
+    missed = False       # a request went unanswered: "" would be kept as "no single" for good
     for g in sorted(groups, key=lambda g: str(g.get("first-release-date") or "9999")):
         names = [norm(c.get("name") or "") for c in g.get("artist-credit") or [] if isinstance(c, dict)]
         if not _same_name(g.get("title") or "", title) or not names or names[0] != who \
@@ -1230,38 +1949,60 @@ def single_art(title: str, artist: str) -> str | None:
                                     artist) or g.get("secondary-types"):
             continue
         # each release on its own: the group's cover can be a music video's frame, released in it
-        # as "OneRepublic - Counting Stars (Official Music Video)"
+        # as "OneRepublic - Counting Stars (Official Music Video)". Labels and formats rank them.
         try:
-            rels = _mb(f"release-group/{g['id']}?fmt=json&inc=releases").get("releases") or []
-        except Exception:                                # noqa: BLE001
+            rels = _mb(f"release?release-group={g['id']}&inc=labels+media&fmt=json&limit=100").get("releases") or []
+        except Exception as e:                           # noqa: BLE001
+            missed = missed or _may_pass(e)
             continue
-        for rel in sorted(rels, key=lambda r: str(r.get("date") or "9999")):
-            if not _same_name(rel.get("title") or "", title) \
-                    or not (rel.get("cover-art-archive") or {}).get("front", True):
-                continue
-            try:
-                with urllib.request.urlopen(urllib.request.Request(
-                        f"{CAA}/release/{rel['id']}", headers={"User-Agent": MB_UA}), timeout=10) as r:
-                    imgs = json.loads(r.read()).get("images") or []
-            except Exception:                            # noqa: BLE001
-                continue                                 # 404: no cover kept for it
-            front = next((i for i in imgs if i.get("front")), None)
-            if front:
-                th = front.get("thumbnails") or {}
-                if cuts:
-                    if cut_looks is None:
-                        cut_looks = [h for h in map(_art_look, cuts) if h is not None]
-                    mine = _art_look(re.sub(r"^http:", "https:", th.get("250") or th.get("small") or ""))
-                    if mine is not None and any(bin(mine ^ h).count("1") <= 10 for h in cut_looks):
-                        continue                         # another cut's cover filed under this one
-                return re.sub(r"^http:", "https:", th.get("1200") or th.get("large") or front.get("image") or "")
-    return ""
+        rels = [rel for rel in sorted(rels, key=_release_rank)
+                if _same_name(rel.get("title") or "", title)
+                and (rel.get("status") or "").lower() not in NOT_OUT
+                and (rel.get("cover-art-archive") or {}).get("front", True)][:16]
+        scans, clean = [], []
+        with CF.ThreadPoolExecutor(6) as pool:
+            clean_fs = [pool.submit(_adb_cover, g["id"]), pool.submit(_genius_cover, title, artist)] if rels else []
+            for f in [pool.submit(_caa_scan, rel) for rel in rels]:
+                try:
+                    s = f.result()
+                except Exception as e:                   # noqa: BLE001
+                    missed = missed or _may_pass(e)      # 404: no cover kept for it
+                    continue
+                if s:
+                    scans.append(s)
+            clean = [c for c in (f.result() for f in clean_fs) if c]
+        if cuts and scans:
+            if cut_looks is None:
+                cut_looks = [h for h in map(_art_look, cuts) if h is not None]
+            def cut(s: dict) -> bool:                    # another cut's cover filed under this one
+                return any(bin(s["look"] ^ h).count("1") <= 10 for h in cut_looks)
+            scans = [s for s in scans if not cut(s)]
+            clean = [c for c in clean if not cut(c)]
+        if not scans:
+            continue
+        best = _best_scan(scans, clean)
+        if not _release_rank(best["rel"])[0]:
+            return best["url"]
+        upload = upload or best["url"]                   # none of the group's others was sold either
+    return upload or (None if missed else "")
+
+
+def _look(img) -> int:
+    """A 64-bit difference hash of a QImage: two scans of one picture differ in a few bits."""
+    from PyQt6.QtGui import QImage
+    from PyQt6.QtCore import Qt
+    img = img.convertToFormat(QImage.Format.Format_Grayscale8).scaled(
+        9, 8, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    bits = 0
+    for y in range(8):
+        for x in range(8):
+            bits = bits << 1 | (img.pixelColor(x, y).value() > img.pixelColor(x + 1, y).value())
+    return bits
 
 
 def _art_look(url: str) -> int | None:
-    """A 64-bit difference hash of the picture at `url`, None when it cannot be had."""
+    """_look of the picture at `url`, None when it cannot be had."""
     from PyQt6.QtGui import QImage
-    from PyQt6.QtCore import Qt
     if not url:
         return None
     try:
@@ -1270,15 +2011,7 @@ def _art_look(url: str) -> int | None:
     except Exception:                                    # noqa: BLE001
         return None
     img = QImage.fromData(data)
-    if img.isNull():
-        return None
-    img = img.convertToFormat(QImage.Format.Format_Grayscale8).scaled(
-        9, 8, Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
-    bits = 0
-    for y in range(8):
-        for x in range(8):
-            bits = bits << 1 | (img.pixelColor(x, y).value() > img.pixelColor(x + 1, y).value())
-    return bits
+    return None if img.isNull() else _look(img)
 
 
 def _compilation(release: dict) -> bool:
@@ -1367,23 +2100,53 @@ def _ytdl(opts: dict):
 AUDIO_FMT = "bestaudio[ext=m4a]/bestaudio[protocol^=http]/bestaudio"
 # no HLS/DASH manifests: audio plays from the https file, and the m3u8 alone took ~1.1s a lookup
 AUDIO_OPTS = {"format": AUDIO_FMT, "extractor_args": {"youtube": {"skip": ["hls", "dash"]}}}
+# Asked first: visionos alone, which needs no player script. Its links are served at once, where a
+# fresh c=TVHTML5 link (yt-dlp's default puts tv_samsung first) answers 403 for 4.3-12.7s
+# (stream_relay.YOUNG). On 27 videos (2026-12-11) it gave the same itag 140, length, size and caption
+# links as the default, in 0.83s against 2.58s (medians). The default is asked when it finds nothing.
+AUDIO_FIRST = {"format": AUDIO_FMT,
+               "extractor_args": {"youtube": {"skip": ["hls", "dash"], "player_client": ["visionos"]}}}
 _AUDIO_YDL = threading.local()
 
 
-def _audio_ytdl():
-    """This thread's kept YoutubeDL for audio lookups: its extractor keeps YouTube's player
-    script, which a new one downloads again each lookup (0.5-1.1s, measured 2026-11-03)."""
+def _audio_ytdl(first: bool = False):
+    """This thread's kept YoutubeDL for audio lookups (`first`: AUDIO_FIRST's): its extractor keeps
+    YouTube's player script, which a new one downloads again each lookup (0.5-1.1s, measured 2026-11-03)."""
     import music_video as MV
     v4 = time.time() < MV.V4_ONLY[0]
-    kept = getattr(_AUDIO_YDL, "y", None)
+    pair = getattr(_AUDIO_YDL, "y", None)
+    if pair is None:
+        pair = _AUDIO_YDL.y = {}
+    kept = pair.get(first)
     if kept is None or kept[0] != v4:
         if kept is not None:
             try:
                 kept[1].close()
             except Exception:                            # noqa: BLE001
                 pass
-        kept = _AUDIO_YDL.y = (v4, _ytdl(AUDIO_OPTS))
+        kept = pair[first] = (v4, _ytdl(AUDIO_FIRST if first else AUDIO_OPTS))
     return kept[1]
+
+
+def _audio_info(url: str) -> dict:
+    """yt-dlp's info for `url`: AUDIO_FIRST's for a YouTube link, the default clients' when it
+    gave no link (`audio-first-missed` row). A bot check from it is raised as it is: the default
+    clients would be refused alike, and _audio takes it to MV._blocked."""
+    if "youtube.com/" in url or "youtu.be/" in url:
+        try:
+            info = _audio_ytdl(True).extract_info(url, download=False)
+            if info.get("url"):
+                return info
+            why = "no link"
+        except ImportError:
+            raise
+        except Exception as e:                           # noqa: BLE001
+            if "not a bot" in str(e):
+                raise
+            why = str(e)[:160]
+        import stream_relay as SR
+        SR._note("audio-first-missed", url=url[:120], why=why)     # the local player's follow.log
+    return _audio_ytdl().extract_info(url, download=False)
 
 
 def recase(theirs: str, ours: str) -> str:
@@ -1434,14 +2197,14 @@ def _audio(video: str) -> tuple[str, float, float]:
         raise YouTubeBlocked("YouTube asked to confirm we are not a bot")
     v4 = time.time() < MV.V4_ONLY[0]
     try:
-        info = _audio_ytdl().extract_info(url, download=False)
+        info = _audio_info(url)
     except ImportError:
         return _audio_cli(url)
     except Exception as e:                               # noqa: BLE001
         if not MV._blocked(e, v4):
             raise
         try:
-            info = _audio_ytdl().extract_info(url, download=False)   # once more, over IPv4 (see MV._blocked)
+            info = _audio_info(url)                      # once more, over IPv4 (see MV._blocked)
         except Exception as e2:                          # noqa: BLE001
             MV._blocked(e2, True)
             if yt_blocked():
@@ -1476,14 +2239,24 @@ def save_stream(url: str, folder: pathlib.Path, name: str) -> str:
     path = folder / (re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name.strip(" -"))[:120] or "song")
     path = path.with_name(path.name + ext)
     tmp = path.with_name(path.name + ".part")
-    # googlevideo paces a request with no Range to ~32KB/s (100s a song); "bytes=0-" comes at full speed
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Range": "bytes=0-"})
-    with urllib.request.urlopen(req, timeout=20) as r, open(tmp, "wb") as f:
+    # googlevideo paces a request with no Range to ~32KB/s (100s a song); "bytes=0-" comes at full speed.
+    # open_new waits out a just-made link's 403, as the relay does for the player.
+    import stream_relay as SR
+    with SR.open_new(url, {"User-Agent": "Mozilla/5.0", "Range": "bytes=0-"}, timeout=20) as r, \
+            open(tmp, "wb") as f:
+        want = r.headers.get("Content-Length", "")
         while chunk := r.read(1 << 16):
             f.write(chunk)
-    if tmp.stat().st_size < 32 * 1024:
+    got = tmp.stat().st_size
+    if got < 32 * 1024:
         tmp.unlink(missing_ok=True)
         raise OSError("the stream came back nearly empty")
+    # A connection dropped mid-body reads as a clean end (http.client returns b"", no error):
+    # a throttled googlevideo kept 590KB of a 3.7MB song as the whole of it, and the kept copy
+    # stopped at 48s on every play after (2026-12-04).
+    if want.isdigit() and got < int(want):
+        tmp.unlink(missing_ok=True)
+        raise OSError(f"the stream ended early: {got} of {want} bytes")
     tmp.replace(path)
     return str(path)
 
@@ -1888,7 +2661,7 @@ def _letters(s: str) -> str:
 
 
 def _candidates(title: str, artist: str, length: float = 0, album: str = "", clean: bool = False,
-                also: float = 0, isrc: str = "", wide: bool = False) -> list[str]:
+                also: float = 0, isrc: str = "", wide: bool = False, stop=None, urgent: bool = True) -> list[str]:
     """Uploads of this recording, best first.
 
     local_align.find is the editor's own search -- YouTube by plays and as
@@ -1908,7 +2681,7 @@ def _candidates(title: str, artist: str, length: float = 0, album: str = "", cle
         import local_align as LA
         a = artist.split(",")[0].strip()
         found = [u for u, _d in LA.find(f"{a} {title}", length, artist=a, title=title, refuse=not_recording(title),
-                                        named=True)]
+                                        named=True, stop=stop, urgent=urgent)]
         if found:
             return found[:5]
     except Exception:                                        # noqa: BLE001
@@ -1950,14 +2723,30 @@ class _Passed(Exception):
     """A song asked to play now was skipped past while it was being looked for."""
 
 
+def shared_text(o, seen: dict | None = None):
+    """`o` (as json.loads gave it) with each repeated string kept once: an album's cover
+    link, its name and its artists repeat on every song of it. json.loads shares keys
+    only. streams.json at 2254 songs: 4.88 MB -> 4.24 MB (12-12)."""
+    seen = {} if seen is None else seen
+    if isinstance(o, dict):
+        return {k: shared_text(v, seen) for k, v in o.items()}
+    if isinstance(o, list):
+        return [shared_text(v, seen) for v in o]
+    if isinstance(o, str):
+        return seen.setdefault(o, o)
+    return o
+
+
 class Resolver(QObject):
-    """Track -> {"url", "expires", "spotify", "yt", "len"} on a thread; `ready(key, info|None)`."""
+    """Track -> {"url", "expires", "spotify", "yt", "len"} on a thread; `ready(key, info|None)`.
+    A plugin's audio (plugins.find_audio) is asked for first; its answer carries "source"."""
 
     ready = pyqtSignal(str, object)
     found_spotify = pyqtSignal(str)         # a song's Spotify id, found after it was already playable
     SP_V = 6                                # 5: Spicy's search (misses asked again); 6: kept ids with no community sync too
     SP_AGAIN, SP_RETRY = 86400.0, 600.0     # not on Spotify: ask tomorrow; could not ask: in ten minutes
     SP_GRACE = 1.5                          # once the audio is ready, how much longer the id is waited for
+    PLUGIN_WAIT = (8.0, 15.0)               # seconds each plugin has to answer: the song asked to play, one coming up
 
     def __init__(self, keep: pathlib.Path) -> None:
         super().__init__()
@@ -1974,11 +2763,16 @@ class Resolver(QObject):
         self._current = ""                          # the last song asked to play now; older asks give way
         self.log = None                             # log(event, **fields): the local player's follow.log
         self._sp_jobs: dict[str, CF.Future] = {}
-        self.urls = keep.with_name("stream-urls.json")
+        self._single_asked: set[str] = set()       # single_due: once per run
+        self._plug_no: dict[str, tuple] = {}       # key -> the plugin sources that had nothing for it, this run
+        self._ahead: set[str] = set()              # songs coming up, as the player last said (set_ahead)
+        self._ahead_asked: set[str] = set()        # look-aheads asked for (want(ahead=True)), not yet done
+        self._missed: dict[str, float] = {}        # key -> when a search found no copy (MISS_AGAIN)
+        self.urls =keep.with_name("stream-urls.json")
         global ARTISTS_FILE
         ARTISTS_FILE = keep.with_name("spotify-artists.json")
         try:
-            self.ids = json.loads(keep.read_text(encoding="utf-8"))
+            self.ids = shared_text(json.loads(keep.read_text(encoding="utf-8")))
         except Exception:                                    # noqa: BLE001
             self.ids = {}
         try:
@@ -1998,10 +2792,32 @@ class Resolver(QObject):
         return f"{norm(title)}{' ft ' + ' '.join(feat) if feat else ''}|{norm(artist)}|" \
                f"{int((t.get('ms') or 0) // 4000)}"
 
+    @staticmethod
+    def plugin_sources() -> tuple:
+        """The running plugins that offer audio ("plugin:<id>"), in the order they are asked."""
+        PL = sys.modules.get("plugins")
+        try:
+            return tuple(PL.audio_sources()) if PL is not None else ()
+        except Exception:                                    # noqa: BLE001
+            return ()
+
+    def _plugins_may(self, k: str, t: dict) -> bool:
+        """Whether a plugin may still offer this song's audio: one is on, the song is not an
+        upload picked by hand (a YouTube result, a pasted link), and they have not all had
+        nothing for it this run."""
+        if t.get("yt") or t.get("video"):
+            return False
+        src = self.plugin_sources()
+        return bool(src) and self._plug_no.get(k) != src
+
     def known(self, t: dict) -> dict | None:
         """A resolution still good to play, or None."""
         k = self.key(t)
         got = self.live.get(k)
+        if got and got.get("source") and got["source"] not in self.plugin_sources():
+            return None                      # its plugin was switched off: resolved again
+        if got and not got.get("source") and self._plugins_may(k, t):
+            return None                      # a plugin is asked before the upload found earlier
         if got and self._stray_guest((self.ids.get(k) or {}).get("meta") or {}):
             return None                      # another guest's cut: _resolve checks it (the kept link skipped that)
         if self._other_pressing(t, self.ids.get(k) or {}):
@@ -2035,6 +2851,8 @@ class Resolver(QObject):
     def pick_of(self, t: dict) -> dict | None:
         """The upload a song would play with no search, live link or not: {"yt", "spotify",
         "meta", "lens"}; None where _resolve would pick it again."""
+        if self._plugins_may(self.key(t), t):
+            return None                      # a plugin is asked first: no saved upload stands in
         saved = self.ids.get(self.key(t)) or {}
         vid = t.get("yt") or saved.get("yt", "")
         if not vid or (not t.get("yt") and (saved.get("v", 0) < PICK_V or saved.get("hand"))):
@@ -2156,8 +2974,12 @@ class Resolver(QObject):
                 except Exception:                            # noqa: BLE001
                     pass
 
-    def want(self, t: dict, now: bool = False) -> None:
-        """Resolve a song; `now` for the one asked to play, which goes before any coming up."""
+    MISS_AGAIN = 1800.0     # s before a song no copy was found for is looked up ahead again
+
+    def want(self, t: dict, now: bool = False, ahead: bool = False) -> None:
+        """Resolve a song; `now` for the one asked to play, which goes before any coming up.
+        `ahead`: a look-ahead (the player's next few), which gives way once its song is no longer
+        coming up (set_ahead), and is not asked again soon for a song no copy was found for."""
         k = self.key(t)
         with self._lock:
             if now:
@@ -2165,6 +2987,12 @@ class Resolver(QObject):
                 self._drop_passed(k)
             if self.known(t):
                 return
+            if not now:
+                missed = self._missed.get(k)
+                if missed is not None and time.monotonic() - missed < self.MISS_AGAIN:
+                    return               # searched in full not long ago and nothing found: not again yet
+            if now:
+                self._ahead_asked.discard(k)     # wanted to play: it no longer gives way
             if k in self.busy:
                 f, urgent = self._jobs.get(k) or (None, True)
                 if not now or urgent or not f.cancel():
@@ -2172,6 +3000,22 @@ class Resolver(QObject):
             self.busy.add(k)
             self._jobs[k] = ((self._now if now else self._pool).submit(in_lane, not now, self._run, k, dict(t), now),
                              now)
+            if ahead and not now:
+                self._ahead_asked.add(k)
+
+    def set_ahead(self, ts: list) -> None:
+        """The songs coming up now. Look-aheads for any other song give way: one not started yet is
+        dropped, one running stops at its next step and its searches end (_passed). Ten quick skips
+        left look-aheads for every song skipped past searching on for half a minute, 2026-12-08."""
+        keys = {self.key(t) for t in ts}
+        with self._lock:
+            self._ahead = keys
+            for k2 in list(self._ahead_asked - keys):
+                f, urgent = self._jobs.get(k2) or (None, True)
+                if f is not None and not urgent and f.cancel():
+                    self._jobs.pop(k2, None)
+                    self.busy.discard(k2)
+                    self._ahead_asked.discard(k2)
 
     def _drop_passed(self, k: str) -> None:
         """Songs asked to play now and skipped past before their turn: dropped, so the song
@@ -2182,8 +3026,11 @@ class Resolver(QObject):
                 self.busy.discard(k2)
 
     def _passed(self, k: str, urgent: bool) -> bool:
-        """An ask to play now whose song has since been skipped past: it stops at its next step."""
-        return urgent and self._current != k
+        """An ask to play now whose song has since been skipped past, or a look-ahead whose song is
+        no longer coming up (set_ahead): it stops at its next step."""
+        if urgent:
+            return self._current != k
+        return k in self._ahead_asked and k not in self._ahead and k != self._current
 
     def _run(self, k: str, t: dict, urgent: bool = False) -> None:
         info = None
@@ -2198,6 +3045,11 @@ class Resolver(QObject):
         with self._lock:
             self.busy.discard(k)
             self._jobs.pop(k, None)
+            self._ahead_asked.discard(k)
+            if info and info.get("missing"):
+                self._missed[k] = time.monotonic()
+            elif info and info.get("url"):
+                self._missed.pop(k, None)
         if self.log is not None:
             try:
                 self.log("resolve", key=k[:60], now=urgent, took=round(time.monotonic() - t0, 2),
@@ -2211,7 +3063,9 @@ class Resolver(QObject):
             with self._lock:
                 try:
                     now = time.time()
-                    keep = {k2: v for k2, v in self.live.items() if v.get("expires", 0) - now > 600}
+                    # a plugin's links stay in memory: they may carry its account's token
+                    keep = {k2: v for k2, v in self.live.items()
+                            if v.get("expires", 0) - now > 600 and not v.get("source")}
                     self.urls.write_text(json.dumps(keep), encoding="utf-8")
                 except OSError:
                     pass
@@ -2305,6 +3159,9 @@ class Resolver(QObject):
         single_f = self._sp.submit(single_art, meta.get("title") or t.get("title", ""),
                                    meta.get("artist") or t.get("artist", "")) \
             if meta and meta.get("single_v") != SINGLE_V else None
+        if single_f is not None and "single" in meta:
+            # picked under older rules (Believer's v3 answer was the feat. Lil Wayne cover): not shown meanwhile
+            meta = {x: v for x, v in meta.items() if x not in ("single", "single_v")}
         if single_f is None and meta.get("single"):
             self._warm(meta["single"])           # kept from before: on disk already, or fetched now
         if meta.get("title"):
@@ -2319,11 +3176,18 @@ class Resolver(QObject):
         alt_len = (meta.get("card_ms") or 0) / 1000.0
         alt_len = alt_len if want_len and alt_len and abs(alt_len - want_len) > DURATION_SLACK else 0.0
         sp = self.look_spotify(t, k, now=urgent)   # the whole chain can take 20s: it goes on after the song starts
+        plug, slow = self._from_plugins(k, t, want_len, urgent)
+        if slow:
+            steps["plugins_slow"] = ",".join(slow)     # no answer in time: asked again next time
+        if plug is not None or slow:
+            step("plugins")
         saved = dict(self.ids.get(k) or {})
         if t.get("yt"):
             saved["yt"] = t["yt"]            # a YouTube result: that upload, as picked
         tried = [saved["yt"]] if saved.get("yt") else []
         url = length = exp = None
+        if plug:
+            url, length, exp = plug["url"], plug["len"], plug["expires"]
         if saved.get("yt") and not t.get("yt") and (saved.get("v", 0) < PICK_V or saved.get("hand")):
             tried = []                       # picked before the release search existed, or by hand: pick again
         if tried and alt_len and not t.get("yt"):
@@ -2336,7 +3200,7 @@ class Resolver(QObject):
         # A same-named twin with another guest (YouTube Music credits JID on both Enemy cuts): a row's
         # upload moves only toward a guest it names; a kept pick is checked once, ahead of its turn.
         tw = saved.get("twin") or {}
-        if tried and not t.get("video"):     # (a pasted link plays as pasted)
+        if tried and not t.get("video") and not plug:     # (a pasted link plays as pasted)
             if tw.get("of") == tried[0] and tw.get("v") == TWIN_V:
                 tried = [tw.get("to") or tried[0]]
             elif t.get("yt") or not urgent:
@@ -2346,8 +3210,9 @@ class Resolver(QObject):
                 t = dict(t, yt=tried[0])
         def uploads():
             yield from tried                 # the upload picked before: no search unless it fails
+            gone = lambda: self._passed(k, urgent)     # skipped past: its searches end (local_align.find)
             found = _candidates(title, artist, want_len, t.get("album", ""), bool(t.get("clean")), also=alt_len,
-                                isrc=str(t.get("isrc") or "") if t.get("pressing") else "")
+                                isrc=str(t.get("isrc") or "") if t.get("pressing") else "", stop=gone, urgent=urgent)
             step("search")
             seen = {_vid(c) for c in tried}
             for c in [_vid(c) for c in found if _vid(c) not in seen][:5]:
@@ -2359,12 +3224,13 @@ class Resolver(QObject):
             if spare and spare not in seen:
                 seen.add(spare)
                 yield spare
-            yield from [_vid(c) for c in _candidates(title, artist, want_len, also=alt_len, wide=True)
+            yield from [_vid(c) for c in _candidates(title, artist, want_len, also=alt_len, wide=True,
+                                                     stop=lambda: self._passed(k, urgent), urgent=urgent)
                         if _vid(c) not in seen][:5]
         wide_on = [False]
         blocked = False
         tries = 0
-        for vid in uploads():
+        for vid in (() if plug else uploads()):
             if tries:
                 step(f"try{tries}")
             tries += 1
@@ -2408,9 +3274,12 @@ class Resolver(QObject):
                 mine["spare"] = bool(saved.get("spare"))
                 if saved.get("twin"):
                     mine["twin"] = saved["twin"]
-                if url and t.get("isrc") and t.get("pressing"):
+                if url and not plug and t.get("isrc") and t.get("pressing"):
                     mine["isrc"] = str(t["isrc"])      # picked with it in hand: not picked again for it
             if url and meta:                 # {} may be Apple unreachable: asked again next time
+                late = mine.get("meta") or {}
+                if late.get("single_v") == SINGLE_V and meta.get("single_v") != SINGLE_V:
+                    meta = dict(meta, single=late.get("single", ""), single_v=SINGLE_V)   # _single_late came first
                 mine["meta"], mine["meta_v"] = meta, self.META_V
             spot = self.spotify_of(t)        # (key keeps the catalogue's name: the same k)
         self._save()
@@ -2420,9 +3289,48 @@ class Resolver(QObject):
                     "blocked": True, "spotify": spot, "meta": meta}
         if not url:
             return {"error": "no copy of this song with the right length was found", "spotify": spot,
-                    "meta": meta}
+                    "meta": meta, "missing": True}
+        if plug:
+            return {"url": url, "expires": exp, "len": length, "yt": "", "spotify": spot, "meta": meta,
+                    "source": plug["source"]}
         return {"url": url, "expires": exp, "len": length, "yt": saved.get("yt", ""), "spotify": spot,
                 "meta": meta}
+
+    def _from_plugins(self, k: str, t: dict, want_len: float, urgent: bool) -> tuple[dict | None, tuple]:
+        """(a running plugin's audio for the song (plugins.audio_answer's dict), or None: none is
+        on, none had it, or the song was picked by hand; the sources that timed out). A song
+        every plugin said it had no audio for is not asked about again this run, until the
+        plugins that are on change; one a plugin timed out on is asked again next time."""
+        if not self._plugins_may(k, t):
+            return None, ()
+        PL = sys.modules.get("plugins")
+        asked = self.plugin_sources()
+        track = {"title": t.get("title", ""), "artist": t.get("artist", ""), "album": t.get("album", ""),
+                 "length": want_len, "isrc": str(t.get("isrc") or ""), "spotify": t.get("spotify", ""),
+                 "now": urgent}
+        try:
+            got, slow = PL.find_audio(track, self.PLUGIN_WAIT[0 if urgent else 1], lambda: self._passed(k, urgent))
+        except Exception:                                    # noqa: BLE001
+            got, slow = None, ()
+        if self._passed(k, urgent):
+            raise _Passed
+        with self._lock:
+            if got:
+                self._plug_no.pop(k, None)
+            else:
+                # only the ones that said no: a slow one leaves the set short, so it is asked again
+                self._plug_no[k] = tuple(s for s in asked if s not in slow)
+        return got, tuple(slow)
+
+    def single_due(self, t: dict) -> None:
+        """A kept song's single cover asked again when older rules picked it (no resolve runs for it)."""
+        k = self.key(t)
+        m = (self.ids.get(k) or {}).get("meta") or {}
+        if not m or m.get("single_v") == SINGLE_V or k in self._single_asked:
+            return
+        self._single_asked.add(k)
+        f = self._sp.submit(single_art, m.get("title") or t.get("title", ""), m.get("artist") or t.get("artist", ""))
+        f.add_done_callback(lambda f, k=k: self._single_late(k, f))
 
     def _single_late(self, k: str, f) -> None:
         """A single's cover that came after the song started: kept for its next play."""

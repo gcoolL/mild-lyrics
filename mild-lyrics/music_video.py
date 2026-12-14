@@ -50,6 +50,19 @@ LEAD = 5.0                 # a seek aims this far ahead at first (it stalls whil
 # (music videos, cuts on the beat), a dip to black, a zoom punch, a glitch, a cross-fade, a hard cut.
 CUT_EFFECTS = ["flash", "dip", "zoom", "glitch", "fade", "cut"]
 PLAYERS = ["Mild Lyrics", "all players"]   # Settings ▸ Background ▸ Video players
+SHARPNESS = ["640", "720p", "1080p", "match screen"]   # Settings ▸ Background ▸ Video sharpness
+
+
+def width_for(sharpness: str, screen_w: int) -> int:
+    """How wide frames are kept for a Video sharpness: 640 as ever, 1280, 1920, or the
+    screen's own width up to 1920."""
+    if sharpness == "720p":
+        return 1280
+    if sharpness == "1080p":
+        return 1920
+    if sharpness == "match screen":
+        return max(640, min(1920, int(screen_w)) & ~1)
+    return 640
 FX = {"flash": (0.04, 0.40), "dip": (0.22, 0.35), "zoom": (0.04, 0.35), "glitch": (0.03, 0.30)}
 #     (rise to its height, fall from the switch); dip rises before the switch, the rest peak at it
 FADE = 0.6                 # fade: a cut cross-fades, and the picture fades in and out, over this long
@@ -739,13 +752,13 @@ def _np():
     return _NP[0]
 
 
-def _rgb(kind: str, w: int, h: int, planes: list):
+def _rgb(kind: str, w: int, h: int, planes: list, wide: int | None = None):
     """NV12 / I420 planes as a QImage, BT.709 limited range (what HD video is); halved when
-    wider than WIDE (a song-clock file is WIDE already). In 16-bit fixed point: in floats a
+    wider than `wide` (WIDE: a song-clock file is WIDE already). In 16-bit fixed point: in floats a
     1080p frame took 40ms, too slow to keep up."""
     from PyQt6.QtGui import QImage
     np = _np()
-    s, hc, wc = (2 if w > WIDE else 1), (h + 1) // 2, (w + 1) // 2
+    s, hc, wc = (2 if w > (WIDE if wide is None else wide) else 1), (h + 1) // 2, (w + 1) // 2
     (yb, ys) = planes[0]
     y = np.frombuffer(yb, np.uint8)[: ys * h].reshape(h, ys)[:h:s, :w:s]
     h2, w2 = y.shape
@@ -773,6 +786,34 @@ def _rgb(kind: str, w: int, h: int, planes: list):
             t >>= 5
             out[a:a + 120, :, i] = np.clip(t, 0, 255, out=t)
     return QImage(out.data, w2, h2, w2 * 3, QImage.Format.Format_RGB888).copy()
+
+
+class Planes:
+    """A frame as the decoder gave it, its YUV planes copied out: drawn on the GPU by video_gl
+    (no conversion here), or made a QImage on first ask for a raster painter (the browse pages,
+    the CPU canvas) -- halved past RASTER_W, as the wall behind a page needs no more."""
+
+    RASTER_W = 960
+
+    def __init__(self, kind: str, w: int, h: int, planes: list) -> None:
+        self.kind, self.w, self.h, self.planes = kind, w, h, planes
+        self._img = None
+
+    def width(self) -> int:
+        return self.w
+
+    def height(self) -> int:
+        return self.h
+
+    def image(self):
+        if self._img is None:
+            from PyQt6.QtGui import QImage
+            try:
+                self._img = _rgb(self.kind, self.w, self.h, self.planes, min(WIDE, self.RASTER_W))
+            except Exception:                            # noqa: BLE001
+                self._img = QImage(max(1, self.w // 2), max(1, self.h // 2), QImage.Format.Format_RGB888)
+                self._img.fill(0)
+        return self._img
 
 
 class MusicVideo(QObject):
@@ -814,6 +855,7 @@ class MusicVideo(QObject):
         self._cut_at = None         # song-clock file: the cut a frame at or past switches the picture
         self._n = 0
         self._rest = None           # resting (hidden in the tray): the show() to make again on wake()
+        self.gpu = None             # () -> whether the window draws frames on the GPU (video_gl): planes, not converted
         self._done.connect(self._took)
         threading.Thread(target=self._convert, daemon=True, name="music-video").start()
 
@@ -963,7 +1005,8 @@ class MusicVideo(QObject):
                 or (self.effect == "fade" and self.in_at is not None and now - self.in_at < FADE))
 
     def _frame(self, frame) -> None:
-        """Copy the frame's planes out here, convert them on the worker.
+        """Copy the frame's planes out here, convert them on the worker -- or, when the window
+        draws on the GPU, hand them on as they are (Planes, video_gl: 2026-12-14).
 
         toImage() off this thread read a buffer the decoder had moved on from (a crash, 2026-10-22);
         on it, 2.6ms a frame at 720p. Copying the planes costs ~0.3ms. Without numpy, or for an
@@ -985,6 +1028,9 @@ class MusicVideo(QObject):
                 job = ("nv12" if fmt == F.Format_NV12 else "i420", frame.width(), frame.height(), planes)
             finally:
                 frame.unmap()
+            if self.gpu is not None and self.gpu():      # drawn as they are: nothing to convert
+                self._took(Planes(*job), self._n, ts)
+                return
             with self._cv:
                 self._next = (job, self._n, ts)
                 self._cv.notify()
@@ -1457,12 +1503,51 @@ def can_build() -> bool:
     return bool(_tool("ffmpeg") and _tool("ffprobe"))
 
 
+_SLOW_CPUS: list = []
+
+
+def _slow_cpus() -> set | None:
+    """A hybrid CPU's efficiency cores (Linux: those whose top clock is well under the fastest's),
+    or None where every core is alike. Read once, in the app, not in the forked child."""
+    if not _SLOW_CPUS:
+        import os
+        got = None
+        try:
+            mine = os.sched_getaffinity(0)
+            top = {}
+            for c in mine:
+                p = pathlib.Path(f"/sys/devices/system/cpu/cpu{c}/cpufreq/cpuinfo_max_freq")
+                top[c] = int(p.read_text().strip())
+            hi = max(top.values())
+            slow = {c for c, f in top.items() if f < 0.85 * hi}        # (AMD's preferred cores differ by a few %)
+            got = slow if slow and slow != mine else None
+        except Exception:                                # noqa: BLE001
+            got = None
+        _SLOW_CPUS.append(got)
+    return _SLOW_CPUS[0]
+
+
 def _quiet() -> dict:
-    """Low priority and no console window, for ffmpeg."""
+    """Low priority and no console window, for ffmpeg. On Linux nice 19 alone was not enough
+    (2026-12-13, i7-1255U): a build's dozens of threads pulled every core's clock down, and the
+    GUI thread's Python ran 1.75-2.5x slower while it ran. Now SCHED_IDLE, on the E-cores only."""
     if sys.platform == "win32":
         return {"creationflags": 0x00004000 | 0x08000000}     # BELOW_NORMAL, NO_WINDOW
     import os
-    return {"preexec_fn": lambda: os.nice(19)}
+    slow = _slow_cpus() if sys.platform.startswith("linux") else None
+
+    def pre():
+        os.nice(19)
+        try:
+            os.sched_setscheduler(0, os.SCHED_IDLE, os.sched_param(0))
+        except (AttributeError, OSError):
+            pass
+        if slow:
+            try:
+                os.sched_setaffinity(0, slow)
+            except OSError:
+                pass
+    return {"preexec_fn": pre}
 
 
 RATES = ["24000/1001", "24/1", "25/1", "30000/1001", "30/1", "48/1", "50/1", "60000/1001", "60/1"]
@@ -1500,11 +1585,16 @@ def build_args(src, ps: list, out, w: int, h: int, fps: str, codec: str = "libx2
     ow = max(2, min(WIDE, w) // 2 * 2)
     oh = max(2, round(h * ow / w / 2) * 2)
     args, graph, labels, k = [_tool("ffmpeg") or "ffmpeg", "-v", "error", "-y"], [], [], 0
+    # Each stretch is an input with a decoder of its own, by default a thread per core each. Linux:
+    # one thread each, on the E-cores (_quiet). 2026-12-13: about 2.4x the build time, and the GUI
+    # thread no slower while it runs, against 1.7-2.1x slower with ffmpeg's own thread counts.
+    lin = sys.platform.startswith("linux")
+    dec = ["-threads", "1"] if lin else []
     for i, (a, b, d) in enumerate(ps):
         if d is None:
             graph.append(f"color=c=black:s={ow}x{oh}:r={fps}:d={b - a:.3f}[p{i}]")
         else:
-            args += ["-ss", f"{a + d:.3f}", "-t", f"{b - a:.3f}", "-i", noconsole.real_path(src)]
+            args += [*dec, "-ss", f"{a + d:.3f}", "-t", f"{b - a:.3f}", "-i", noconsole.real_path(src)]
             graph.append(f"[{k}:v]scale={ow}:{oh},fps={fps},setsar=1,format=yuv420p,setpts=PTS-STARTPTS[p{i}]")
             k += 1
         labels.append(f"[p{i}]")
@@ -1514,7 +1604,7 @@ def build_args(src, ps: list, out, w: int, h: int, fps: str, codec: str = "libx2
            "libx264": ["-preset", "veryfast", "-crf", "26"],
            "mpeg4": ["-q:v", "5"]}[codec]
     return args + ["-filter_complex", ";".join(graph), "-map", "[o]", "-c:v", codec, *enc,
-                   "-g", str(max(1, round(_rate(fps)))), "-an", "-threads", "2",
+                   "-g", str(max(1, round(_rate(fps)))), "-an", *(["-threads", "1", "-filter_complex_threads", "1"] if lin else ["-threads", "2"]),
                    "-movflags", "+faststart", "-f", "mp4", noconsole.real_path(out)]
 
 
@@ -1527,8 +1617,10 @@ def build(src, ps: list, out) -> bool:
     # (Fedora's ffmpeg is built without x264)
     for codec in (*(("h264_nvenc",) if NVIDIA else ()), "libx264", "mpeg4"):
         try:
+            # Linux builds one-threaded on the E-cores: 1080p60 ran ~0.9x the song's length
+            # (2026-12-14), so a long video at a fixed 600s was killed and begun again as mpeg4.
             r = subprocess.run(build_args(src, ps, out, *got, codec=codec), capture_output=True,
-                               timeout=600, **_quiet())
+                               timeout=max(600.0, 3.0 * ps[-1][1]), **_quiet())
         except Exception:                                # noqa: BLE001
             continue
         if r.returncode == 0 and pathlib.Path(out).exists() and pathlib.Path(out).stat().st_size > 0:
@@ -1559,7 +1651,8 @@ class Store(QObject):
         self.tries: dict = {}            # key -> failed attempts; given up on at TRIES
         self.at = None                   # (song position, FCK.mono, playing) of the current song: set by the window
         self.seen = None                 # bytes/s fetches have been getting
-        self.build_rate = 0.06           # build seconds per song second (measured 0.03-0.05 here, 10-28)
+        self.build_rate = (0.3 if sys.platform.startswith("linux")      # build seconds per song second (measured
+                           else 0.06)    # 0.03-0.05 here, 10-28; Linux one-thread builds 0.26-0.3, 12-13)
         self._heads: dict = {}           # key -> the thread building its head file
         self._cv = threading.Condition()
         try:

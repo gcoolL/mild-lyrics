@@ -422,3 +422,18 @@ words pykakasi keeps, 8時|過ぎの). Both ways on the cached song: nothing
 overflowing, widest word 0.88 of the line; an old window without the page
 cut reproduced the report (9 lines overflowing, every line held).
 `bench/remote/host_oldwin.py` plays the old window.
+
+## 2026-12-14: community (Spicy Lyrics) lyrics on the phone again
+
+The page showed an empty lyrics view, with no message, for any song whose sync
+came from Spicy Lyrics. `lyrics_doc` reads its state from `plugin_lyrics()`,
+which since 12-10 answers `state: "kept"` (no doc) for a Spicy sync so plugins
+never get one -- and `lyrics_doc` passed anything but `"ready"` on as the
+state, which the page has no message for. The relay-only change of 12-14 made
+Spicy the source for more songs, so it showed more.
+
+`lyrics_doc` now takes `"kept"` as `"ready"`: the rows come from `self.v.lines`
+as before, not from the plugin's doc. The page is Mild Lyrics' own and sealed
+end to end to the user's phone, as Mild Connect already sends Spicy syncs to
+paired devices (connect.py, `_spicy`). Plugins are still refused. No Worker
+change. Backup: remote.py.before-1214kept.

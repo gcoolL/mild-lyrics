@@ -3,6 +3,61 @@
 Comments lifted out of `mild-lyrics/renderers.py`. Docstrings stayed in the code, and so did tool directives (`noqa`, `pragma`, the shebang).
 
 
+## 2026-12-13 — settings that did not reach every renderer (Linux, backup `renderers.py.before-1213knobs`)
+
+Audit of the menu's lyric settings against each renderer (full list: the plan
+of that day; summary below). Two were fixed:
+
+- **Amll ignored Scroll ahead and Off by one.** `Amll._focal` asked
+  `view.focus_line`, which has no scroll lead on purpose (it is the pinned
+  renderers' answer), and Amll's `scrolls = False` kept `tick` from asking
+  `troll_aim`. `_focal` now calls `SL.focus_index` with `scroll_lead` and
+  `scroll_at_start()` itself, as `Spicy.aim_line` does. `_aim_of` applies
+  Off by one to where the column sits (`base`, `_bounds`) only; the sung line
+  keeps its scale, as on the stack. Seek pin and `_early` hysteresis
+  unchanged. Visible: with the default 0.35s, Amll now moves 0.35s earlier.
+- **Spicy ignored Glow colour.** `Spicy._glow` drew `_halo` in white. It now
+  takes `ln` and tints through `_glow_in` (kept in the `_tinted` cache against
+  the halo) for the word glows, Glow every word, Glow long words and the held
+  letters. The dots stay white. The "Spicy Lyrics" preset sets Glow colour to
+  white, so that preset draws as before.
+
+Checked on stub views: focal at 2.8s with the next line at 3.0s is 0 without
+the lead and 1 with it; the halo average went from (255, 255, 255) to
+(255, 0, 0) with a red tint. The unittest suite has the same failures before and after
+(stem_dsp, clock continuity, font watch, perf_opts).
+
+Second round, same day (the user asked for the rest; backups
+`.before-1213knobs2` of renderers.py, braccato.py, lyrics_gui.py):
+
+- **Lost scrolling** on Amll, Spicy and Braccato. `Renderer.hunts` lets
+  `searching_now` run for a renderer that moves its own column, and `tick`
+  only moves the view's scroll for `render.scrolls`. `Renderer.hunt_shift`
+  is the view's hunt (`troll_search`/`_search_leg`) as an offset each of the
+  three adds to its column, eased back to 0 after (`hunt_moving` keeps
+  frames coming). Spicy drops its depth blur while hunting, as the stack does.
+- **Spicy: Word spin, No gravity, Clouds.** A Spicy lay's rows are the
+  stack's rows, so `_paint_cloud`/`_paint_loose` (now taking `fonts`) run
+  on them in Spicy's faces (`Spicy._troll_line`); the sung line is drawn last
+  under Clouds. Spin turns the piece being sung (`_spin_of`).
+- **Pinned (Spotlight, Karaoke, Word, Cards):** Glow on the sung syllable
+  (`sung_halo`, Flow's HALO curve); Readings above and Romanisation "under"
+  (`extras`, `block_h`, `_reads`; Word cuts its word's readings and
+  romanisation out of the flat line, `word_extras`); Float away per piece in
+  `draw_row` (Cards skips its kept picture once a card has started).
+  Heights everywhere go through `block_h`.
+- **Cards:** Line spacing scales the gap; Nearby lines shown cuts cards with
+  the stack's hard edge, from `focus_idx`.
+- **Braccato:** Scroll ahead replaces its fixed 0.5s (the Braccato preset now
+  sets 0.5); Overlapping lines "next start" drops a still-sung line once the
+  next begins (`_focused`); Off by one aims at the neighbour's box
+  (`_aimed`); Nearby lines; Depth blur on still lines through kept blurred
+  copies, 3 made a frame (`_blurred`; the preset sets blur 0); Float away.
+
+Checked: offscreen snapshots (`--fixture`, sandboxed config) of every path on
+a Japanese fixture, stub checks of the hunt and Braccato's choices; unittest
+failures unchanged.
+
 ## 2026-11-08 — Amll: long documents stop swinging what is out of sight
 
 With 3286 lines (a text-art file, one line per 67 ms), `Amll.paint` retargeted
@@ -341,6 +396,27 @@ Docstrings shortened in `mild-lyrics/renderers.py` on 2026-10-25. The full text 
 > puts every word of the sung line through here for as long as it
 > moves. Up to 8MB.
 
+**2026-12-10 — kept by row.** Keyed by the float, a gliding line still missed
+every frame: the fraction changes as it moves, so each letter of every live
+line was a new picture and, on the GPU canvas, a new texture. Braccato fell to
+~25 fps on line changes. Qt sets glyphs on whole device rows at 1× and 1.25×
+(Qt 6.12, Windows; 12 offsets across a pixel gave exactly two pictures,
+split at .5), so where `_rows_snap` finds that for the font and scale, the
+picture is drawn ON the row `_row_of` picks and kept by it: at most two
+pictures per letter over a whole pixel of travel. Drawn on the row rather than
+left to Qt, because Qt rounds in 64ths and would disagree in the last 1/128 px
+before a middle, and a picture kept by row there could be a row off. At 1.5×
+Qt places glyphs in fractions, so the float key stays. See braccato.md,
+2026-12-10, for the numbers.
+
+**2026-12-11.** Where the font sets on rows the picture's top is put a fixed
+way above the row the glyphs land on (`_top_of`), so a word has one picture
+at every height, not one per pixel parity, and the sideways offset is kept and
+drawn in 64ths of a device pixel (the float differed in the 13th place for the
+same word). That makes a resting word's picture predictable before the line
+is drawn: `warm_word` makes one ahead (Braccato's `_warm`). Nothing drawn
+changes; see braccato.md.
+
 ### `Renderer.shaped_units`
 
 **line 386** — from the docstring, `def shaped_units(cls, txt: str, font: QFont, fm: QFontMetricsF) -> tuple:`
@@ -528,12 +604,46 @@ Docstrings shortened in `mild-lyrics/renderers.py` on 2026-10-25. The full text 
 > renderers place their lines by the height of the window rather than by
 > a scroll, so a long credit under a line that wrapped three ways would
 > otherwise run off the bottom and be absent again.
+
+### `Renderer.pin_credits` (Pin credits, 2026-12-07)
+
+> Pin credits (`credits_pin`) keeps the one credit block on screen: no
+> second copy is drawn, the block's own row is moved. Each renderer works
+> out where the row would be and hands it to pin_credits, which returns
+> `min(own, bottom edge)` (credits under the lyrics) or `max(own, top
+> edge)` (Credits on top). So it sits at the edge while its place is off
+> screen, scrolling included, and once the end (or start) of the lyrics
+> comes into view its own place wins and it rides with the column exactly
+> as it would unpinned. The scrolling renderers (Flow, Snap, Amll, Spicy,
+> Braccato, Cards) skip their off-screen cull for that row. Renderers that
+> show credits only once due (Spotlight, Karaoke, Word, plugin scenes) go
+> through Pinned.credits_here: their own place once due, the edge before.
 >
 > Centred by default rather than following the window's own alignment,
 > because the renderers that come here centre their lines whatever that
 > setting says, and a credit hanging off the left under a line in the
 > middle reads as something else on the screen rather than as the foot
 > of what is above it.
+
+**2026-12-13 (Linux, backup `renderers.py.before-1213pininset`):** the edge
+was a hair from the window (0.6 of a credit line; on top the block was lifted
+by its row step, so its first row sat 0.6 of a line down). It also disagreed
+with itself: renderers that pin through credits_block put a top block at
+`H * 0.08` first, while the scrolling ones got the tight edge. Now both edges
+are `Renderer.PIN_INSET` (0.08) of the window height in from the edge:
+`max(y, H*0.08)` on top, `min(y, H - h - H*0.08)` under. Shared code, so it
+goes back to Windows.
+
+Same day, later: with Vignette on, the held block sat in the vignette's band
+(opaque at the edge, gone by 26%) and looked faded. pin_credits now sets
+`_pin_held` when it actually moved the block (credits_block with `pin` too).
+The next _paint_credits consumes it: with the vignette on, it keeps its args
+plus the painter's transform, opacity and clip in `_held_credits` instead of
+drawing. LyricsView.paintEvent clears both before `render.paint` and calls
+`render.paint_held_credits(p)` right after `_paint_fade`, so the block goes on
+over the vignette where it would have been. Once its own place is on screen
+it is no longer held and fades with the lyrics as before. Backups
+`.before-1213pininset` (renderers.py, lyrics_gui.py).
 
 ### `Renderer._paint_credits`
 
@@ -4529,3 +4639,7 @@ Also from 2026-11-03: faded words are drawn solid and faded as one picture (lift
 Measured from a Spicy Lyrics capture at 33fps. A syllable shrinks in place, linearly, over its own sung length, reaching nothing at its end. It then comes back rotated 180° about its own middle and grows to about twice its size while rising about three line-heights, gone in about 0.18s. It is about half as bright once it has turned. `Flow.float_of(at, pos, end)` copies that. Scale runs 1 → 0 over [at, end], then 0 → -2.2 over FLIP. A negative scale is the 180° turn, so `lifted_word` and `_faded_word` need no new path. There is no lift before the turn. Opacity drops to 0.6 at the turn and fades to 0. The speed knob divides FLIP only; the shrink is the song's. Fragments without an end, and the dots, shrink over FLIP_SHRINK. The old flight took 1s from the syllable's start and grew without turning. Halos (`long_glow`, the HALO branch, `emph_glow`) are skipped for a word in flight: they blit a rect of negative size, which drew a right-way-up blurred copy sliding *down*. The dots use abs(scale).
 
 Spicy has it too (2026-11-07). The curve (`float_of`, FLIP, FLIP_SHRINK, `float_gone`) moved up to `Renderer`. `Spicy._active_line` puts each fragment's flight on the painter around its own draw (`_flown`: lift, scale about the word's middle, fade), so Spicy's springs, fill and glow ride inside it unchanged. Romaji pieces flip on their own clocks, and readings flip with the word under them. A sung line draws through `_active_line` until `float_gone` runs out, then is skipped rather than falling back to the blurred shadow line; a hovered one still shows.
+
+## 2026-12-13: held credits follow vignette_on()
+
+Held pinned credits are kept back for after the vignette whenever the bands are drawn (`v.vignette_on()`), which includes Clear/Framed with Vignette off. Backup: `renderers.py.before-1213prs`.

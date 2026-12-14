@@ -27,7 +27,9 @@
 !/setup.cmd
 !/mild-setup.py
 !/noconsole.py
+!/procname.py
 !/usevenv.py
+!/supervise.py
 !/mild-lyrics.pyw
 !/ttml-editor.pyw
 !/mild-lyrics.desktop
@@ -47,6 +49,14 @@ __pycache__/
 *.mp3
 *.m4a
 *.opus
+# ...except the one sound the program needs: the headphone (spatial) setting's HRTF
+!/mild-lyrics/hrtf/kemar-crossfeed-48k.wav
+
+# Working copies kept before an edit (<file>.before-<MMDD><tag>, .after-, .tried-),
+# wherever they sit -- the folders named back in above are full of them.
+*.before-*
+*.after-*
+*.tried-*
 
 # Credentials live in ~/.config/mild-lyrics and ~/.cache/mild-lyrics, never in
 # the tree -- but a stray copy in here must not be committable either.

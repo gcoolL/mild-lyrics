@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Mild Lyrics: lyrics check</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin: 0; font: 14px/1.45 system-ui, sans-serif; background: #17161b; color: #ddd; }
+  main { padding: 16px 18px; }
+  #box { min-height: 80px; margin: 12px 0; }
+  h1 { font-size: 15px; margin: 0 0 6px; }
+  p { margin: 6px 0; color: #aaa; }
+  a { color: #9cf; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Mild Lyrics is checking that a person is here</h1>
+  <p>Lyrics from Spicy Lyrics wait for this check. If a box appears below, click it.</p>
+  <div id="box"></div>
+  <p>Mild Lyrics uses the Spicy Lyrics SDK on this page. Its frame receives your IP
+  address and technical details of your browser and connection, and passes them to
+  Cloudflare Turnstile for the check. See the
+  <a href="https://developers.spicylyrics.org/privacy/sdk" target="_blank" rel="noopener">Spicy Lyrics SDK Privacy Notice</a>.
+  Mild Lyrics is unofficial and not made or endorsed by Spicy Lyrics.</p>
+</main>
+<script type="module">
+  // The page Mild Lyrics' desktop helper (mild-lyrics/spicy_bridge.py) opens
+  // in the system webview. It asks nothing on its own: the helper calls
+  // window.mildAsk, and the answer goes back through pywebview's js_api.
+  import { createClient } from "https://cdn.spicylyrics.org/sdk.js"
+
+  let spicy = null
+  let held = null
+
+  function client(key) {
+    if (!spicy || held !== key) {
+      if (spicy) spicy.destroy()
+      held = key
+      spicy = createClient({
+        key,
+        challengeContainer: "#box",
+        theme: "dark",
+        onChallenge: (on) => window.pywebview && window.pywebview.api.challenge(on),
+      })
+    }
+    return spicy
+  }
+
+  window.mildAsk = async (id, method, arg, key) => {
+    try {
+      const c = client(key)
+      const result = method === "getLyrics" ? await c.getLyrics(arg) : await c.search(arg)
+      window.pywebview.api.done(id, true, result)
+    } catch (e) {
+      window.pywebview.api.done(id, false, {
+        code: (e && e.code) || "internal_error",
+        message: String((e && e.message) || e),
+        status: (e && e.status) || 0,
+        retryable: !!(e && e.retryable),
+      })
+    }
+  }
+
+  const hello = () => window.pywebview.api.ready()
+  if (window.pywebview && window.pywebview.api) hello()
+  else window.addEventListener("pywebviewready", hello)
+</script>
+</body>
+</html>

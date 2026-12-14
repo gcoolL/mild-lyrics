@@ -245,6 +245,71 @@ def _memory() -> str:
         return "?"
 
 
+def _process_rows() -> list:
+    """The player's processes, as Task Manager lists them (proc_stats): CPU, private
+    memory, the busiest GPU engine and GPU memory. Grouped like Task Manager: one row per
+    name with a count, a conhost.exe counted in with the program it hosts. Windows only."""
+    try:
+        import proc_stats
+        procs = proc_stats.SAMPLER.latest()
+    except Exception:                                    # noqa: BLE001
+        return []
+    if not procs:
+        return []
+    by_pid = {r["pid"]: r for r in procs}
+
+    def label(r) -> str:
+        name = r["name"]
+        if name.lower().endswith(".exe"):
+            return name[:-4]
+        return name.removeprefix("Mild Lyrics: ")       # it is all the player
+
+    groups: dict = {}
+    for r in procs:
+        host = by_pid.get(r["ppid"])
+        if r["name"].lower() == "conhost.exe" and host is not None:
+            owner, count = host, 0                       # counted with its program
+        else:
+            owner, count = r, 1
+        key = "me" if owner["me"] else label(owner)
+        g = groups.setdefault(key, {"label": label(owner), "me": owner["me"], "n": 0,
+                                    "cpu": None, "priv": 0, "gpu": 0.0, "gmem": 0.0})
+        r = dict(r, count=count)
+        g["n"] += r["count"]
+        if r["cpu"] is not None:
+            g["cpu"] = (g["cpu"] or 0.0) + r["cpu"]
+        g["priv"] += r["priv"]
+        g["gpu"] = max(g["gpu"], r["gpu"])
+        g["gmem"] += r["gmem"]
+    order = sorted(groups.values(), key=lambda g: (not g["me"], -g["priv"]))
+    mb = 2 ** 20
+    head = f"{'process':<30}{'cpu':>7}{'memory':>10}{'gpu':>7}{'gpu mem':>10}"
+    rows = [[(head, "dim")]]
+    tot_cpu = tot_mem = tot_gmem = 0.0
+    for g in order:
+        cpu = g["cpu"]
+        tot_cpu += cpu or 0.0
+        tot_mem += g["priv"]
+        tot_gmem += g["gmem"]
+        count = f" ×{g['n']}" if g["n"] > 1 else ""
+        text = g["label"]
+        room = 28 - len(count)
+        if len(text) > room:
+            text = text[:room - 1] + "…"
+        name = ("› " if g["me"] else "  ") + text + count
+        tone = "hi" if g["me"] else ""
+        cpu_tone = "bad" if (cpu or 0) >= 50 else "warn" if (cpu or 0) >= 15 else tone
+        rows.append([(f"{name:<30}", tone),
+                     (f"{'' if cpu is None else f'{cpu:.1f}%':>7}", cpu_tone),
+                     (f"{g['priv'] / mb:>7.0f} MB", tone),
+                     (f"{g['gpu']:>6.1f}%", tone),
+                     (f"{g['gmem'] / mb:>7.0f} MB", tone)])
+    if len(procs) > 1:
+        rows.append([(f"{'  all ' + str(len(procs)):<30}{tot_cpu:>6.1f}%"
+                      f"{tot_mem / mb:>7.0f} MB{'':>7}{tot_gmem / mb:>7.0f} MB", "dim")])
+    return rows
+
+
 def _wrapped(row: list) -> list:
     """A row of one long run, broken at its spaces; any other row as is."""
     if len(row) != 1 or len(row[0][0]) <= WRAP_AT:
@@ -344,6 +409,13 @@ class Hud:
                (f"  paint {st['paint'] * 1000:.1f}ms", ""),
                (f"  worst {st['worst'] * 1000:.0f}ms",
                 "warn" if st["worst"] > 2.5 / max(1.0, rate) else "dim")]
+        ncs = facts.get("ncs")
+        if ncs:
+            # The NCS sphere is drawn on its own thread: its rate is how many
+            # new pictures of it arrive a second, whatever the window's is.
+            out.append((f"  ncs {ncs['fps']:.0f} fps",
+                        "bad" if ncs["fps"] < 0.9 * min(rate or 60.0, st["fps"]) else "good"))
+            out.append((f" {ncs['ms']:.0f}ms", "dim"))
         if facts.get("drawn_on"):
             out.append((f"  {facts['drawn_on']}", "dim"))
         if facts.get("rate_from"):
@@ -467,6 +539,7 @@ class Hud:
         mode = facts.get("memory_mode")
         rows.append([(f"memory {mem}{f' ({mode})' if mode else ''}"
                       f"  threads {threads}", "")])
+        rows += _process_rows()
         art = TRACE.art
         boot = (self.first - BOOT) if self.first else None
         bits = []

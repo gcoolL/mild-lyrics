@@ -33,6 +33,7 @@ class Wrap(QLayout):
         # Rules this layout hid for starting a row: still counted, so the
         # packing does not change when they come back.
         self._dropped: set = set()
+        self._hfw: dict = {}        # width -> height, until invalidate
         self.setContentsMargins(0, 0, 0, 0)
 
     # the QLayout contract
@@ -73,7 +74,17 @@ class Wrap(QLayout):
         return True
 
     def heightForWidth(self, w: int) -> int:              # noqa: N802 (Qt name)
-        return self._place(QRect(0, 0, w, 0), move=False)
+        # Asked several times for the same width in one layout pass, and
+        # each answer is a full packing: kept until invalidate, which Qt
+        # calls whenever an item's size, visibility or the margins change.
+        got = self._hfw.get(w)
+        if got is None:
+            got = self._hfw[w] = self._place(QRect(0, 0, w, 0), move=False)
+        return got
+
+    def invalidate(self) -> None:
+        self._hfw = {}
+        super().invalidate()
 
     def sizeHint(self) -> QSize:                          # noqa: N802 (Qt name)
         runs = self._runs()
@@ -503,6 +514,7 @@ class Drawer(QFrame):
             "QFrame#drawer { background: rgba(16,16,21,250);"
             " border: none; border-left: 1px solid rgba(234,234,234,26); }")
         self.capture: str | None = None
+        self._put: dict = {}            # key -> set the number shown, this page
         self.notes: dict = {}
         self.tab = 0
         self._nav: list = []
@@ -639,6 +651,7 @@ class Drawer(QFrame):
         query = self.find.text().strip()
         for n, b in enumerate(self._nav):
             b.setChecked(n == self.tab and not query)
+        self._put = {}
         if query:
             self._show_found(secs, query)
             return
@@ -650,6 +663,18 @@ class Drawer(QFrame):
                                     cfg.get(key, default)))
         col.addStretch(1)
         self.rows_area.setWidget(body)
+
+    def _set_now(self, key: str, v) -> None:
+        """Keep a number from outside its own row (a calibration setting Tap
+        lag to 0): its slider moved if it is on the page, kept either way."""
+        put = self._put.get(key)
+        if put is not None:
+            try:
+                put(v)
+            except RuntimeError:        # the page it was on has gone
+                pass
+        K.remember_soon(**{key: v})
+        self.changed.emit({key: v})
 
     def _show_found(self, secs, query: str) -> None:
         """Every row, in every section, whose words hold all of `query`'s."""
@@ -754,7 +779,7 @@ class Drawer(QFrame):
                     btn.mapToGlobal(btn.rect().bottomLeft()))
             btn.clicked.connect(pop)
             return btn
-        if kind == "num":
+        if kind in ("num", "delay"):
             low, high, step, places, suffix = spec
             box = QWidget()
             hl = QHBoxLayout(box)
@@ -771,14 +796,33 @@ class Drawer(QFrame):
                              | Qt.AlignmentFlag.AlignVCenter)
             lab.setFont(T.font(15, 600, mono=True))
 
+            from .settings import ZERO_WORD
+
             def shown(i):
                 v = round(low + i * step, 4)
-                lab.setText(f"{v:.{places}f}{suffix}")
+                lab.setText(ZERO_WORD[key] if not v and key in ZERO_WORD
+                            else f"{v:.{places}f}{suffix}")
                 return v
             shown(s.value())
             s.valueChanged.connect(lambda i: keep_soon(shown(i)))
             hl.addWidget(s)
             hl.addWidget(lab)
+            put = (lambda v: s.setValue(int(round((v - low) / step))))
+            self._put[key] = put
+            if kind == "delay":
+                # Under the slider, which is wider than the button: beside
+                # it the row outgrew the drawer and the page scrolled sideways.
+                from .settings import calibrate_button
+                outer = QWidget()
+                vl = QVBoxLayout(outer)
+                vl.setContentsMargins(0, 0, 0, 0)
+                vl.setSpacing(T.px(8))
+                vl.addWidget(box)
+                vl.addWidget(calibrate_button(
+                    lambda: round(low + s.value() * step, 4), put,
+                    lambda: self._set_now("tap_lag_ms", 0.0)),
+                    0, Qt.AlignmentFlag.AlignRight)
+                return outer
             return box
         w = QLineEdit(str(value or ""))
         w.setFixedWidth(T.px(220))

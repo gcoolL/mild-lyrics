@@ -29,7 +29,12 @@ Durable Object, one per language). Decided 2026-10-15:
   with `lang`).
 - **Contributing is its own tab** (the drawer's Splits tab; Shared splits…
   in the classic menu), not offered on each correction. "Show my own
-  corrections" lists the local store, so a correction can be shared from it.
+  corrections" lists the local store. Since 2026-12-03 that view edits it
+  instead: Share becomes Save (kept like a remembered Auto split correction,
+  other ways as also-right), Remove forgets the picked words, and Lock,
+  Unlock, the language and Refresh are off; nothing is sent. The shared
+  view only ever writes the shared list. Sharing your own corrections is
+  Auto split's "Share to the shared splits…".
 
 Writes that change nothing send nothing (2026-10-16, asked): the editor
 answers "already so" from the list it holds -- the same split shared again, a

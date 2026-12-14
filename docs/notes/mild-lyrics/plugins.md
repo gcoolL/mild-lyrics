@@ -265,6 +265,58 @@ comes round), on TrackChanged / PlayingTracksChanged /
 PlayingTracksQueueChanged, a new link, and a 5s look, only when it differs.
 The plugin (1.2.0) holds the last list and puts it in every reading.
 
+## 2026-12-07 — audio sources from plugins (API 7)
+
+`api.audio_source(fn)` with the `audio` permission: the resolver
+(`stream_source.Resolver._from_plugins`) asks running plugins for a streamed
+song's audio before its YouTube search, in load order, 8s each for the song
+asked to play and 15s for one coming up. The ask goes out as `{"t": "audio",
+id, track}` and comes back as `audio_reply`, which the host's reader thread
+settles directly (`Plugin._asks`) instead of waiting for the GUI tick: a
+resolver thread blocks on it. The runner answers on a two-thread pool so a
+lookup over the network does not hold up the plugin's hooks; a raise there
+is no answer, not a strike toward `failed`.
+
+`audio_answer` keeps the plugin inside its walls: an `https://` link must be
+on a `network` site (`plugin_proxy.allowed`; no `user@`, no backslashes, so
+Qt cannot read another host out of it), and a file must resolve inside the
+plugin's folder, its data folder or a granted folder (UNC and device paths
+refused before any lookup). No plain http, so a plugin cannot point the
+player at the LAN. Answers carry `source: "plugin:<id>"`, `yt: ""`, so the
+heard store and Sing ahead skip them, and `_run` leaves them out of
+`stream-urls.json` (a token in the link stays off disk). `known()` drops one
+whose plugin is off, and both `known()` and `pick_of()` stand aside for a
+YouTube pick while a plugin may still answer; `_plug_no` remembers, per run,
+songs the current set of plugins had nothing for.
+
+## 2026-12-08 — Home servers switch; timeouts told apart
+
+Before this, an `audio` plugin could not reach a home server at all: the
+proxy took CONNECT to :443 on public addresses only. Now the `home_servers`
+permission adds a host-made **Home servers** row to the plugin's tab
+(`plug.<id>._home`, `values["_home"]`, off until switched on). `PX.admit`
+takes `home=Plugin.home_on`, which is asked at each connection, so flipping
+the switch takes effect at once. While it is on, the proxy lets through
+CONNECT to any port and forwards plain http in absolute form (origin-form
+request line, hop and `Proxy-Authorization` headers dropped, `Connection:
+close`) to hosts whose every address is `home_addr`: private or 100.64/10,
+never loopback, link-local or multicast. It connects to the address it
+checked, so the name is not looked up twice. Loopback is left out because
+the app's own servers (link port, relay, overlay page, radio) and Spotify's
+debugging port live there; the LAN address reaches what any other device
+at home could. `audio_answer` applies the same rule to http(s) answers.
+
+`Plugin.find_audio` returns `SLOW` on a timeout (or a full queue);
+`PL.find_audio` returns `(answer, slow sources)`. The resolver stores in
+`_plug_no` only the sources that said no, so a slow one is asked again next
+time, and logs `plugins_slow` among the resolve steps.
+
+Checked end to end in `tests/test_plugin_audio_e2e.py`: a real plugin process
+searches an http server on this machine's LAN address through the real
+proxy, the real `Resolver` takes its link, and `QMediaPlayer` plays a second
+of it. A QMediaPlayer destroyed with a source still set hung Qt's FFmpeg
+backend in the test; local_player already clears the source first.
+
 ## Lift — 2026-10-25
 
 Docstrings shortened in `mild-lyrics/plugins.py` on 2026-10-25. The full text of each is kept here under its function's name; the line numbers are that day's, after the shortening.

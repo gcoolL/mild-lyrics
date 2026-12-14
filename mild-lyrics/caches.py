@@ -166,11 +166,11 @@ def forget() -> tuple[int, list[str]]:
                 got[GENIUS_KEY] = ""
                 cfg.write_text(json.dumps(got, indent=1), encoding="utf-8")
                 gone += 1
-                said.append(f"Genius token cleared from {cfg.name}")
+                said.append(f"Genius access token cleared from {cfg.name}")
         except FileNotFoundError:
             continue
         except Exception as exc:                         # noqa: BLE001
-            said.append(f"could not clear the Genius token in {cfg.name}: {exc}")
+            said.append(f"could not clear the Genius access token in {cfg.name}: {exc}")
     LS.spicy_relay_drop()
     for path, label in ((LS.SPICY_KEY_FILE, "Spicy Lyrics key (an older version's)"),
                         (LS.SPICY_RELAY_PASS, "Spicy Lyrics relay pass"),

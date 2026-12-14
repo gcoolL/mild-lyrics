@@ -82,3 +82,21 @@ Docstrings shortened in `editor/settings.py` on 2026-10-25. The full text of eac
 > `classic` is which interface is asking. The classic dialogue has an
 > Interface row, because it has nowhere else to put one; the new drawer
 > has the switch at its foot and says of the accent that it has none.
+
+## 2026-12-09 — Frame rate caps (Display)
+
+"Frame rate cap" (`fps_cap`) caps the editor's frames whenever they run
+fast (dragging, preview, the second after any input); "Frame rate cap while
+playing" (`fps_cap_play`) takes over while the song plays. Both are sliders
+like the player's own Frame rate cap: 0-240 in 5s. 0 is shown as a word
+(`ZERO_WORD`, as the player's): "screen" (no cap) for the first, "same"
+(the first's) for the second. Playback uncapped with the rest capped is the
+second at 240.
+
+A first version that day used choice lists, so "same" and "screen" could
+both be offered; the person expected a slider, and the player has one.
+
+Kept on the editor (`_caps`) and re-read in apply_settings: the clock asks
+before every frame, and K.config() stats the file each call. See
+mild-lyrics/frame_clock.md, same date. glass.py also has a
+`.before-1209fpscap` backup (the drawer's slider label).

@@ -26,3 +26,13 @@ the bar in the lyrics view, mirrored about it on the home page.
 Checked on a generated tone (quiet, loud, silent, ramp) and in offscreen
 snapshots of all three places. Not seen at 240 Hz; about 130 `fillRect`s a
 frame in the lyrics view, to be measured if the panel column shows it.
+
+## 2026-12-08: no file look-up or re-fit every frame
+
+Measured in the lyrics view at 144 fps (py-spy, base case of the performance pass):
+`Waves.get` ran `os.stat` and a SHA-1 of the path in every frame, and `fit` recomputed
+the bar heights from the 240 readings in every frame, together about 1.5% of the GUI
+thread. `get` now checks the file at most once a second for the path it saw last
+(`_seen`); a file replaced under the same path is noticed within that second. `fit`
+keeps its answers for the last few (bars, n) pairs. Same pixels. Backup:
+`seek_wave.py.before-1208perf`.

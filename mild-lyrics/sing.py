@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 
 SR, HOP, FRAMES = 44100, 1024, 256
 # UVR's MDX-Net "9482": 30 MB, the vocal out of a stereo spectrogram.
@@ -25,8 +26,9 @@ CAP = 1 << 30                # bytes of vocals kept; the least recently sung go 
 CHUNK = HOP * (FRAMES - 1)   # samples the model sees at once
 STEP = CHUNK - N_FFT         # ...and the samples of them that are kept: a chunk of the song, 5.8 s
 IDLE = 8.0                   # seconds the splitting process waits for another song before it goes
-BUFFER = 0.12                # seconds of sound queued ahead in the output
-RAMP = 0.03                  # seconds a change of vocal level or volume is spread over
+BUFFER = 0.2                 # seconds of sound queued ahead in the output, at first
+BUFFER_MOST = 0.8            # ...doubled after each gap (the queue ran dry) up to this
+RAMP = 0.03                  # seconds a change of vocal level is spread over (the volume: the output's)
 _HEARD = re.compile(r"yt_([\w-]{11})_a\.")
 
 
@@ -110,6 +112,10 @@ def split_threads() -> int:
     return 1 if (os.cpu_count() or 2) <= 4 else 2
 
 
+# The GPU is the one that draws the desktop on a laptop: a DirectML chunk is half a second it
+# cannot be taken off, and chunks back to back froze the window and the whole screen. After
+# BURST chunks from where the song is playing, each one is followed by REST times its length.
+BURST, REST = 3, 2.0
 SLOW = 0.6          # a CPU chunk taking this share of its own length is too close to the play position
 
 
@@ -122,9 +128,59 @@ GPU_AGREE = 25.0    # dB: a GPU answer this close to the CPU's is the same vocal
 GPU_TRIES = 2       # starts that may end mid-check (closed, hung, crashed) before the GPU is given up
 
 
+SHARED_GPU = 1 << 30    # bytes of its own memory under which a GPU is the integrated one
+
+
+def _first_adapter():
+    """Windows: (name, dedicated video memory in bytes) of DXGI adapter 0, the one DirectML's
+    device 0 is; None where it cannot be asked."""
+    import ctypes
+
+    class GUID(ctypes.Structure):
+        _fields_ = [("a", ctypes.c_uint32), ("b", ctypes.c_uint16), ("c", ctypes.c_uint16),
+                    ("d", ctypes.c_ubyte * 8)]
+
+    class DESC(ctypes.Structure):
+        _fields_ = [("Description", ctypes.c_wchar * 128), ("VendorId", ctypes.c_uint),
+                    ("DeviceId", ctypes.c_uint), ("SubSysId", ctypes.c_uint), ("Revision", ctypes.c_uint),
+                    ("Dedicated", ctypes.c_size_t), ("DedicatedSys", ctypes.c_size_t),
+                    ("Shared", ctypes.c_size_t), ("Luid", ctypes.c_int64)]
+
+    def call(obj, slot, *args):         # a COM method by its vtable slot
+        vt = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        return ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, *[type(a) for a in args])(vt[slot])(obj, *args)
+
+    try:
+        iid = GUID(0x7b7166ec, 0x21c7, 0x44ae,           # IID_IDXGIFactory
+                   (ctypes.c_ubyte * 8)(0xb2, 0x1a, 0xc9, 0xae, 0x32, 0x1a, 0xe3, 0x69))
+        fac = ctypes.c_void_p()
+        if ctypes.WinDLL("dxgi").CreateDXGIFactory(ctypes.byref(iid), ctypes.byref(fac)) != 0:
+            return None
+        try:
+            ad = ctypes.c_void_p()
+            if call(fac, 7, ctypes.c_uint(0), ctypes.pointer(ad)) != 0:     # EnumAdapters
+                return None
+            try:
+                d = DESC()
+                return (d.Description, d.Dedicated) if call(ad, 8, ctypes.pointer(d)) == 0 else None
+            finally:
+                call(ad, 2)                                                 # Release
+        finally:
+            call(fac, 2)
+    except Exception:                                       # noqa: BLE001
+        return None
+
+
 def _gpu_mark(model: str, ort) -> tuple[str, pathlib.Path | None]:
-    """The GPU provider to try and its verdict file beside the model: "ok", "bad …" or "trying N"."""
+    """The GPU provider to try and its verdict file beside the model: "ok", "bad …" or "trying N".
+    DirectML only on a GPU with memory of its own: an integrated one (a laptop's Iris Xe) also
+    draws the screen, and its half-second chunks froze the window and the desktop while the CPU
+    split the same song without touching it (docs/notes sing.md, 2026-12-07)."""
     have = ort.get_available_providers()
+    if "DmlExecutionProvider" in have and "CUDAExecutionProvider" not in have:
+        got = _first_adapter()
+        if got is None or got[1] < SHARED_GPU:
+            have = [p for p in have if p != "DmlExecutionProvider"]
     prov = next((p for p in ("CUDAExecutionProvider", "DmlExecutionProvider") if p in have), "")
     return prov, (pathlib.Path(model).with_name(f"gpu-{prov[:-17]}-{ort.__version__}.txt") if prov else None)
 
@@ -241,8 +297,9 @@ def serve(model: str, threads: int) -> None:
     threading.Thread(target=read, daemon=True).start()
     run, job = None, None
     while True:
+        wait = IDLE if job is None else max(0.0, job.get("rest", 0.0) - time.monotonic())
         try:
-            cmd = cmds.get(timeout=IDLE) if job is None else cmds.get_nowait()
+            cmd = cmds.get(timeout=wait) if wait > 0 else cmds.get_nowait()
         except queue.Empty:
             cmd = None
             if job is None:
@@ -255,17 +312,33 @@ def serve(model: str, threads: int) -> None:
                 job = None
             elif op == "at" and job is not None and cmd.get("key") == job["key"]:
                 job["at"] = int(cmd.get("chunk", 0))
+                job["burst"], job["rest"] = BURST, 0.0      # a seek: catch up first
+            elif op == "pos" and job is not None and cmd.get("key") == job["key"]:
+                # Playing into a new chunk. The split only heard the position on a play or a seek, and
+                # after a stall (a busy machine, the CPU barely ahead of the song) worked on through
+                # chunks already heard while the vocal played on (2026-12-08). The chunk playing
+                # if it can still be done before it ends, else the next.
+                f = int(cmd.get("frame", 0))
+                p = f // STEP
+                late = p in job["todo"] and (p + 1) * STEP - f <= job.get("took", 3.0) * SR
+                job["at"] = p + 1 if late else p
             elif op == "song":
                 pcm = decode(cmd["src"], np)
                 if pcm is None:
                     say(ev="failed", key=cmd["key"], why="could not read the song")
                     continue
                 n = len(pcm)
-                mm = np.lib.format.open_memmap(cmd["part"], mode="w+", dtype=np.int16, shape=(n, 2))
+                try:
+                    mm = np.lib.format.open_memmap(cmd["part"], mode="w+", dtype=np.int16, shape=(n, 2))
+                except OSError as e:
+                    say(ev="failed", key=cmd["key"], why=f"the vocal's working file would not open: {e}"[:200])
+                    continue
                 job = {"key": cmd["key"], "mix": (pcm.T / 32768.0).astype(np.float32), "mm": mm, "n": n,
                        "todo": set(range(chunks_of(n))), "at": int(cmd.get("chunk", 0)), "out": cmd["out"],
-                       "part": cmd["part"]}
+                       "part": cmd["part"], "burst": BURST, "rest": 0.0}
                 say(ev="open", key=job["key"], n=n)
+            continue
+        if time.monotonic() < job.get("rest", 0.0):
             continue
         if run is None:
             try:
@@ -285,6 +358,11 @@ def serve(model: str, threads: int) -> None:
             job = None
             continue
         took = time.perf_counter() - t0
+        job["took"] = took
+        if run.box["gpu"]:
+            job["burst"] -= 1
+            if job["burst"] <= 0:
+                job["rest"] = time.monotonic() + REST * took
         job["mm"][i * STEP:i * STEP + v.shape[1]] = np.clip(v.T * 32768.0, -32768, 32767).astype(np.int16)
         todo.discard(i)
         job["at"] = i + 1
@@ -335,7 +413,22 @@ def fetch_model(folder: pathlib.Path) -> str:
     return str(p)
 
 
+def _named_exe(role: str) -> str:
+    """The interpreter named for `role` in Task Manager (procname.py), or this one."""
+    try:
+        import procname
+        return procname.exe(role)
+    except Exception:                                       # noqa: BLE001
+        return sys.executable
+
+
 # ---------------------------------------------------------------- the files
+def same_path(src: str) -> str:
+    """One spelling per file. Qt hands the player C:/a/b.m4a where the app asks for C:\a\b.m4a:
+    two Voices for one song on Windows, the player's never filled (2026-12-08)."""
+    return os.path.normpath(src) if src else src
+
+
 class Store:
     """`<key>_vocal.flac` per split song, and `<key>.npy` while one is being split; no index,
     the files' times order them."""
@@ -345,6 +438,7 @@ class Store:
 
     @staticmethod
     def key(src: str) -> str:
+        src = same_path(src)
         m = _HEARD.search(os.path.basename(src))
         if m:
             return "yt_" + m.group(1)
@@ -358,8 +452,14 @@ class Store:
     def vocal(self, src: str) -> str:
         return str(self.folder / f"{self.key(src)}_vocal.flac")
 
+    _tries = 0
+
     def part(self, src: str) -> str:
-        return str(self.folder / f"{self.key(src)}.{os.getpid()}.npy")
+        """A new working file for each split: a song split again (a split given way, then wanted
+        back) must not reopen the last one, which the app may still have mapped -- on Windows
+        that open fails ("Invalid argument") and the child went down with it."""
+        Store._tries += 1
+        return str(self.folder / f"{self.key(src)}.{os.getpid()}.{Store._tries}.npy")
 
     def has(self, src: str) -> bool:
         return os.path.exists(self.vocal(src))
@@ -372,8 +472,11 @@ class Store:
         try:
             for p in list(self.folder.glob("*.npy")) + list(self.folder.glob("*.part")) \
                     + list(self.folder.glob("*.m4a")):
-                if time.time() - p.stat().st_mtime > 3600:
-                    p.unlink(missing_ok=True)
+                try:
+                    if time.time() - p.stat().st_mtime > 3600:
+                        p.unlink(missing_ok=True)
+                except OSError:             # Windows: still mapped by a Voice; the next shed has it
+                    pass
             rows = [(p.stat().st_mtime, p.stat().st_size, p) for p in self.folder.glob("*_vocal.flac")]
         except OSError:
             return
@@ -383,7 +486,10 @@ class Store:
                 break
             if keep and p.name.startswith(keep + "_"):
                 continue
-            p.unlink(missing_ok=True)
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                continue
             total -= size
 
 
@@ -398,6 +504,7 @@ class Voice:
         self.done = False
         self.failed = ""
         self.gpu = False
+        self.reading = False
 
     def has(self, frame: int) -> bool:
         r = self.ready
@@ -407,7 +514,7 @@ class Voice:
 QObject = None
 if not (__name__ == "__main__" and sys.argv[1:2] == ["--serve"]):   # the splitting process needs no Qt
     try:
-        from PyQt6.QtCore import QObject, QThread, QTimer, QUrl, pyqtSignal
+        from PyQt6.QtCore import QByteArray, QMetaObject, QObject, Qt, QThread, QTimer, QUrl, pyqtSignal
     except Exception:                                       # noqa: BLE001
         QObject = None
 
@@ -426,6 +533,11 @@ if QObject is not None:
             self.allowed = None             # () -> bool: may a split start now (not in the minimal memory mode)
             self._lock = threading.RLock()
             self._voices: dict[str, Voice] = {}     # by source, the last few
+            # Every Voice still held, by a player above all: a song keeps ONE Voice while anything
+            # holds it. A second one for the same song (after a split ahead gave way, or the last
+            # few moved on) was filled by the split while the player read the first, half-empty,
+            # so the song kept its vocal until it was loaded again.
+            self._held: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
             self._queue: list[str] = []
             self._now: str | None = None
             self._proc = None
@@ -435,21 +547,31 @@ if QObject is not None:
         def voice(self, src: str) -> Voice:
             """`src`'s Voice: loading from its kept file, or empty until want() has it split."""
             import numpy as np
+            src = same_path(src)
             with self._lock:
-                v = self._voices.pop(src, None)
+                v = self._voices.pop(src, None) or self._held.get(src)
                 if v is None:
                     v = Voice(src, self.store.key(src))
-                    if self.store.has(src):
-                        threading.Thread(target=self._read, args=(v, np), daemon=True, name="sing-read").start()
+                if (not v.done and not v.reading and src != self._now and self.store.has(src)):
+                    v.reading = True        # kept whole now (or before), with this Voice part-filled
+                    threading.Thread(target=self._read, args=(v, np), daemon=True, name="sing-read").start()
                 self._voices[src] = v
+                self._held[src] = v
                 for old in list(self._voices)[:-3]:
                     if old != self._now and old not in self._queue:
                         del self._voices[old]
             return v
 
+        def peek(self, src: str) -> Voice | None:
+            """`src`'s Voice if one is held (split or being split), without asking for it."""
+            src = same_path(src)
+            with self._lock:
+                return self._voices.get(src) or self._held.get(src)
+
         def _read(self, v: Voice, np) -> None:
             pcm = decode(self.store.vocal(v.src), np)
             if pcm is None:
+                v.reading = False
                 self.store.drop(v.src)      # unreadable: split again
                 self.want(v.src, first=True)
                 return
@@ -457,13 +579,15 @@ if QObject is not None:
                 os.utime(self.store.vocal(v.src))
             except OSError:
                 pass
+            v.data = pcm                    # before ready, so no chunk is marked over the old map
             v.n, v.ready = len(pcm), np.ones(chunks_of(len(pcm)), bool)
-            v.data, v.done = pcm, True
+            v.done, v.reading = True, False
 
         def want(self, src: str, first: bool = False, frame: int = 0) -> None:
             """Any thread. `first`: the song playing now, at `frame`; it goes ahead of anything else."""
             if not src:
                 return
+            src = same_path(src)
             v = self.voice(src)
             if v.done or v.failed or self.store.has(src):
                 return
@@ -483,9 +607,17 @@ if QObject is not None:
 
         def hint(self, src: str, frame: int) -> None:
             """The song is playing at `frame`: split from there on."""
+            src = same_path(src)
             with self._lock:
                 if src == self._now:
                     self._send(op="at", key=self.store.key(src), chunk=max(0, frame) // STEP)
+
+        def follow(self, src: str, frame: int) -> None:
+            """The song has played into a new chunk at `frame`: the split keeps up with it."""
+            src = same_path(src)
+            with self._lock:
+                if src == self._now:
+                    self._send(op="pos", key=self.store.key(src), frame=max(0, int(frame)))
 
         def close(self) -> None:
             with self._lock:
@@ -496,6 +628,19 @@ if QObject is not None:
                     proc.kill()
                 except OSError:
                     pass
+
+        def let_go(self) -> bool:
+            """Sing has stayed off: nothing more is split, the child is stopped mid-song (its model's
+            ~600-750 MB and the cores it splits on given back) and the vocals kept here let go (~45 MB
+            a song, the last three). Turned off at 17:44, the child split on through that song and
+            then the next to past 17:53, at ~2 cores (2026-12-10). On again, a song's vocal is read
+            from its kept file, or split anew from where it plays. True when a child was stopped."""
+            with self._lock:
+                had = self._proc is not None and self._proc.poll() is None
+            self.close()
+            with self._lock:
+                self._voices.clear()        # a Voice something still holds stays in _held
+            return had
 
         def _send(self, **kw) -> bool:
             try:
@@ -533,7 +678,7 @@ if QObject is not None:
                     if self._now != src:
                         return
                     if self._proc is None or self._proc.poll() is not None:
-                        self._proc = popen([sys.executable, os.path.abspath(__file__), "--serve", real(model),
+                        self._proc = popen([_named_exe("sing"), os.path.abspath(__file__), "--serve", real(model),
                                             str(split_threads())], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                            stderr=subprocess.DEVNULL,
                                            creationflags=0x00004000 if os.name == "nt" else 0)   # BELOW_NORMAL
@@ -579,7 +724,9 @@ if QObject is not None:
                     self._note("sing-threads", n=ev.get("n"), took=ev.get("took"))
                     continue
                 with self._lock:
-                    src = self._now
+                    # A child let go of (close, let_go) speaks for nothing now: its last lines name
+                    # the same key as a split of the same song the next child may have begun.
+                    src = self._now if self._proc is proc else None
                     v = self._voices.get(src) if src else None
                 if v is None or ev.get("key") != v.key:
                     continue                # a song given up on
@@ -597,8 +744,14 @@ if QObject is not None:
                     v.done = True
                     with self._lock:
                         self._now = None
+                    # Windows will not delete a mapped file (POSIX would, and free it with the map):
+                    # the vocal goes into memory, which the map's pages already took, and the map
+                    # is let go first. A reader holding the map that instant leaves it to shed().
+                    mapped = v.data
+                    v.data = np.array(mapped)
+                    del mapped
                     try:
-                        os.unlink(v.part)   # (still mapped: it goes when the Voice does)
+                        os.unlink(v.part)
                     except OSError:
                         pass
                     self._note("sing-split", ok=True, took=round(time.monotonic() - self._t0, 1), gpu=v.gpu)
@@ -653,17 +806,55 @@ if QObject is not None:
             self.sink = None
             self.io = None
 
+        def send(self, what: str, arg=None) -> None:
+            """A command for the feed, waking it where it sleeps: paused or stopped it does
+            not tick at all (2026-12-08: an idle 5ms tick at TimeCritical was 5% of a core
+            for every Sing player made, and kept Windows' timer at 1ms). The start is
+            queued behind the append, so a tick that saw no command and stopped is
+            started again after."""
+            self.cmds.append((what, arg))
+            t = getattr(self, "t", None)
+            if t is not None:
+                QMetaObject.invokeMethod(t, "start", Qt.ConnectionType.QueuedConnection)
+
         def run(self) -> None:
             self.t = QTimer()
             self.t.setInterval(5)
-            self.t.timeout.connect(self.tick)
+            # Direct: this QThread object belongs to the GUI thread, and a slot of it was queued
+            # there -- the writer ran on the GUI thread (a 0.4 s busy window: 179 ms of silence),
+            # and close()'s wait() kept the quit from being seen (2026-12-09).
+            self.t.timeout.connect(self.tick, Qt.ConnectionType.DirectConnection)
+            # The volume is the output's, set the moment it moves (in the samples it waited out
+            # the queue, 0.2 s and more, 2026-12-09); not through send(), whose restart of the
+            # tick's timer for each of a drag's volumes would hold the writing off.
+            self.poke = QTimer()
+            self.poke.setSingleShot(True)
+            self.poke.setInterval(0)
+            self.poke.timeout.connect(self._sink_volume, Qt.ConnectionType.DirectConnection)
             self.t.start()
             self.exec()
             self.t.stop()
             self._close()
 
+        def volume_moved(self) -> None:
+            """GUI thread: the player's volume changed."""
+            p = getattr(self, "poke", None)
+            if p is not None:
+                QMetaObject.invokeMethod(p, "start", Qt.ConnectionType.QueuedConnection)
+
+        def _sink_volume(self) -> None:
+            if self.sink is not None:
+                self.sink.setVolume(max(0.0, min(1.0, self.o.vol)))
+
         def _close(self) -> None:
             if self.sink is not None:
+                from PyQt6.QtMultimedia import QAudio
+                # A suspended sink stopped keeps its stream thread on Windows (Qt 6.12): see
+                # gapless_player._Feed._close. Emptied first, nothing heard, it goes.
+                # Playing too: Qt's PulseAudio output plays its queue out on stop() (12-12).
+                if self.sink.state() in (QAudio.State.SuspendedState, QAudio.State.ActiveState,
+                                         QAudio.State.IdleState):
+                    self.sink.reset()
                 self.sink.stop()
                 self.sink, self.io = None, None
 
@@ -678,13 +869,32 @@ if QObject is not None:
             fmt.setSampleFormat(QAudioFormat.SampleFormat.Float)
             dev = self.o.dev if self.o.dev is not None else QMediaDevices.defaultAudioOutput()
             self.sink = QAudioSink(dev, fmt)
-            self.sink.setBufferSize(int(BUFFER * SR) * 8)
+            self.sink.setBufferSize(int(self.ahead * SR) * 8)
             self.io = self.sink.start()
             self.wrote = 0
-            self.g = self.o.vol     # a fresh output starts at its volume: a fade-in starts at 0, not at the last song's
+            self.last = None        # (when the last tick ended, seconds still queued then)
+            # The Stereo Enhancer, after the vocal is turned down; made with each output (a seek
+            # opens one), only once scipy is in (enhancer.ready): until then the sound is plain.
+            self.chain, self.flushed = None, False
+            fx = self.fx
+            if fx is not None:
+                import enhancer
+                if enhancer.ready():
+                    try:
+                        self.chain = enhancer.Chain(SR, fx)
+                    except Exception:               # noqa: BLE001  scipy broken: plain sound
+                        self.chain = None
+            if self.io is not None:
+                self._sink_volume()     # a fresh output starts at its volume: a fade-in starts at 0, not at the last song's
             return self.io is not None
 
         def tick(self) -> None:
+            # The player's calls on the GUI thread change the same things (the song, the place)
+            # in several steps: one at a time with them.
+            with self.o._lock:
+                self._step()
+
+        def _step(self) -> None:
             import numpy as np
             o = self.o
             while self.cmds:
@@ -721,8 +931,26 @@ if QObject is not None:
                     if not on:
                         self.sink.suspend()
             if not o._on or self.sink is None or o.pcm is None:
+                self.last = None
+                if not o._on and not self.cmds:
+                    self.t.stop()           # asleep until send(): only a command sets _on
                 return
+            if self.fx is not None and self.chain is None and not self.flushed:
+                import enhancer
+                if enhancer.ready():                # scipy came in after the output opened:
+                    o._frame = self._heard()        # opened again where it is, with the chain
+                    self._open()
             pcm, voice, n = o.pcm, o.voice, len(o.pcm)
+            now = time.monotonic()
+            if self.last is not None and o._frame < n:
+                late, queued = now - self.last[0], self.last[1]
+                if late > queued + 0.01:
+                    # The thread was not run for longer than the queue lasted: the sound stopped.
+                    # The queue is empty now, so a longer one opens with nothing lost.
+                    was, self.ahead = self.ahead, min(BUFFER_MOST, self.ahead * 2)
+                    o._gap.emit(round(late, 3), round(late - queued, 3), was, self.ahead)
+                    if self.ahead != was:
+                        self._open()
             free = self.sink.bytesFree() // 8
             while free >= 256 and o._frame < n:
                 a = o._frame
@@ -731,28 +959,45 @@ if QObject is not None:
                 slew = k / (RAMP * SR)
                 want = (1.0 - o.keep) if voice is not None and voice.has(a) else 0.0
                 r1 = self.r + max(-slew, min(slew, want - self.r))
-                g1 = self.g + max(-slew, min(slew, o.vol - self.g))
                 out = pcm[a:b].astype(np.float32)
                 if (self.r or r1) and voice is not None and voice.data is not None and b <= len(voice.data):
                     out -= voice.data[a:b] * np.linspace(self.r, r1, k, dtype=np.float32)[:, None]
-                out *= np.linspace(self.g, g1, k, dtype=np.float32)[:, None] / 32768.0
-                self.r, self.g = r1, g1
-                self.io.write(out.tobytes())
+                out *= np.float32(1.0 / 32768.0)
+                if o._tap_on:               # what is sung along to, before the volume, as Qt's tap has it
+                    o._tapped.emit(o._gen, out.mean(axis=1).astype(np.float32, copy=False).tobytes(), a / SR)
+                self.r = r1
+                nxt, self.fx_next = self.fx_next, None
+                if nxt is not None and self.chain is not None:
+                    self.chain.set_state(nxt)
+                if self.chain is not None:
+                    out = self.chain.process(out)
+                self.io.write(out.tobytes())        # at full level: the volume is the output's
                 o._frame, free = b, free - k
                 self.wrote += k
+            if o._frame >= n and self.chain is not None and not self.flushed \
+                    and self.sink.bytesFree() // 8 >= self.chain.latency():
+                self.flushed = True             # the song's last frames still in the chain: out
+                self.io.write(self.chain.process(np.zeros((self.chain.latency(), 2), np.float32)).tobytes())
             o._mark(self._heard())
-            if o._frame >= n and self.sink.bytesFree() >= self.sink.bufferSize() - 8 * 64:
+            self.last = (time.monotonic(),
+                         (self.sink.bufferSize() - self.sink.bytesFree()) / 8 / SR)
+            if o._frame >= n and (self.chain is None or self.flushed) \
+                    and self.sink.bytesFree() >= self.sink.bufferSize() - 8 * 64:
                 o._on = False
                 self._close()
                 o._ended.emit()
 
-        r, g, wrote = 0.0, 0.0, 0
+        r, wrote, last, ahead, poke = 0.0, 0, None, BUFFER, None
+        fx = fx_next = chain = None             # the Stereo Enhancer: settings, a change, the chain
+        flushed = False
 
         def _heard(self) -> int:
-            """The frame the output has reached: what was written, less what is still queued."""
+            """The frame the output has reached: what was written, less what is still queued
+            and what the enhancer holds (its delay; after the end, its flushed tail)."""
             if self.sink is None:
                 return self.o._frame
-            return max(0, self.o._frame - (self.sink.bufferSize() - self.sink.bytesFree()) // 8)
+            lat = self.chain.latency() if self.chain is not None and not self.flushed else 0
+            return max(0, self.o._frame - (self.sink.bufferSize() - self.sink.bytesFree()) // 8 - lat)
 
     class SingOut(QObject):
         """Stands where LocalPlayer's QAudioOutput does."""
@@ -763,10 +1008,11 @@ if QObject is not None:
 
         def setVolume(self, v: float) -> None:              # noqa: N802
             self.p.vol = max(0.0, float(v))
+            self.p.feed.volume_moved()
 
         def setDevice(self, d) -> None:                     # noqa: N802
             self.p.dev = d
-            self.p.feed.cmds.append(("device", None))
+            self.p.feed.send("device")
 
         def device(self):
             return self.p.dev
@@ -783,6 +1029,8 @@ if QObject is not None:
         _warmed = pyqtSignal(str, object, object)
         _ended = pyqtSignal()
         _failed = pyqtSignal(str)
+        _gap = pyqtSignal(float, float, float, float)   # late, silent, queue was, queue now (s)
+        _tapped = pyqtSignal(int, bytes, float)         # the song or place it belongs to, mono float32, its second
 
         def __init__(self, voices, parent=None) -> None:
             from PyQt6.QtMultimedia import QMediaPlayer
@@ -790,6 +1038,8 @@ if QObject is not None:
             self.M = QMediaPlayer
             self.voices = voices            # (source path) -> Voice, asked for when a song loads
             self.hint = None                # hint(path, frame): the song is playing from there
+            self.follow = None              # follow(path, frame): ...and has played into a new chunk
+            self._told = -1                 # the chunk follow() last heard of
             self.keep = 0.0                 # gain(level): the vocal's amplitude left in
             self.vol = 1.0
             self.dev = None
@@ -802,19 +1052,55 @@ if QObject is not None:
             self._frame = 0                 # the next frame to write
             self._at = (0, time.monotonic())    # a frame heard, and when
             self._go = False
+            self._lock = threading.RLock()  # the writer's tick, and the calls below that change what it reads
+            self._gen = 0                   # one more at each new song or place: the tap's older sound dropped
+            self._tap, self._tap_on, self._tap_fmt = None, False, None
             self.out = SingOut(self)
             self.feed = _Feed(self)
-            self.feed.start()
+            # Above the GUI and the split's threads, so a busy machine still runs it in time.
+            self.feed.start(QThread.Priority.TimeCriticalPriority)
             self._warm = ("", None)         # (path, pcm) decoded ahead of setSource
             self._loaded.connect(self._took)
             self._warmed.connect(self._warm_took)
             self._ended.connect(self._end)
             self._failed.connect(lambda why: self.errorOccurred.emit(None, why))
-            self._beat = QTimer(self, interval=100, timeout=lambda: self._on and self.positionChanged.emit(
-                self.position()))
+            self._tapped.connect(self._on_tapped)
+            self._beat = QTimer(self, interval=100, timeout=self._tick)
+
+        def setAudioBufferOutput(self, out) -> None:        # noqa: N802
+            """The live tap (live_audio): fed what is written, the vocal taken out, before the
+            volume. It had none: the visualiser's ask failed every 250 ms, and each try left a
+            QAudioBufferOutput behind on this player (2026-12-09)."""
+            self._tap, self._tap_on = out, out is not None
+
+        def _on_tapped(self, gen: int, data: bytes, pos: float) -> None:
+            out = self._tap
+            if out is None or gen != self._gen:
+                return
+            from PyQt6.QtMultimedia import QAudioBuffer, QAudioFormat
+            if self._tap_fmt is None:
+                f = QAudioFormat()
+                f.setSampleRate(SR)
+                f.setChannelCount(1)
+                f.setSampleFormat(QAudioFormat.SampleFormat.Float)
+                self._tap_fmt = f
+            try:
+                out.audioBufferReceived.emit(QAudioBuffer(QByteArray(data), self._tap_fmt, int(pos * 1e6)))
+            except RuntimeError:                            # the tap was deleted
+                self._tap, self._tap_on = None, False
+
+        def _tick(self) -> None:
+            if not self._on:
+                return
+            ms = self.position()
+            self.positionChanged.emit(ms)
+            v, f = self.voice, int(ms * SR / 1000)
+            if self.follow is not None and v is not None and not v.done and f // STEP != self._told:
+                self._told = f // STEP
+                self.follow(self._src.toLocalFile(), f)
 
         def close(self) -> None:
-            self.feed.cmds.append(("quit", None))
+            self.feed.send("quit")
             self.feed.wait(1000)
 
         def _mark(self, frame: int) -> None:
@@ -842,9 +1128,11 @@ if QObject is not None:
             return self._src
 
         def setSource(self, url: QUrl) -> None:             # noqa: N802
-            self.feed.cmds.append(("stop", None))
-            self._src, self.pcm, self.voice, self._go, self._frame = url, None, None, False, 0
-            self._mark(0)
+            with self._lock:                # not mid-write: it would put the old song's place back
+                self.feed.send("stop")
+                self._src, self.pcm, self.voice, self._go, self._frame = url, None, None, False, 0
+                self._gen += 1
+                self._mark(0)
             self._beat.stop()
             path, pcm = self._warm
             self._warm = ("", None)
@@ -888,8 +1176,9 @@ if QObject is not None:
                 self._set(self.M.MediaStatus.InvalidMedia)
                 self.errorOccurred.emit(None, "could not read the song")
                 return
-            self.voice = self.voices(url.toLocalFile())
-            self.pcm = pcm
+            voice = self.voices(url.toLocalFile())
+            with self._lock:
+                self.voice, self.pcm = voice, pcm
             self._set(self.M.MediaStatus.LoadedMedia)
             if self._go:
                 self.play()
@@ -898,33 +1187,58 @@ if QObject is not None:
             self._go = True
             if self.pcm is None:
                 return
-            if self._frame >= len(self.pcm):
-                self._frame = 0
+            with self._lock:
+                if self._frame >= len(self.pcm):
+                    self._frame = 0
+                frame = self._frame
             if self.hint is not None:
-                self.hint(self._src.toLocalFile(), self._frame)
-            self.feed.cmds.append(("play", None))
+                self.hint(self._src.toLocalFile(), frame)
+            self.feed.send("play")
             self._beat.start()
             self._set(self.M.MediaStatus.BufferedMedia, self.M.PlaybackState.PlayingState)
 
         def pause(self) -> None:
             self._go = False
-            self.feed.cmds.append(("pause", None))
+            self.feed.send("pause")
             if self.pcm is not None:
                 self._set(state=self.M.PlaybackState.PausedState)
 
         def stop(self) -> None:
             self._go = False
-            self.feed.cmds.append(("stop", None))
+            self.feed.send("stop")
             self._beat.stop()
             self._set(state=self.M.PlaybackState.StoppedState)
+
+        def set_fx(self, state) -> None:
+            """The Stereo Enhancer (enhancer.State, None: off). On or off, the output is opened
+            again where it is, as a seek does (the chain's delay comes or goes); a change while
+            on is taken up at the next write."""
+            import copy
+            on = state is not None and bool(state.on)
+            st = copy.deepcopy(state) if on else None
+            if on:
+                import enhancer
+                enhancer.prewarm()
+            was = self.feed.fx is not None
+            self.feed.fx = st
+            if on and was:
+                self.feed.fx_next = st
+                return
+            if on != was and self.pcm is not None:
+                self.setPosition(self.position())
+
+        def fx_heard(self) -> bool:
+            return self.feed.chain is not None
 
         def setPosition(self, ms: int) -> None:             # noqa: N802
             if self.pcm is None:
                 return
             f = max(0, min(len(self.pcm), int(ms * SR / 1000)))
-            self._mark(f)
-            self._frame = f
-            self.feed.cmds.append(("seek", f))
+            with self._lock:                # the seek queued with the place: written from nowhere else
+                self._mark(f)
+                self._frame = f
+                self._gen += 1
+                self.feed.send("seek", f)
             if self.hint is not None:
                 self.hint(self._src.toLocalFile(), f)
 
@@ -950,8 +1264,25 @@ if QObject is not None:
 
 
 if __name__ == "__main__" and len(sys.argv) == 4 and sys.argv[1] == "--serve":
+    # This child runs under pythonw with no console, so onnxruntime's import (platform.system()
+    # runs `cmd /c ver`) opened a terminal window when Sing was switched on.
+    try:
+        sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        import noconsole
+        noconsole.guard()
+    except Exception:                                       # noqa: BLE001
+        pass
     try:
         os.nice(5)
     except (AttributeError, OSError):
+        pass
+    try:
+        # Windows 11 takes a windowless below-normal process for background work and slows it
+        # (EcoQoS: E-cores, low clocks): 3.8 s a chunk on two threads, 2.5 s with this opted out.
+        # Below-normal priority still yields to the app. Left to Windows when saving power.
+        import power
+        if not power.low_power():
+            power.throttle(False)
+    except Exception:                                       # noqa: BLE001
         pass
     serve(sys.argv[2], int(sys.argv[3]))

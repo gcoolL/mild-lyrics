@@ -50,13 +50,55 @@ def _base_present() -> bool:
     return False
 
 
-def hop(script: str) -> None:
-    """Re-run `script` with the venv's interpreter and exit, or return to carry on."""
-    exe = _target()
+_ROLE = "MILD_NAMED_ROLE"
+
+
+def _named(role: str | None) -> pathlib.Path | None:
+    """The venv interpreter named for `role` (procname.py: Task Manager on Windows, comm on
+    Linux), when this is not already it; None to go on as before."""
+    if not (WIN or sys.platform.startswith("linux")) or not role or os.environ.get(_ROLE) == role:
+        return None
+    try:
+        import procname
+        exe = pathlib.Path(procname.exe(role))
+        # Linux: the named link resolves to python3 itself, so compared as written.
+        same = ((lambda q: q.resolve()) if WIN else (lambda q: q.absolute()))
+        if same(exe) == same(pathlib.Path(sys.executable)):
+            return None
+        return exe if procname.ours(exe) else None
+    except Exception:                                       # noqa: BLE001
+        return None
+
+
+def _windowless() -> bool:
+    """Running without a console: pythonw, or a named copy (made from pythonw)."""
+    if pathlib.Path(sys.executable).stem.lower() == "pythonw":
+        return True
+    try:
+        import procname
+        return procname.ours()
+    except Exception:                                       # noqa: BLE001
+        return False
+
+
+def hop(script: str, role: str | None = None) -> None:
+    """Re-run `script` with the venv's interpreter and exit, or return to carry on. `role`: on
+    Windows, the interpreter named for it (procname.ROLES), so Task Manager says what this is."""
+    named = _named(role)
+    exe = named or _target()
     if exe is None:
         return
     env = dict(os.environ, **{_GUARD: "1"})
+    if role:
+        env[_ROLE] = role
     argv = [str(exe), str(pathlib.Path(script).resolve()), *sys.argv[1:]]
+    if WIN and named is not None and _windowless():
+        # No terminal to keep: start it and go, rather than stay behind as a "Python" row.
+        try:
+            subprocess.Popen(argv, env=env, close_fds=True)
+        except OSError:
+            return
+        raise SystemExit(0)
     if WIN:
         # No real exec on Windows: wait, so a terminal run keeps its prompt
         # until the app is done, and pass the exit code on.

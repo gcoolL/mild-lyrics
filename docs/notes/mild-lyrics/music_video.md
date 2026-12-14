@@ -433,3 +433,63 @@ Measured on 500 saved picks (v9+, mq1-3 thumbnails only, no page lookups): the f
 NI4NI (Vylet Pony) showed `Yiy-plVqG64`, the artist's own "【Music】NI4NI » For the Official ULTRAKILL Cybergrind OST" upload: a few still pictures, a new one in each preview, so `still_part` passed it. Its picture stream is tiny for its size: 3.29 MB for 259s at 720p60 (itag 298), 0.11 bits a pixel a second. The five kept 720p30 fetches (itag 136) run 0.6–1.0, and the lowest of the 12 fetches in follow.log (52 KB/s, format unknown) is ≥0.45 if it was 720p.
 
 `find` now looks up each candidate that passes the previews with `stream()` (the lookup playing it makes anyway, kept per video, so a kept pick costs no extra ask) and passes over one under `SLIDES` (0.2) for the next. `rate_of` takes filesize over length, else vbr/tbr; no size or shape means no answer, and the video is kept. Only 12 fetched picks were available to calibrate against, so the margin above the threshold is thin on data. A slow pan over stills would encode higher and still pass. PICK_V 12→13. test_music_video 144, test_mv_window 31, test_mv_heard 19.
+
+## 2026-12-13: "Fetching music videos lags out the entire application" (Linux)
+
+Measured each fetch step on a worker thread, with a fixed bit of Python work (or a 4 ms timer) timed on the main thread. Laptop: i7-1255U (2 P-cores, 8 E-cores, 15 W), switch interval 1 ms as the app sets it.
+
+| step | main-thread effect |
+|---|---|
+| yt-dlp `stream()` / `find()` | timer p99 7 ms, max 18-25 ms (the 10-22 fix holds) |
+| ffmpeg audio decode, numpy match | none |
+| Store download (2 MB/s) | none |
+| **song-clock build (ffmpeg)** | **Python work 1.5-2.1x slower for the whole build (13-16 s per 2 min of song); 2.5x with two at once** |
+
+**Cause:** `nice 19` only decides who runs first. ffmpeg starts a decoder per stretch (`-i`), each with a thread per core, plus x264 and filter threads. On a 15 W hybrid chip that pulls every core's clock down, the GUI thread's too. PyQt releases the GIL in C++ calls (checked: `QThread.msleep` lets a Python thread run), so the direct-present swap is not part of it.
+
+**Fix (Linux only; Windows unchanged):** `_quiet()` adds SCHED_IDLE and, on a hybrid CPU, pins ffmpeg to the E-cores (`_slow_cpus()`: cores whose `cpuinfo_max_freq` is under 85% of the fastest). `build_args()` gives each input decoder, x264 and the filter graph one thread. Same harness, old vs new code, 3-stretch 120 s plan: old 9.9-12.3 ms during the build against about 6 ms idle (1.5-2.1x); new 6.3-8.0 ms (1.0-1.3x). The cost is the build: 30-36 s instead of 13-16 s. The stream plays meanwhile, and `Store.build_rate` now starts at 0.3 on Linux (measured 0.26-0.3), so the head-file plan is right from the first song. Things tried along the way: E-cores + SCHED_IDLE with ffmpeg's own thread counts left about 1.6x; 2 threads was not clearly better than that. Backup: `music_video.py.before-1213mvlag`.
+
+Not yet checked in the real window (a frame trace with `MILD_FRAME_TRACE`, needs a restart).
+
+## 2026-12-13: Video sharpness (from PR #12, with a setting)
+
+`WIDE` is set by `set_width()` from the app's Video sharpness (`SHARPNESS`, `width_for`). It replaces `SONG_W` for song-clock files. Above 1280 wide, `FMT` asks for 1080p. The slideshow rating still rates the 720p H.264 stream, because `SLIDES` was measured on that. Whole downloads are `<vid>.1080.mp4` when sharper, and song-clock keys include `WIDE` when it is not 640, so 640 copies are not reused. `.frags` already reset on a change of itag. The folder limit is 3x `KEEP_BYTES` when sharper. `h264_nvenc` is tried first where `/proc/driver/nvidia` exists (Linux), then libx264, then mpeg4. `_rgb` is 16-bit fixed point in 120-row strips, at most 2/255 off the float maths and much faster at 1080p. The Linux build-lag measures (`.before-1213mvlag`) are kept, so 1080p builds on this machine (libx264, one thread, E-cores) will be slow. Backup: `music_video.py.before-1213prs`.
+
+## 2026-12-14: "Music videos render at like 10 FPS sometimes. And seeking makes them catch up really slowly." (Linux, Video sharpness 1080p)
+
+Their app was at 103% CPU, the GUI thread at 88%, with Video sharpness at 1080p (from PR #12) and the 12-13 one-thread E-core builds.
+
+| per new 1080p frame | cost |
+|---|---|
+| numpy `_rgb` on the worker, idle | 38-49 ms |
+| ...while the GUI thread runs Python (switch interval 1 ms) | 100-230 ms: every numpy step waits for the GIL |
+| the wall's CPU rescale of the frame (`scene_layer`), 1920x1200 | 10-16 ms (63 ms at a 2.0 device scale) |
+| Qt's own `QVideoFrame.toImage()` | 13 ms on a real frame, and it holds the GIL (PyQt) |
+| Pillow's matrix convert | worse under the GIL (1.3 s) |
+| copying the planes out (`_frame`) | 0.7 ms |
+
+So frames came at ~5-20 fps, and late. Fewer, whole-frame numpy steps halved the GIL wait but stayed over 100 ms, so the conversion was moved to the GPU instead.
+
+**Now:** with a GPU canvas (`mv.gpu`), `_frame` hands on `Planes` (the copied YUV planes, no conversion). The new `video_gl.py` uploads them as GL_LUMINANCE / LUMINANCE_ALPHA textures, as wide as their strides, and converts BT.709 limited range in a shader, inside the GL painter's native painting. `_paint_scene` draws a whole frame first (`live`), and `scene_layer(live=True)` then holds only what goes over it (flash/dip, the 25% ink, the veil, tint and glow) on transparency. A new frame no longer remakes it. Glitch and zoom go through the same `_video_frame`. Raster painters (browse pages, the CPU canvas, fades over the wall) call `Planes.image()`: numpy, halved past 960 wide (~6 ms), made once per frame.
+
+Measured in the real `LyricsView` against an offscreen wayland GL context, on a real decoded 1080p60 frame:
+- `_paint_scene` per new frame: 2.2 ms (old: 63 ms at a 2.0 device scale);
+- the live and baked walls differ by a mean of 0.65/255;
+- the shader against numpy `_rgb`: a mean of 0.2/255.
+
+A GL failure is kept in `video_gl._BROKEN`, and everything falls back to the picture path.
+
+**Seeks catching up slowly:** at 1080p60 a one-thread E-core build runs at ~0.9x the song's length (a 376 s video was still building after 7.5 min). Builds go one at a time, so later songs played from the YouTube stream, where a seek takes 2-5 s. The 600 s build timeout (which killed long builds and began again as mpeg4) is now `max(600, 3 x song length)`. Build speed itself is unchanged. Measured for 15 s of 1080p60 on the E-cores, under SCHED_IDLE:
+
+| x264 | time | GUI Python slowdown |
+|---|---|---|
+| veryfast, 1 thread (now) | 14.3 s | 1.19x |
+| superfast, 1 thread | 11.4 s | 1.17x |
+| superfast, 2 threads | 7.0 s | 1.40x |
+| veryfast, 4 threads | 7.0 s | 1.49x |
+
+No Intel VA-API driver is installed here (only radeonsi/nouveau/d3d12), so h264_vaapi is not an option.
+
+Backups: `music_video.py.before-1214mvgpu`, `lyrics_gui.py.before-1214mvgpu`; new `video_gl.py`. Shared code (the GPU canvas is used on Windows too: DXGI's painter is flipped, which `draw` handles through `paintFlipped`), so send it to Windows. Not yet seen by the user in the real app.
+
+Later the same day: "some characters in the lyrics are getting messed up". Letters were sheared into diagonal stripes ("This", "Match point"). `video_gl` set `GL_UNPACK_ALIGNMENT` to 1 for the planes and left it there. Qt's GL engine uploads 8-bit pictures (Grayscale8, odd widths) assuming the default 4, so their rows slid sideways. Reproduced offscreen with a 301-wide Grayscale8 image drawn after a frame: striped (max diff 255), and identical after the fix (diff 0). `upload` now sets it back to 4.

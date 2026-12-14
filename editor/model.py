@@ -15,7 +15,7 @@ sys.path[:0] = [str(p) for p in (_HERE.parent / "mild-lyrics", _HERE.parent)
                 if str(p) not in sys.path]
 
 import lyric_sources as LS      # noqa: E402
-import spicy_lyrics as SL       # noqa: E402
+import lyric_doc as SL       # noqa: E402
 
 
 # --------------------------------------------------------------------------

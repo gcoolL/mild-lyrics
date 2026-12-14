@@ -79,8 +79,13 @@ def start_zygote() -> bool:
             import socket
             import subprocess
             mine, theirs = socket.socketpair()
+            try:                        # "mild-worker" in ps / system monitors (procname.py)
+                import procname
+                exe = procname.exe("worker")
+            except Exception:                            # noqa: BLE001
+                exe = sys.executable
             proc = subprocess.Popen(
-                [sys.executable, "-I", "-c", _ZYGOTE_CODE,
+                [exe, "-I", "-c", _ZYGOTE_CODE,
                  os.pathsep.join(p for p in sys.path if p), str(theirs.fileno())],
                 pass_fds=[theirs.fileno()], stdin=subprocess.DEVNULL)
             theirs.close()
@@ -184,7 +189,14 @@ def _build():
         from concurrent.futures import ProcessPoolExecutor
 
         ctx = _context()
-        _pool = ProcessPoolExecutor(max_workers=WORKERS, mp_context=ctx)
+        if sys.platform == "win32" and ctx is not None:
+            try:                        # each worker named for Task Manager (procname.py)
+                import procname
+                ctx.set_executable(procname.exe("worker"))
+            except Exception:                            # noqa: BLE001
+                pass
+        _pool = ProcessPoolExecutor(max_workers=WORKERS, mp_context=ctx,
+                                    initializer=_leave_with_parent)
     except Exception as e:                               # noqa: BLE001
         _off, _why = True, f"{e.__class__.__name__}: {e}"
         _pool = None
@@ -205,6 +217,31 @@ def warm() -> None:
         pool.submit(_ping).result(FIRST_WAIT)
     except Exception as e:                               # noqa: BLE001
         _retire(f"{e.__class__.__name__}: {e}")
+
+
+def _leave_with_parent() -> None:
+    """In a worker: exit once the app is gone. A worker waits on its call
+    queue, whose writing end it holds itself, so an app that was killed or
+    crashed (not quit) left it waiting for good: on Windows, workers alive
+    six days after their app (2026-12-04)."""
+    import multiprocessing as mp
+    import threading
+
+    if sys.platform.startswith("linux"):
+        try:                            # forked, so never ran a named interpreter (procname.title)
+            import procname
+            procname.title("worker")
+        except Exception:                                # noqa: BLE001
+            pass
+    parent = mp.parent_process()
+    if parent is None:
+        return
+
+    def wait() -> None:
+        parent.join()
+        os._exit(0)
+
+    threading.Thread(target=wait, daemon=True, name="parent-watch").start()
 
 
 def _ping() -> bool:

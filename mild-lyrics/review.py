@@ -12,7 +12,7 @@ import unicodedata
 _HERE = pathlib.Path(__file__).resolve().parent
 sys.path[:0] = [str(p) for p in (_HERE, _HERE.parent) if str(p) not in sys.path]
 
-import spicy_lyrics as SL  # noqa: E402
+import lyric_doc as SL  # noqa: E402
 
 ERROR, WARN, NOTE = "error", "warn", "note"
 RANK = {NOTE: 1, WARN: 2, ERROR: 3}

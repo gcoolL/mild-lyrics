@@ -51,3 +51,15 @@ Docstrings shortened in `mild-lyrics/lastfm.py` on 2026-10-25. The full text of 
 > scrobble once half of it or 4 minutes has. Spotify plays are left out by
 > default: Spotify scrobbles them itself when the account is connected. Notes:
 > docs/notes/mild-lyrics/lastfm.md.
+
+## 2026-12-12 — a loop scrobbles each time round
+
+Looping a song (repeat one, Spotify's repeat-track) used to give one scrobble:
+`play_log.Tracker` opened a new play only when the track id changed, and a loop
+keeps the id. `Tracker._looped` now opens a new play when, for the same song,
+the position lands under 5 s straight after a reading within 10 s of the end
+(songs over 30 s, after at least 5 s heard). Each loop gets its own `t`, so the
+Scrobbler's `(t, title)` key changes and it sends "now playing" and a scrobble
+again, timestamped at that loop's start. Going back to the start mid-song
+(Previous, a seek) stays one play. The play log gets one row per loop as well,
+the same plays the scrobbler sees. Backup: `play_log.py.before-1212loopscrobble`.

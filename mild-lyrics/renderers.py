@@ -4,7 +4,9 @@ A renderer must leave view.line_rects and view.content_h; it may set
 import bisect
 import functools
 import math
+import random
 import re
+import sys
 import unicodedata
 from collections import OrderedDict
 
@@ -13,7 +15,7 @@ import language as LANG
 import periodic as PT
 
 from PyQt6.QtCore import QPointF, QRectF, Qt
-from PyQt6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QImage,
+from PyQt6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QGradient, QImage,
                          QLinearGradient,
                          QPaintEngine, QPainter, QPen, QPixmap,
                          QRadialGradient, QRegion,
@@ -35,7 +37,9 @@ def blit(p: QPainter, target, pm, src=None) -> None:
     if not smooth:
         p.setRenderHint(_SMOOTH)
     t = p.transform()
-    shift = t.type() in _SHIFTS
+    # Not t.type() in _SHIFTS: the same test (isScaling is type >= TxScale)
+    # without building an enum, ~3us a call on a few hundred calls a frame.
+    shift = not t.isScaling()
     if shift:
         p.setTransform(_NUDGE_T * t)
     if src is None:
@@ -48,6 +52,80 @@ def blit(p: QPainter, target, pm, src=None) -> None:
         p.setRenderHint(_SMOOTH, False)
 
 
+
+FADE_STEPS = 24
+
+
+def blit_faded(p: QPainter, target: QPointF, pm, xa: float, xb: float) -> None:
+    """blit(p, target, pm) faded out from xa to xb (painter x): what a copy of
+    `pm` under a QLinearGradient mask, opaque at xa and clear from xb on,
+    would draw, without making that copy. A copy was a new picture every
+    frame of a sweep, and on the GPU canvas a new texture (Braccato's glow
+    and fill edge, 2026-12-11).
+
+    Drawn as the whole picture several times, each clipped to a strip at
+    its own opacity, the clips sharing edges with no antialiasing so they
+    tile with no seam. The copy's mask was taken at its pixels' centres and
+    the copy then blended between pixels as it was put down at a fraction,
+    so the opacity a strip takes is that: the mask at the picture's pixel
+    centres, joined by straight lines (a band thinner than a pixel still
+    spreads over one). Strips are a quarter device pixel (at most
+    FADE_STEPS); each screen column takes the one its centre falls in."""
+    if abs(xb - xa) < 0.5:
+        xb = xa + (0.5 if xb >= xa else -0.5)
+    dpr = pm.devicePixelRatio() or 1.0
+    x0 = target.x()
+    w, h = pm.width() / dpr, pm.height() / dpr
+    x1 = x0 + w
+    rising = xb < xa                    # opaque on the right
+
+    def mask(x):
+        t = (x - xa) / (xb - xa)
+        return 1.0 - min(1.0, max(0.0, t))
+    # The band as the copy's pixels saw it: centres from the last one wholly
+    # opaque to the first wholly clear.
+    lo_x, hi_x = min(xa, xb), max(xa, xb)
+    ua = math.floor((lo_x - x0) * dpr - 0.5)
+    ub = math.ceil((hi_x - x0) * dpr - 0.5)
+    ca, cb = x0 + (ua + 0.5) / dpr, x0 + (ub + 0.5) / dpr
+
+    def seen(x):
+        u = (x - x0) * dpr - 0.5
+        k = math.floor(u)
+        f = u - k
+        return (mask(x0 + (k + 0.5) / dpr) * (1.0 - f)
+                + mask(x0 + (k + 1.5) / dpr) * f)
+    segs = []
+    if not rising and ca > x0:
+        segs.append((x0, min(ca, x1), 1.0))
+    if rising and cb < x1:
+        segs.append((max(cb, x0), x1, 1.0))
+    n = max(1, min(FADE_STEPS, math.ceil((cb - ca) * dpr * 4.0)))
+    for k in range(n):
+        a, b = ca + (cb - ca) * k / n, ca + (cb - ca) * (k + 1) / n
+        lo, hi = max(a, x0), min(b, x1)
+        alpha = seen((a + b) / 2)
+        if hi > lo and alpha > 0.002:
+            segs.append((lo, hi, alpha))
+    if not segs:
+        return
+    y0 = target.y()
+    was = p.opacity()
+    aa = p.testRenderHint(QPainter.RenderHint.Antialiasing)
+    if aa:
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+    for lo, hi, alpha in segs:
+        p.save()
+        p.setClipRect(QRectF(lo, y0 - 1.0, hi - lo, h + 2.0),
+                      Qt.ClipOperation.IntersectClip)
+        p.setOpacity(was * alpha)
+        blit(p, target, pm)
+        p.restore()
+    p.setOpacity(was)
+    if aa:
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+
+_WIN = sys.platform == "win32"
 _SMOOTH = QPainter.RenderHint.SmoothPixmapTransform
 _SHIFTS = frozenset((QTransform.TransformationType.TxNone,
                      QTransform.TransformationType.TxTranslate))
@@ -67,6 +145,86 @@ def font_key(font: QFont) -> str:
             _FONT_KEYS.clear()
         k = _FONT_KEYS[font] = font.key()
     return k
+
+
+_SNAPS: dict = {}
+
+
+def _rows_snap(font: QFont, dpr: float) -> bool:
+    """Whether Qt sets this font's glyphs on whole pixel rows at this scale,
+    so the same word drawn 0.1 or 0.4 px lower is the same picture. It does at
+    1x and 1.25x (Qt 6.12, Windows); at 1.5x it places them in fractions.
+    Asked once per font and scale, by drawing it both ways."""
+    key = (font_key(font), dpr)
+    hit = _SNAPS.get(key)
+    if hit is None:
+        if len(_SNAPS) > 256:
+            _SNAPS.clear()
+        fm = QFontMetricsF(font)
+        w = int(math.ceil((fm.horizontalAdvance("Hg") + 8) * dpr))
+        h = int(math.ceil((fm.height() + 8) * dpr))
+        base = math.ceil((fm.ascent() + 4) * dpr)
+        pics = []
+        for frac in (0.1, 0.4):
+            img = QImage(w, h, QImage.Format.Format_ARGB32_Premultiplied)
+            img.setDevicePixelRatio(dpr)
+            img.fill(0)
+            q = QPainter(img)
+            q.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+            q.setFont(font)
+            q.setPen(QColor(255, 255, 255))
+            q.drawText(QPointF(4.0, (base + frac) / dpr), "Hg")
+            q.end()
+            pics.append(img)
+        hit = _SNAPS[key] = pics[0] == pics[1]
+    return hit
+
+
+def _top_of(y: float, above: float, font: QFont, dpr: float) -> float:
+    """The top of a word picture whose baseline is at `y`, `above` px of it
+    over the baseline. Where the font sets on rows (_rows_snap) the baseline
+    sits the same whole number of device px down every picture of the word,
+    so one picture serves it wherever it moves: put a fixed way down from the
+    row the glyphs land on, not a pixel above y - above, which left the
+    baseline on either of two rows inside, and a line in a new state (sung)
+    made a second picture of every word the first time a glide carried it
+    across a pixel. The glyphs land on the same screen row as before and the
+    picture on the same pixel grid, so nothing drawn changes. Elsewhere the
+    pixel row at or above y - above."""
+    if _rows_snap(font, dpr):
+        return (math.floor(y * dpr + 0.5) - math.ceil(above * dpr + 0.5)) / dpr
+    return math.floor((y - above) * dpr) / dpr
+
+
+class _Hand:
+    """What _word_picture reads off a painter (its pen and font), for drawing
+    a word picture ahead with no painter at hand (Renderer.warm_word)."""
+
+    __slots__ = ("_font", "_pen")
+
+    def __init__(self, font: QFont, pen: QPen) -> None:
+        self._font, self._pen = font, pen
+
+    def font(self) -> QFont:
+        return self._font
+
+    def pen(self) -> QPen:
+        return self._pen
+
+
+def _row_of(y: float, font: QFont, dpr: float) -> int | None:
+    """The device row a word picture's baseline goes on, `y` below the
+    picture's top, where Qt sets this font on whole rows anyway; None where it
+    places glyphs in fractions. The picture is drawn on that row and kept by
+    it: kept by `y` itself, a gliding line missed every frame, a new picture
+    for each of its letters and each a texture upload on the GPU canvas
+    (Braccato's line changes, 2026-12-10). Drawn on the row rather than at `y`
+    left to Qt's rounding, which works in 64ths of a pixel and so differs from
+    this one in the last 1/128 px before a middle: a picture kept by row there
+    could have been a row off."""
+    if not _rows_snap(font, dpr):
+        return None
+    return math.floor(y * dpr + 0.5)
 
 
 def adv(fm: QFontMetricsF, txt: str) -> float:
@@ -101,6 +259,13 @@ WARM_EDGE = 40
 LONG_DOC = 400
 
 WORD_CACHE_BYTES = 8 * 2**20
+# A word under a fill gradient (sung_grad) drawn as two kept pictures, the clear colour whole and
+# the sung colour faded across the edge (blit_faded), not a new picture each frame: on the GPU
+# canvas each new picture is a new texture, ~0.28ms apiece, 3-4 a frame through a sung word
+# (2026-12-12, TOKSIK). Off unless MILD_WIPE_SPLIT=on: measured, it took the new pictures from
+# 4.3 a frame to 1.6 but doubled the draws (32 -> 63, blit_faded's strips), and the time in
+# drawing pictures came out the same (1.56 against 1.60ms a frame); looks the same either way.
+WIPE_SPLIT = __import__("os").environ.get("MILD_WIPE_SPLIT", "off").lower() in ("on", "1", "yes")
 
 # all_glow's strips as one drawPixmapFragments on the GL engine; see _glow_flush.
 GLOW_FRAGMENTS = True
@@ -158,13 +323,39 @@ def _gl_scaled(p) -> bool:
     return dev is not None and abs(dev.devicePixelRatioF() - 1.0) > 1e-3
 
 
+# Test switch (2026-12-12): MILD_GL_GRAD_TEXT=on lets gradient-pen words go straight to the GL
+# engine again, to find out whether the solid frames below still happen.
+_GL_GRAD_OK = __import__("os").environ.get("MILD_GL_GRAD_TEXT", "").lower() in ("on", "1", "yes")
+
+
 def _gl_grad(p) -> bool:
     """Whether `p` is Qt's GL engine holding a gradient pen: its drawText then
     paints the word solid on some frames, so the word goes through a picture."""
-    if p.pen().brush().style() == Qt.BrushStyle.SolidPattern:
+    if _GL_GRAD_OK or p.pen().brush().style() == Qt.BrushStyle.SolidPattern:
         return False
     eng = p.paintEngine()
     return eng is not None and eng.type() == QPaintEngine.Type.OpenGL2
+
+
+def _wipe_of(pen: QPen):
+    """A pen sung_grad made -- a horizontal linear gradient with two stops, padded -- as
+    (x where the first colour is whole, that colour, x where the second is, that colour);
+    None for any other pen."""
+    br = pen.brush()
+    if br.style() != Qt.BrushStyle.LinearGradientPattern:
+        return None
+    g = br.gradient()
+    if (g is None or g.spread() != QGradient.Spread.PadSpread
+            or g.coordinateMode() != QGradient.CoordinateMode.LogicalMode
+            or not br.transform().isIdentity()):
+        return None
+    stops = g.stops()
+    if len(stops) != 2 or stops[0][0] != 0.0 or stops[1][0] != 1.0:
+        return None
+    a, b = g.start(), g.finalStop()
+    if a.y() != b.y() or a.x() == b.x():
+        return None
+    return a.x(), QColor(stops[0][1]), b.x(), QColor(stops[1][1])
 
 
 def _pad_of(pm: QPixmap, width: float) -> int:
@@ -204,6 +395,13 @@ class Renderer:
     def __init__(self, view) -> None:
         self.v = view
         self._words: OrderedDict = OrderedDict()
+        self._words_bytes = 0
+
+    def rest(self) -> None:
+        """The lyrics page is out of sight (Home, the mini player): let go of
+        drawn pictures, drawn again when next wanted. Layout and animation
+        state stay, so coming back does not jump."""
+        self._words.clear()
         self._words_bytes = 0
 
     FLIP = 0.18         # the flip-out after the word, at speed 1, seconds
@@ -310,24 +508,25 @@ class Renderer:
 
     def lifted_word(self, p, at, txt: str, lift: float, fm: QFontMetricsF,
                     grow: float = 1.0, cx: float = 0.0, cy: float = 0.0,
-                    exact: bool = False) -> None:
+                    exact: bool = False, fade=None) -> None:
         """drawText for a word between two pixel rows: drawn into a small
         picture at a whole pixel, then blitted at its true height (`grow` is
-        the pop)."""
+        the pop). `fade` (xa, xb): faded out from xa to xb, as blit_faded."""
         y = at.y() - lift
         dpr = self.v.devicePixelRatioF() or 1.0
         # Whether it lands on a screen row: a gliding line carries its fraction
         # in the painter's translation, and under a scale it never does (Amll's
         # arriving line), so those words are drawn as pictures.
         t = p.transform()
-        shift = t.type() in _SHIFTS
+        shift = not t.isScaling()           # t.type() in _SHIFTS; see blit
         dy = t.dy() if shift else 0.0
         on_row = (shift
                   and abs((y + dy) * dpr - round((y + dy) * dpr)) < 0.02)
         # Faded text goes through the word's picture: drawn straight, each
         # glyph is blended at the painter's opacity on its own, and where two
         # glyphs' edges touch the ink adds up to a brighter seam ("rt").
-        if (grow == 1.0 and on_row and not exact and p.opacity() >= 0.999
+        if (fade is None and grow == 1.0 and on_row and not exact
+                and p.opacity() >= 0.999
                 and (dpr == 1.0 or not _gl_scaled(p)) and not _gl_grad(p)):
             row = round((y + dy) * dpr) / dpr
             if dy == round(dy):
@@ -344,17 +543,32 @@ class Renderer:
         # `exact`: a letter of a held word pushed sideways is a picture every
         # frame carrying the fraction (Qt places glyphs in quarter pixels);
         # nothing else is.
+        # Windows: carrying all of it smoothed every popping letter over two
+        # pixels, so a word read heavier and wider the moment its pop began (the
+        # letters leave their rest place with the room, 0.06s ahead); carrying
+        # none stepped a sliding letter a quarter pixel at a time, a shimmer.
+        # There the glyph takes the nearest quarter pixel and the picture only
+        # the rest, at most an eighth: no visible smear, no steps (2026-12-04).
+        rest_x = 0.0
+        if exact and _WIN:
+            q = round(at.x() * dpr * 4.0) / (4.0 * dpr)
+            rest_x, at = at.x() - q, QPointF(q, at.y())
+            exact = False
         if exact:
             mx = math.ceil(m * dpr) / dpr
             ox = at.x() - mx
         else:
             mx = m
             ox = math.floor((at.x() - m) * dpr) / dpr
-        oy = math.floor((at.y() - fm.ascent() - m) * dpr) / dpr
+        oy = _top_of(at.y(), fm.ascent() + m, p.font(), dpr)
         pw = int(math.ceil((adv(fm, txt) + mx * 2) * dpr)) + 2
         ph = int(math.ceil((fm.height() + m * 2) * dpr)) + 2
         if pw <= 0 or ph <= 0:
             p.drawText(QPointF(at.x(), y), txt)
+            return
+        wipe = _wipe_of(p.pen()) if WIPE_SPLIT and fade is None else None
+        if wipe is not None:
+            self._wipe_word(p, at, txt, ox, oy, pw, ph, dpr, wipe, lift, grow, cx, cy, rest_x)
             return
         pm = self._word_picture(p, at, txt, ox, oy, pw, ph, dpr)
         p.save()
@@ -362,8 +576,38 @@ class Renderer:
             p.translate(cx, cy)
             p.scale(grow, grow)
             p.translate(-cx, -cy)
-        blit(p, QPointF(ox, oy - lift), pm)
+        if fade is None:
+            blit(p, QPointF(ox + rest_x, oy - lift), pm)
+        else:
+            blit_faded(p, QPointF(ox + rest_x, oy - lift), pm, *fade)
         p.restore()
+
+    def _wipe_word(self, p, at, txt, ox, oy, pw, ph, dpr, wipe, lift, grow, cx, cy, rest_x) -> None:
+        """lifted_word under a sung_grad pen (see WIPE_SPLIT): the word in the colour at the
+        gradient's far end, whole, then in the colour at its near end faded from one end of
+        the gradient to the other -- the same picture as the gradient's, from two that are
+        kept. Coordinates as the gradient's: the painter's, before `grow`."""
+        # Laid as the gradient blends: the fainter colour whole, the stronger over it, faded
+        # out from its own end to the other (a clear end of nothing is not drawn at all).
+        xa, ca, xb, cb = wipe
+        if ca.alphaF() < cb.alphaF():
+            xa, ca, xb, cb = xb, cb, xa, ca
+        pen = p.pen()
+        width = pen.widthF()
+        tgt = QPointF(ox + rest_x, oy - lift)
+        x = tgt.x() - ox            # the picture is drawn at ox; it lands at tgt
+        p.save()
+        if grow != 1.0:
+            p.translate(cx, cy)
+            p.scale(grow, grow)
+            p.translate(-cx, -cy)
+        if cb.alphaF() > 0.002:
+            p.setPen(QPen(cb, width))
+            blit(p, tgt, self._word_picture(p, at, txt, ox, oy, pw, ph, dpr))
+        p.setPen(QPen(ca, width))
+        blit_faded(p, tgt, self._word_picture(p, at, txt, ox, oy, pw, ph, dpr), xa + x, xb + x)
+        p.restore()
+        p.setPen(pen)
 
     def grad_text(self, p, at: QPointF, txt: str) -> None:
         """drawText, except where _gl_scaled: then the same word as a CPU
@@ -375,7 +619,7 @@ class Renderer:
         dpr = self.v.devicePixelRatioF() or 1.0
         m = max(3.0, fm.height() * 0.22)
         ox = math.floor((at.x() - m) * dpr) / dpr
-        oy = math.floor((at.y() - fm.ascent() - m) * dpr) / dpr
+        oy = _top_of(at.y(), fm.ascent() + m, p.font(), dpr)
         pw = int(math.ceil((adv(fm, txt) + m * 2) * dpr)) + 2
         ph = int(math.ceil((fm.height() + m * 2) * dpr)) + 2
         if pw <= 0 or ph <= 0:
@@ -386,12 +630,26 @@ class Renderer:
     def _word_picture(self, p, at, txt: str, ox: float, oy: float,
                       pw: int, ph: int, dpr: float) -> QPixmap:
         """lifted_word's picture of `txt`, kept between frames by text, font,
-        pen and sub-pixel offset (gradient pens never). Up to 8MB."""
+        pen and sub-pixel offset (gradient pens never) -- the row the glyphs
+        land on rather than the offset, where the font sets on rows (_row_of),
+        and there the sideways offset in 64ths of a device pixel, Qt's own
+        step: kept by the float, a word at 13.4 px in came back as
+        13.399999999999977 and 13.400000000000091 from two lines and was
+        drawn twice. Drawn at exactly that 64th, so the key is the picture.
+        Up to 8MB."""
         pen = p.pen()
         key = None
+        row = None
         if pen.brush().style() == Qt.BrushStyle.SolidPattern:
-            key = (txt, font_key(p.font()), pen.color().getRgbF(), pen.widthF(),
-                   at.x() - ox, at.y() - oy, pw, ph, dpr)
+            font = p.font()
+            row = _row_of(at.y() - oy, font, dpr)
+            if row is not None:
+                xq = round((at.x() - ox) * dpr * 64.0)
+                at = QPointF(ox + xq / (64.0 * dpr), oy + row / dpr)
+            key = (txt, font_key(font), pen.color().getRgbF(), pen.widthF(),
+                   at.x() - ox if row is None else ("q", xq),
+                   at.y() - oy if row is None else ("row", row),
+                   pw, ph, dpr)
             pm = self._words.get(key)
             if pm is not None:
                 self._words.move_to_end(key)
@@ -414,6 +672,27 @@ class Renderer:
                 _k, old = self._words.popitem(last=False)
                 self._words_bytes -= old.width() * old.height() * 4
         return pm
+
+    def warm_word(self, font: QFont, colour: QColor, x: float, txt: str,
+                  fm: QFontMetricsF, dpr: float) -> bool:
+        """Make the picture lifted_word will want for `txt` at `x`, unlifted
+        and unscaled, in `font` and a plain `colour` pen, ahead of need;
+        True if one was made. Only where the font sets on rows: there
+        (_top_of, _row_of) the picture is the same at any height, so a line
+        can be drawn before it is where it will be drawn."""
+        if not _rows_snap(font, dpr):
+            return False
+        m = max(3.0, fm.height() * 0.22)
+        at = QPointF(x, 0.0)
+        ox = math.floor((x - m) * dpr) / dpr
+        oy = _top_of(0.0, fm.ascent() + m, font, dpr)
+        pw = int(math.ceil((adv(fm, txt) + m * 2) * dpr)) + 2
+        ph = int(math.ceil((fm.height() + m * 2) * dpr)) + 2
+        if pw <= 0 or ph <= 0:
+            return False
+        had = self._words_bytes, len(self._words)
+        self._word_picture(_Hand(font, QPen(colour)), at, txt, ox, oy, pw, ph, dpr)
+        return (self._words_bytes, len(self._words)) != had
 
     _SHAPED: dict = {}
     _UNITS: dict = {}
@@ -721,6 +1000,11 @@ class Renderer:
             cls._TINTS.move_to_end(key)
             return hit
         out = QPixmap(gp.size())
+        # At the picture's own scale. Braccato's halos are drawn at the
+        # screen's (1.25x on a laptop): a 1x copy held the halo at 80% and was
+        # shown 1.25x, the right size but resampled twice, and Braccato now
+        # cuts the tinted copy to the lit part, which needs its true scale.
+        out.setDevicePixelRatio(gp.devicePixelRatio())
         out.fill(Qt.GlobalColor.transparent)
         q = QPainter(out)
         q.drawPixmap(0, 0, gp)
@@ -835,6 +1119,76 @@ class Renderer:
         """
         return False
 
+    # ------------------------------------------------- Lost scrolling (hunt)
+    # The view hunts by moving its own scroll, which only the renderers it
+    # scrolls (Flow, Snap, Cards) draw by. A renderer that moves its own
+    # column sets `hunts` and adds hunt_shift to where it puts it.
+    hunts = False
+    _hunt_shift = 0.0
+    _hunt_pos = None
+    _hunt_goal = None
+    _hunt_at = None
+    _hunt_speed = 0.0
+
+    def hunt_shift(self, here: float, lo: float, hi: float, H: float) -> float:
+        """Lost scrolling for a column this renderer moves itself: how far
+        (px, down the column) to look away from `here`, the column position
+        the window's anchor would show. While view.searching_now(), it
+        travels between random places in [lo, hi] at the view's pace (as
+        LyricsView.troll_search does); after, it eases back to 0 as the
+        stack's scroll catches up."""
+        v = self.v
+        ask = getattr(v, "searching_now", None)
+        hunting = bool(ask()) if ask is not None else False
+        if not hunting:
+            self._hunt_pos = self._hunt_goal = self._hunt_at = None
+            shift = self._hunt_shift
+            if abs(shift) < 0.5:
+                self._hunt_shift = 0.0
+                return 0.0
+            per = getattr(v, "per_frame", None)
+            k = per(0.12) if per is not None else 0.12
+            self._hunt_shift = shift * (1.0 - k)
+            return self._hunt_shift
+        now = mono()
+        at = self._hunt_at
+        dt = min(0.05, now - at) if at is not None else 0.016
+        self._hunt_at = now
+        hi = max(hi, lo)
+        cur = self._hunt_pos if self._hunt_pos is not None else here + self._hunt_shift
+        goal = self._hunt_goal
+        if goal is None or not lo <= goal <= hi:
+            goal = self._hunt_leg(cur, lo, hi, H)
+        step = self._hunt_speed * dt
+        for _ in range(8):
+            left = goal - cur
+            if step < abs(left):
+                break
+            cur = goal
+            step = max(0.0, step - abs(left))
+            goal = self._hunt_leg(cur, lo, hi, H)
+        left = goal - cur
+        if left:
+            cur += math.copysign(min(step, abs(left)), left)
+        self._hunt_pos, self._hunt_goal = cur, goal
+        self._hunt_shift = cur - here
+        return self._hunt_shift
+
+    def _hunt_leg(self, cur: float, lo: float, hi: float, H: float) -> float:
+        """Somewhere else to look, and the pace (LyricsView._search_leg)."""
+        mid = (lo + hi) / 2
+        if random.random() < 0.75:
+            a, b = (lo, mid) if cur > mid else (mid, hi)
+        else:
+            a, b = lo, hi
+        k = max(0.0, float(getattr(self.v, "searching", 0.0) or 0.0))
+        self._hunt_speed = max(1.0, H) * random.uniform(3.0, 7.0) * (0.75 + 0.25 * k)
+        return random.uniform(a, b)
+
+    def hunt_moving(self) -> bool:
+        """Still easing back from a hunt (see animating)."""
+        return self._hunt_shift != 0.0
+
     def wheel(self, dy: float) -> bool:
         """One wheel notch offered to the renderer first; True means taken.
         Default declines."""
@@ -851,19 +1205,49 @@ class Renderer:
                 return i
         return None
 
+    PIN_INSET = 0.08    # pinned credits stand this share of the height off the edge
+    _pin_held = False   # pin_credits just moved the block to the edge
+    _held_credits = None    # that block's paint, kept to go on after the vignette
+
+    def credits_pinned(self) -> bool:
+        """Pin credits: the one credit block held at the window's edge
+        (the bottom, or the top with credits_top) while its own place is
+        off screen."""
+        return bool(getattr(self.v, "credits_pin", False))
+
+    def pin_credits(self, y: float, h: float, fm, H: float) -> float:
+        """Where to draw a credit block whose own top is `y`: there, unless
+        Pin credits is on and that is past the window's edge, then at the
+        edge. Once the lyrics end (start, on top) its own place is inside and
+        wins, so it settles where it would have been unpinned."""
+        self._pin_held = False
+        if not H or not self.credits_pinned():
+            return y
+        inset = H * self.PIN_INSET          # same as credits_block's top place
+        if getattr(self.v, "credits_top", False):
+            out = max(y, inset)
+        else:
+            out = min(y, H - h - inset)
+        self._pin_held = out != y
+        return out
+
     def credits_block(self, p, x0: float, width: float, top: float,
                       H: int = 0, fade: float = 1.0,
-                      align: str = "centre") -> float:
+                      align: str = "centre", pin: bool = False) -> float:
         """The credit block drawn with its top at `top`, held inside `H`,
-        centred; returns its height."""
+        centred; returns its height. `pin`: held at the window's edge, for a
+        renderer whose own place for it is not due yet (Pin credits)."""
         i = self.credits_index()
         if i is None:
             return 0.0
         rows, fm, h = self.v.layout_line(i, width)[:3]
         if H and getattr(self.v, "credits_top", False):
-            top = H * 0.08
+            top = H * self.PIN_INSET
         if H:
             top = min(top, H - h)
+            if pin:
+                top = self.pin_credits(top, h, fm, H)
+                self._pin_held = True
         self._paint_credits(p, rows, fm, x0, top, width,
                             self.v.lines[i].get("credit_links") or (), fade,
                             align)
@@ -876,6 +1260,15 @@ class Renderer:
         align = {"centre": Qt.AlignmentFlag.AlignHCenter,
                  "right": Qt.AlignmentFlag.AlignRight}.get(
                      align or self.v.align, Qt.AlignmentFlag.AlignLeft)
+        held, self._pin_held = self._pin_held, False
+        on = getattr(self.v, "vignette_on", None)
+        if held and (on() if on else getattr(self.v, "vignette", False)):
+            # Held at the edge, it sits in the vignette's band and would be
+            # faded with the lyrics there: kept, to go on after the vignette.
+            clip = p.clipPath() if p.hasClipping() else None
+            self._held_credits = (p.transform(), p.opacity(), clip,
+                                  (rows, fm, x0, y, width, links, fade, align))
+            return
         if fade <= 0.01:
             return
         font = self.v.credit_font()
@@ -899,6 +1292,23 @@ class Renderer:
             return
         self._credits_picture(p, rows, fm, font, x0, y, width, links, fade,
                               align, lit, step, dpr)
+
+    def paint_held_credits(self, p) -> None:
+        """The pinned credit block kept back by _paint_credits, drawn over
+        the vignette with the painter as it was then."""
+        held, self._held_credits = self._held_credits, None
+        if held is None:
+            return
+        t, opacity, clip, args = held
+        p.save()
+        try:
+            p.setTransform(t)
+            p.setOpacity(opacity)
+            if clip is not None:
+                p.setClipPath(clip)
+            self._paint_credits(p, *args)
+        finally:
+            p.restore()
 
     def _credit_links(self, rows, fm, x0: float, y: float, width: float,
                       links, align):
@@ -1168,8 +1578,13 @@ class Flow(Renderer):
         m = H if (v.zero_g > 0 or v.clouds > 0) else 40
         clouds = v.clouds > 0
         lo_y, hi_y = -m - base, H + m - base
+        pin_i = self.credits_index() if self.credits_pinned() else None
         deferred: list[tuple] = []
         for i, (off, h, _lo, _hi, rows, fm, rrows, rfm, ruby, rufm) in enumerate(plan):
+            if i == pin_i:
+                self._paint_line(p, i, v.lines[i], rows, fm, x0,
+                                 self.pin_credits(base + off, h, fm, H), pos, live)
+                continue
             if off >= hi_y or off + h <= lo_y:
                 continue
             if clouds and live and min(abs(i - j) for j in live) > 3:
@@ -1377,12 +1792,18 @@ class Flow(Renderer):
             break
         return edge
 
+    GLOW_REACH = 20000.0    # past any glow picture's pad
+
     def glow_lifts(self, rows, ox: float, lifted: dict, emphs: dict,
                    font: QFont, fm: QFontMetricsF) -> list:
         """(row, x0, x1, dy, dx) stretches for all_glow, alike neighbours
         merged; spread gaps bridged by _glow_bridged."""
         out = []
+        ends = {}
         for r_i, row in enumerate(rows):
+            if row:
+                ends[r_i] = (ox + min(f[0] for f in row),
+                             ox + max(f[0] + f[1] for f in row))
             cur = None
             for f_i, frag in enumerate(row):
                 lift = lifted.get((r_i, f_i), 0.0)
@@ -1420,6 +1841,12 @@ class Flow(Renderer):
                         cur = (r_i, s0, s1, dy, dx)
             if cur is not None:
                 out.append(cur)
+        # A stretch at a row's end reaches past it: ink overhangs the advance
+        # (a j's tail), and its glow there was left in the plain pass, unlifted.
+        for i, (r, s0, s1, dy, dx) in enumerate(out):
+            lo, hi = ends.get(r, (s0, s1))
+            out[i] = (r, s0 - self.GLOW_REACH if s0 <= lo + 0.5 else s0,
+                      s1 + self.GLOW_REACH if s1 >= hi - 0.5 else s1, dy, dx)
         return [(r, s0 - dx, s1 - dx, dy, dx) for r, s0, s1, dy, dx in out]
 
     @staticmethod
@@ -1823,12 +2250,14 @@ class Flow(Renderer):
 
     def _paint_cloud(self, p, idx, ln, rows, fm, ox, y, pos, act, alpha, dist,
                      x0=0.0, colw=0.0, rrows=(), rfm=None, ruby=(),
-                     rufm=None) -> None:
-        """Every word adrift in its own cloud; no depth blur or furigana."""
+                     rufm=None, fonts=None) -> None:
+        """Every word adrift in its own cloud; no depth blur or furigana.
+        `fonts` (line, romanisation): a renderer's own faces, for rows laid
+        out in them (Spicy); the stack's otherwise."""
         now = mono()
         W, H = self.v.width(), self.v.height()
         k = max(0.25, self.v.clouds)
-        font = self.v.lyric_font(ln["background"])
+        font = fonts[0] if fonts else self.v.lyric_font(ln["background"])
         p.setFont(font)
         p.setOpacity(1.0)
         sung = self.v.sung_colour(ln)
@@ -1845,7 +2274,8 @@ class Flow(Renderer):
                    + fm.height() * 0.10 - fm.ascent() - lead + rfm.ascent()
                    + self.v.ruby_lead(rruh, rruby))
             blocks.append((rrows, rfm, ry0, rfm.height() * 1.04 + rruh,
-                           self.v.roman_font(ln), True))
+                           (fonts[1] if fonts and fonts[1] is not None
+                            else self.v.roman_font(ln)), True))
 
         st = self.cloud_of((idx, ln.get("text", "")), W, H)
         span = 3.2 / max(0.4, k)
@@ -1944,10 +2374,11 @@ class Flow(Renderer):
                 self.v.cloudy.pop(key, None)
 
     def _paint_loose(self, p, idx, ln, rows, fm, ox, y, pos, act, alpha,
-                     rrows=(), rfm=None, ruby=(), rufm=None) -> None:
+                     rrows=(), rfm=None, ruby=(), rufm=None,
+                     fonts=None) -> None:
         """One line with every word cut loose, at rest plus physics offset; no
-        depth blur or ruby, layout untouched."""
-        font = self.v.lyric_font(ln["background"])
+        depth blur or ruby, layout untouched. `fonts` as _paint_cloud."""
+        font = fonts[0] if fonts else self.v.lyric_font(ln["background"])
         p.setFont(font)
         p.setOpacity(1.0)
         sung = self.v.sung_colour(ln)
@@ -1963,7 +2394,8 @@ class Flow(Renderer):
                   + fm.height() * 0.10 - fm.ascent() - lead + rfm.ascent()
                   + self.v.ruby_lead(rruh, rruby))
             blocks.append((rrows, rfm, ry, rfm.height() * 1.04 + rruh,
-                           self.v.roman_font(ln), True))
+                           (fonts[1] if fonts and fonts[1] is not None
+                            else self.v.roman_font(ln)), True))
 
         W, H = self.v.width(), self.v.height()
         for rws, met, top, step, fnt, is_rom in blocks:
@@ -2418,7 +2850,7 @@ def _ja_starts(text: str):
     if not _KANA.search(text):
         return None
     try:
-        import spicy_lyrics as SL                       # noqa: PLC0415
+        import lyric_doc as SL                       # noqa: PLC0415
         if not SL._kakasi():
             return None
         segs = SL._segments(SL.canon(text))
@@ -2644,6 +3076,7 @@ class Amll(Flow):
 
     name = "amll"
     scrolls = False
+    hunts = True
 
     def rest_top(self, i: int) -> float | None:
         if not 0 <= i < len(self.ys):
@@ -2725,7 +3158,7 @@ class Amll(Flow):
         """Whether any line is still on its way. A spring with no curve and
         nothing queued has arrived, which is nearly all of them nearly always,
         so that is looked at first and `arrived` only asked of the rest."""
-        if self.offset != 0.0:
+        if self.offset != 0.0 or self.hunt_moving():
             return True
         if any(0.0 < o < 1.0 for o in self._shown.values()):
             return True
@@ -2778,6 +3211,33 @@ class Amll(Flow):
         self._leaving = {}
         return True
 
+    def remap_lines(self, pairs: dict, n: int) -> None:
+        """Springs and per-line state onto a retimed document's indices
+        (LyricsView.carry_lines): a gap marker that came or went with the new
+        times would otherwise hand every later line its neighbour's spring.
+        A line with nothing before it (the new marker) starts where the line
+        above it is."""
+        def moved(seq, fill):
+            out = [None] * n
+            for i, j in pairs.items():
+                if i < len(seq) and j < n:
+                    out[j] = seq[i]
+            above = next((x for x in out if x is not None), None)
+            for k in range(n):
+                if out[k] is None:
+                    out[k] = fill(above)
+                above = out[k]
+            return out
+        if self.ys:
+            self.ys = moved(self.ys, lambda up: Spring(up.value if up is not None else 0.0))
+        if self.scales:
+            self.scales = moved(self.scales, lambda _up: Spring(1.0))
+        self._shown = {pairs[i]: x for i, x in self._shown.items() if i in pairs}
+        self._leaving = {pairs[i]: x for i, x in self._leaving.items() if i in pairs}
+        self._focal_was = pairs.get(self._focal_was) if self._focal_was is not None else None
+        self._held = pairs.get(self._held) if self._held is not None else None
+        self._sought = pairs.get(self._sought) if self._sought is not None else None
+
     def _step(self) -> float:
         """Seconds since the last frame, clamped (MAX_STEP); the unclamped
         figure is kept as `self._wall` for the seek detector."""
@@ -2800,10 +3260,17 @@ class Amll(Flow):
         return abs((pos - last) - want) > self.JITTER + want * self.DRIFT
 
     def _focal(self, pos: float, n: int, seeking: bool = False) -> int:
-        """The line the column is built around: view.focus_line, except that a
-        seek landing on a line's own start pins the column there until
-        playback catches up."""
-        i = self.v.focus_line(pos)
+        """The line the column is built around: the stack's focus line with
+        Scroll ahead (view.focus_line has none; it is the pinned renderers'
+        answer), except that a seek landing on a line's own start pins the
+        column there until playback catches up."""
+        import lyric_doc as SL                       # noqa: PLC0415
+        v = self.v
+        scroll_lead = float(getattr(v, "scroll_lead", 0.0) or 0.0)
+        at_start = getattr(v, "scroll_at_start", None)
+        i = (SL.focus_index(v.lines, pos, scroll_lead,
+                            bool(at_start()) if at_start is not None else False)
+             if v.lines else None)
         if i is None or i < 0 or i >= n:
             live = self.v.sounding(pos)
             i = min(live) if live else 0
@@ -2831,6 +3298,15 @@ class Amll(Flow):
             self._early = 0
         self._focal_was = i
         return i
+
+    def _aim_of(self, focal: int, n: int) -> int:
+        """The line the column scrolls to for `focal`: itself, or a
+        neighbour under the Off by one troll (view.troll_aim, which the view
+        only asks itself for the renderers it scrolls)."""
+        aim = getattr(self.v, "troll_aim", None)
+        if aim is None or float(getattr(self.v, "off_by_one", 0.0) or 0.0) <= 0:
+            return focal
+        return max(0, min(n - 1, aim(focal)))
 
     def adlib_leads(self) -> dict:
         """{ad-lib line: its lead} -- the group's lead line, or the nearest
@@ -3219,9 +3695,134 @@ class Amll(Flow):
         gate asked of the word, characters dealt back out; `syll_hold` makes
         it per syllable."""
         font = font or self.v.lyric_font(bg)
-        bar = self.syll_bar()
         width = getattr(self.v, "_lyr_width", None)
         edge = width() if callable(width) else float("inf")
+        runs_by_row, tail, words = self._emph_prep(rows, fm, font)
+        linger = bool(float(getattr(self.v, "pop_linger", 0.0) or 0.0))
+
+        out = {}
+        for r_i, w_i, run, core, s, e, chars, flat, arrive, voiced, spans in words:
+            if pos >= e and not linger:
+                continue                    # emph_of's own first answer
+            got = self.emph_of(core, s, e, pos, fm,
+                               (r_i, w_i) == tail, bg, flat, arrive,
+                               voiced, fade)
+            if got is None:
+                continue
+            left = spans[0][0]
+            plain = (spans[-1][0] + spans[-1][1]) - left
+            # A third of AMLL's sideways push on top of the slot (0.01 *
+            # amount em at full swell).
+            push = fm.height() * _EM * 0.1
+
+            def scale_of(i):
+                sc = got.parts[i][3]
+                return sc if got.room is None else max(sc, got.room)
+
+            def wide_of(sp):
+                sc = scale_of(sp[3])
+                return sp[1] * sc + (sc - 1.0) * push
+
+            # Outward from the word's middle: each letter moves by what the
+            # letters between it and the middle have grown, plus half its
+            # own.
+            centre = left + plain * 0.5
+            extra = [wide_of(sp) - sp[1] for sp in spans]
+            mid = next((i for i, sp in enumerate(spans)
+                        if sp[0] < centre < sp[0] + sp[1]), None)
+            shift = [0.0] * len(spans)
+            if mid is None:
+                right = next((i for i, sp in enumerate(spans)
+                              if sp[0] >= centre), len(spans))
+                inner_r = inner_l = 0.0
+                lo, hi = right - 1, right
+            else:
+                inner_r = inner_l = extra[mid] * 0.5
+                lo, hi = mid - 1, mid + 1
+            for i in range(hi, len(spans)):
+                shift[i] = inner_r + extra[i] * 0.5
+                inner_r += extra[i]
+            for i in range(lo, -1, -1):
+                shift[i] = -(inner_l + extra[i] * 0.5)
+                inner_l += extra[i]
+            # Kept off its neighbours: a word spreads into half the space
+            # either side and never past its row's start; squeezed only
+            # when both sides are short.
+            runs = runs_by_row[r_i]
+            if w_i > 0:
+                pf = runs[w_i - 1][-1][1]
+                pr = pf[0] + adv(fm, pf[2].rstrip())
+                lo = left - max(0.0, left - pr) * 0.5
+            else:
+                lo = left
+            if w_i + 1 < len(runs):
+                nf = runs[w_i + 1][0][1]
+                nl = nf[0] + adv(fm,
+                    nf[2][:len(nf[2]) - len(nf[2].lstrip())])
+                hi = left + plain + max(0.0, nl - left - plain) * 0.5
+            else:
+                # None past the column's edge either: a long word ending
+                # a full row spread out of the window.
+                hi = max(left + plain, edge)
+            # At the row's edge the first letter sits flush, so its own
+            # size, not the word's, says how far it reaches.
+            sc0 = (got.parts[spans[0][3]][3] if w_i == 0
+                   else scale_of(spans[0][3]))
+            scn = scale_of(spans[-1][3])
+
+            def reach(sh):
+                return (spans[0][0] + sh[0] - spans[0][1] * (sc0 - 1) * 0.5,
+                        spans[-1][0] + sh[-1]
+                        + spans[-1][1] * (1 + (scn - 1) * 0.5))
+
+            # Eased into rather than hit: at a hard limit the outer
+            # letter stopped dead mid-movement and jumped when let go.
+            # Never wider than the room the word has at rest, so a word
+            # standing still is not moved by it.
+            soft = push
+            l_e, r_e = reach(shift)
+            extra = (r_e - l_e) - plain
+            room = max(0.0, (hi - lo) - plain)
+            if extra > 0:
+                keep = (extra - _knee(extra - room, min(soft, room))) / extra
+                if keep < 1.0:
+                    shift = [x * keep for x in shift]
+                    l_e, r_e = reach(shift)
+            d = (_knee(lo - l_e, min(soft, left - lo))
+                 - _knee(r_e - hi, min(soft, hi - left - plain)))
+            if d:
+                shift = [x + d for x in shift]
+            placed = {}
+            for i, sp in enumerate(spans):
+                placed[sp[3]] = sp[0] + shift[i] - sp[2]
+            at = 0
+            for (k, _f), g in zip(run, chars):
+                if g:
+                    out[(r_i, k)] = Emph(
+                        [(c[0], placed[at + gi], c[2], c[3], c[4])
+                         for gi, c in enumerate(got.parts[at:at + len(g)])],
+                        got.radius, got.held, got.lit, got.until)
+                at += len(g)
+        return out
+
+    # emph_plan's words, worked out once per laid-out line rather than every
+    # frame: grouping, shaping, arrival times and letter slots do not move
+    # with the song, and were ~0.6ms of every frame of a line being sung.
+    EMPH_PREP_KEEP = 256
+
+    def _emph_prep(self, rows, fm: QFontMetricsF, font: QFont) -> tuple:
+        """(runs by row, the last word's place, the words that can be held):
+        each word as (row, index, run, text, start, end, characters by
+        fragment, characters, arrival per character, voiced, letter slots).
+        A word emph_of would turn away at any position is left out. Kept by
+        the rows' identity -- the window's layout cache hands the same list
+        until the layout changes -- and the settings that decide them."""
+        bar, least = self.syll_bar(), self.held_bar()
+        key = (font.key(), fm.height(), bar, least)
+        cache = self.__dict__.setdefault("_emph_preps", {})
+        hit = cache.get(id(rows))
+        if hit is not None and hit[0] is rows and hit[1] == key:
+            return hit[2]
         tail = None
         runs_by_row = []
         for r_i, row in enumerate(rows):
@@ -3235,12 +3836,17 @@ class Amll(Flow):
             runs_by_row.append(runs)
             if runs:
                 tail = (r_i, len(runs) - 1)
-
-        out = {}
+        words = []
         for r_i, runs in enumerate(runs_by_row):
             for w_i, run in enumerate(runs):
                 core = "".join(f[2] for _k, f in run).strip()
                 s, e = self.span_of(run)
+                voiced = self.voiced_of(run)
+                if s is None or e is None or not core:
+                    continue
+                if not self.emphasised(core, (e - s) if voiced is None else voiced,
+                                       bar, least):
+                    continue
                 units = [self.shaped_units(f[2].strip(), font, fm)
                          for _k, f in run]
                 chars = [tuple(u[0] for u in us) for us in units]
@@ -3248,19 +3854,13 @@ class Amll(Flow):
                 # A letter sets off when the fill reaches it, so the bend is
                 # one slope moving with the colour.
                 arrive = []
+                spans, at = [], 0
                 for (_k2, frag), us in zip(run, units):
                     fs = frag[3] if frag[3] is not None else s
                     fe = frag[4] if frag[4] is not None and frag[4] > fs else fs
-                    wide = max(1e-6, adv(fm, frag[2].strip()))
-                    arrive += [fs + (fe - fs) * (ux / wide) for _u, ux in us]
-                got = self.emph_of(core, s, e, pos, fm,
-                                   (r_i, w_i) == tail, bg, flat, arrive,
-                                   self.voiced_of(run), fade)
-                if got is None:
-                    continue
-                spans, at = [], 0
-                for (_k2, frag), us in zip(run, units):
                     total_f = adv(fm, frag[2].strip())
+                    wide = max(1e-6, total_f)
+                    arrive += [fs + (fe - fs) * (ux / wide) for _u, ux in us]
                     for gi, (_u, ux) in enumerate(us):
                         end = us[gi + 1][1] if gi + 1 < len(us) else total_f
                         spans.append([frag[0] + ux, max(0.0, end - ux),
@@ -3268,101 +3868,13 @@ class Amll(Flow):
                     at += len(us)
                 if not spans:
                     continue
-                left = spans[0][0]
-                plain = (spans[-1][0] + spans[-1][1]) - left
-                # A third of AMLL's sideways push on top of the slot (0.01 *
-                # amount em at full swell).
-                push = fm.height() * _EM * 0.1
-
-                def scale_of(i):
-                    sc = got.parts[i][3]
-                    return sc if got.room is None else max(sc, got.room)
-
-                def wide_of(sp):
-                    sc = scale_of(sp[3])
-                    return sp[1] * sc + (sc - 1.0) * push
-
-                # Outward from the word's middle: each letter moves by what the
-                # letters between it and the middle have grown, plus half its
-                # own.
-                centre = left + plain * 0.5
-                extra = [wide_of(sp) - sp[1] for sp in spans]
-                mid = next((i for i, sp in enumerate(spans)
-                            if sp[0] < centre < sp[0] + sp[1]), None)
-                shift = [0.0] * len(spans)
-                if mid is None:
-                    right = next((i for i, sp in enumerate(spans)
-                                  if sp[0] >= centre), len(spans))
-                    inner_r = inner_l = 0.0
-                    lo, hi = right - 1, right
-                else:
-                    inner_r = inner_l = extra[mid] * 0.5
-                    lo, hi = mid - 1, mid + 1
-                for i in range(hi, len(spans)):
-                    shift[i] = inner_r + extra[i] * 0.5
-                    inner_r += extra[i]
-                for i in range(lo, -1, -1):
-                    shift[i] = -(inner_l + extra[i] * 0.5)
-                    inner_l += extra[i]
-                # Kept off its neighbours: a word spreads into half the space
-                # either side and never past its row's start; squeezed only
-                # when both sides are short.
-                runs = runs_by_row[r_i]
-                if w_i > 0:
-                    pf = runs[w_i - 1][-1][1]
-                    pr = pf[0] + adv(fm, pf[2].rstrip())
-                    lo = left - max(0.0, left - pr) * 0.5
-                else:
-                    lo = left
-                if w_i + 1 < len(runs):
-                    nf = runs[w_i + 1][0][1]
-                    nl = nf[0] + adv(fm,
-                        nf[2][:len(nf[2]) - len(nf[2].lstrip())])
-                    hi = left + plain + max(0.0, nl - left - plain) * 0.5
-                else:
-                    # None past the column's edge either: a long word ending
-                    # a full row spread out of the window.
-                    hi = max(left + plain, edge)
-                # At the row's edge the first letter sits flush, so its own
-                # size, not the word's, says how far it reaches.
-                sc0 = (got.parts[spans[0][3]][3] if w_i == 0
-                       else scale_of(spans[0][3]))
-                scn = scale_of(spans[-1][3])
-
-                def reach(sh):
-                    return (spans[0][0] + sh[0] - spans[0][1] * (sc0 - 1) * 0.5,
-                            spans[-1][0] + sh[-1]
-                            + spans[-1][1] * (1 + (scn - 1) * 0.5))
-
-                # Eased into rather than hit: at a hard limit the outer
-                # letter stopped dead mid-movement and jumped when let go.
-                # Never wider than the room the word has at rest, so a word
-                # standing still is not moved by it.
-                soft = push
-                l_e, r_e = reach(shift)
-                extra = (r_e - l_e) - plain
-                room = max(0.0, (hi - lo) - plain)
-                if extra > 0:
-                    keep = (extra - _knee(extra - room, min(soft, room))) / extra
-                    if keep < 1.0:
-                        shift = [x * keep for x in shift]
-                        l_e, r_e = reach(shift)
-                d = (_knee(lo - l_e, min(soft, left - lo))
-                     - _knee(r_e - hi, min(soft, hi - left - plain)))
-                if d:
-                    shift = [x + d for x in shift]
-                placed = {}
-                for i, sp in enumerate(spans):
-                    placed[sp[3]] = sp[0] + shift[i] - sp[2]
-                at = 0
-                for (k, _f), g in zip(run, chars):
-                    if g:
-                        out[(r_i, k)] = Emph(
-                            [(c[0], placed[at + gi], c[2], c[3], c[4])
-                             for gi, c in enumerate(got.parts[at:at + len(g)])],
-                            got.radius, got.held, got.lit, got.until)
-                    at += len(g)
-        return out
+                words.append((r_i, w_i, run, core, s, e, chars, flat,
+                              tuple(arrive), voiced, spans))
+        got = (runs_by_row, tail, words)
+        if len(cache) >= self.EMPH_PREP_KEEP:
+            cache.clear()
+        cache[id(rows)] = (rows, key, got)
+        return got
 
     # A silence longer than this inside a word splits it for the emphasis.
     HOLE_MIN = 0.02
@@ -3621,12 +4133,20 @@ class Amll(Flow):
         if lift > self._lift + 0.5:
             self._jolt = True       # one move with the ad-lib, not staggered
         self._lift = lift
+        # Off by one moves only where the column sits, as on the stack: the
+        # sung line keeps its scale and its sharpness.
+        aim = focal if reading else self._aim_of(focal, len(plan))
         base = (H * getattr(self.v, "focus_height", self.ALIGN)
-                - plan[focal][1] / 2 - offs[focal] - lift)
-        self._bounds = (min(0.0, -offs[focal]),
+                - plan[aim][1] / 2 - offs[aim] - lift)
+        self._bounds = (min(0.0, -offs[aim]),
                         max(0.0, base + total - H / 2))
         self.offset = max(self._bounds[0], min(self._bounds[1], self.offset))
-        top = base - self.offset
+        # Lost scrolling: the column looks away and back (Renderer.hunt_shift).
+        hunt = self.hunt_shift(offs[aim], -H * 0.25,
+                               max(H * 0.25, total - H * 0.30), H)
+        if hunt:
+            self._jolt = True       # one sweep, not a staggered wave
+        top = base - self.offset - hunt
 
         stride = plan[focal][1] * 2.0
         shift = 0.0 if self._last_top is None else top - self._last_top
@@ -3689,8 +4209,15 @@ class Amll(Flow):
         m = H if (v.zero_g > 0 or v.clouds > 0) else 40
         clouds = v.clouds > 0
         rects, deferred = [], []
+        pin_i = self.credits_index() if self.credits_pinned() else None
         for i, (off, h, lo, hi, rows, fm, rrows, rfm, ruby, rufm) in enumerate(plan):
             y = self.ys[i].value
+            if i == pin_i:
+                rects.append((i, y + v.scroll, h, x0 + lo, x0 + hi))
+                y = self.pin_credits(y, h, fm, H)
+                self._scaled(p, (i, v.lines[i], rows, fm, x0, y, pos, live),
+                             self.scales[i].value, x0, width, y, h)
+                continue
             fade = self.adlib_fade(i, y, h) if i in self._shown else 1.0
             if fade <= 0.01:
                 rects.append((i, y + v.scroll, 0.0, x0 + lo, x0 + hi))
@@ -3743,6 +4270,8 @@ class Pinned(Renderer):
     def __init__(self, view) -> None:
         super().__init__(view)
         self._pairs: dict = {}
+        self._fm_px: dict = {}
+        self._extras: dict = {}
         self._ikey = None
         self._idx = ({}, {}, [], {})
         self._page = None
@@ -3775,6 +4304,15 @@ class Pinned(Renderer):
             return self._first is not None and pos < self._first
         return end is not None and pos >= end + self.CREDIT_AFTER
 
+    def credits_here(self, p, x0: float, width: float, top: float, H: int,
+                     pos: float) -> None:
+        """The credit block at `top`, this renderer's place for it, once it
+        is due; with Pin credits, held at the window's edge until then."""
+        if self.credits_due(pos):
+            self.credits_block(p, x0, width, top, H)
+        elif self.credits_pinned():
+            self.credits_block(p, x0, width, H, H, pin=True)
+
     @property
     def stacked(self) -> bool:
         """Only on the static page, where the layout is the stack's, so review
@@ -3804,9 +4342,127 @@ class Pinned(Renderer):
         if got is None:
             if len(self._pairs) > 32:
                 self._pairs.clear()
+                self._fm_px.clear()
+                self._extras.clear()
             font = self.font(px)
             got = self._pairs[key] = (font, QFontMetricsF(font))
+            self._fm_px[id(got[1])] = max(8, int(px))
         return got
+
+    # ------------------------------------- readings and romanisation "under"
+    def _px_of(self, fm: QFontMetricsF) -> float:
+        """The size `fm` was made at (face_pair), or a guess off its height."""
+        return self._fm_px.get(id(fm)) or fm.height() / 1.36
+
+    def extras(self, ln: dict, rows, fm: QFontMetricsF, width: float):
+        """(readings per row, their font, metrics, romanisation rows, its font,
+        metrics) for a line drawn at `fm`'s size: Readings above (and the
+        periodic troll's) and Romanisation "under", sized off the line as the
+        stack sizes them off its own (0.34 and 0.60)."""
+        v = self.v
+        if not rows or ln.get("dots") or ln.get("credits"):
+            return ((), None, None, (), None, None)
+        # Keyed on what the rows are made of, not the list: rows_of wraps
+        # afresh each frame, and the readings are worth keeping.
+        key = (id(ln), id(ln.get("pieces")), id(ln.get("pieces_roman")),
+               id(fm), int(width), len(rows), v.roman, v.furigana, v.periodic,
+               getattr(v, "_ink_gen", 0))
+        hit = self._extras.get(key)
+        if hit is not None and hit[0] is ln:
+            return hit[2]
+        px = self._px_of(fm)
+        ruby, rufont, rufm = (), None, None
+        got, _small = v.ruby_rows(ln, rows, fm)
+        if got and any(got):
+            ruby = got
+            rufont, rufm = self.face_pair(px * 0.34)
+        rrows, rfont, rfm = (), None, None
+        if v.roman == "under" and ln.get("pieces_roman"):
+            rfont, rfm = self.face_pair(px * 0.60)
+            rrows = v.wrap_pieces(v.roman_pieces(ln), rfm, width,
+                                  v.roman_align(ln, "centre"))
+        out = (ruby, rufont, rufm, rrows, rfont, rfm)
+        if len(self._extras) > 64:
+            self._extras.clear()
+        self._extras[key] = (ln, rows, out)
+        return out
+
+    def block_h(self, ln: dict, rows, fm: QFontMetricsF, width: float) -> float:
+        """How tall draw_block will draw this line, readings and romanisation
+        included."""
+        ruby, _f, rufm, rrows, _rf, rfm = self.extras(ln, rows, fm, width)
+        ruh = self.v.ruby_h(rufm)
+        h = 0.0
+        for r_i in range(len(rows)):
+            h += fm.height() * 1.06 + (ruh if r_i < len(ruby) and ruby[r_i]
+                                       else 0.0)
+        if rrows:
+            h += fm.height() * 0.10 + len(rrows) * rfm.height() * 1.04
+        return h
+
+    def _reads(self, p, marks, ruby, row, lifts, ox: float, ry: float,
+               fm: QFontMetricsF, rufont, rufm, ruh: float, pos: float,
+               act: float, alpha: float, sung, base, clear) -> None:
+        """One row's readings over (or under) it, riding their word's rise and
+        filled on their own clock as the stack fills them."""
+        v = self.v
+        was_font = p.font()
+        p.setFont(rufont)
+        by = v.ruby_base(ry, fm, ruh, rufm, ruby)
+        for cx, read, s, e in marks:
+            rw = rufm.horizontalAdvance(read)
+            lift = 0.0
+            for f_i, (x, w, _t, _s, _e) in enumerate(row):
+                if x <= cx < x + w:
+                    lift = lifts.get(f_i, 0.0)
+                    break
+            at = QPointF(ox + v.ruby_anchor(cx, read, rufm, ruby) - rw / 2,
+                         by - lift)
+            p.setPen(base)
+            p.setOpacity(alpha)
+            self.grad_text(p, at, read)
+            frac = (0.0 if s is None or e is None or pos <= s else
+                    (1.0 if pos >= e else (pos - s) / max(1e-6, e - s)))
+            if frac > 0 and act > 0:
+                if frac >= 1.0:
+                    p.setPen(sung)
+                else:
+                    edge = at.x() + rw * frac
+                    soft = max(0.75, v.edge * rufm.height() * 0.22)
+                    p.setPen(sung_grad(edge, soft, sung, clear, False))
+                p.setOpacity(act)
+                self.grad_text(p, at, read)
+        p.setOpacity(1.0)
+        p.setFont(was_font)
+
+    def sung_halo(self, p, txt: str, fm: QFontMetricsF, px: float, ry: float,
+                  s: float, e: float, pos: float, act: float, lift: float,
+                  grow: float, ln: dict | None) -> None:
+        """Glow: the halo behind the syllable being sung, on the stack's
+        curve (Flow's HALO branch), in the Glow colour."""
+        k = float(getattr(self.v, "glow_scale", 0.0) or 0.0)
+        core = txt.strip()
+        if k <= 0 or act <= 0.01 or not core or not s <= pos < e:
+            return
+        held = min(1.0, max(0.0, (e - s - 0.18) / 1.1))
+        if held <= 0.02:
+            return
+        radius, strength = Flow.glow_of(core, fm, held)
+        gp = self._glow_in(self.v.glow_pixmap(core, p.font(), radius), ln)
+        frac = (pos - s) / max(1e-6, e - s)
+        swell = math.sin(math.pi * frac) ** 0.7
+        shimmer = 0.86 + 0.14 * math.sin(mono() * 6.5 + s * 4.0)
+        big = (1.0 + 0.38 * swell * strength) * grow
+        gw, gh = gp.width(), gp.height()
+        pad = radius * 3
+        ccx = px + adv(fm, txt[:len(txt) - len(txt.lstrip())]) - pad + gw / 2
+        ccy = ry - fm.ascent() - pad + gh / 2 - lift
+        was = p.opacity()
+        p.setOpacity(min(1.0, act * (0.16 + 0.66 * strength) * swell
+                         * shimmer * k))
+        blit(p, QRectF(ccx - gw * big / 2, ccy - gh * big / 2,
+                       gw * big, gh * big), gp, QRectF(gp.rect()))
+        p.setOpacity(was)
 
     def rows_of(self, ln: dict, fm: QFontMetricsF, width: float,
                 align: str = "centre"):
@@ -3936,40 +4592,57 @@ class Pinned(Renderer):
 
     def draw_row(self, p, row, ox: float, ry: float, fm: QFontMetricsF,
                  pos: float, act: float, alpha: float,
-                 sung, base, clear, lifts: dict | None = None) -> None:
+                 sung, base, clear, lifts: dict | None = None,
+                 ln: dict | None = None) -> None:
         """One wrapped row filled to the clock: unsung text then fill, under
         the pop and rise transform; `lifts` is this row's share of the
-        line's rise."""
+        line's rise. `ln` for the Glow colour. Float away lifts each piece
+        off as it is sung (Renderer.float_of), as on the stack."""
         if lifts is None:
             lifts = self.line_lifts([row], fm, pos, act)[0]
         rtl = row_rtl(row)
+        flying = float(getattr(self.v, "float_up", 0.0) or 0.0) > 0
         for f_i, (x, w, txt, s, e) in enumerate(row):
             px = ox + x
+            fl = (self.float_of(s, pos, e, fm.height())
+                  if flying and s is not None else None)
+            if fl is not None and (fl[1] <= 0.01 or abs(fl[2]) < 0.002):
+                continue                    # flown
             p.save()
             lift = lifts.get(f_i, 0.0)
             cx, cy = px + w * 0.5, ry - fm.ascent() * 0.35
             grow = 1.0
+            left = 1.0
+            if fl is not None:
+                lift += fl[0]
+                grow *= fl[2]
+                left = fl[1]
             if s is not None and e is not None:
                 frac = (1.0 if pos >= e else
                         (0.0 if pos <= s else (pos - s) / max(1e-6, e - s)))
-                grow, poplift = self.pop_of(s, e, pos, act, fm)
+                pg, poplift = self.pop_of(s, e, pos, act, fm)
+                grow *= pg
                 lift += poplift
-                self.long_glow(p, txt, p.font(), fm, QPointF(px, ry), s, e,
-                               pos, act, lift, grow, act)
+                if fl is None:              # halos blit no negative sizes
+                    self.long_glow(p, txt, p.font(), fm, QPointF(px, ry), s, e,
+                                   pos, act, lift, grow, act)
+                    self.sung_halo(p, txt, fm, px, ry, s, e, pos, act, lift,
+                                   grow, ln)
             else:
                 frac = 0.0
+            alpha_f, act_f = alpha * left, act * left
             p.setPen(base)
-            p.setOpacity(alpha)
+            p.setOpacity(alpha_f)
             self.lifted_word(p, QPointF(px, ry), txt, lift, fm, grow, cx, cy)
             # The fill is drawn at opacity `act`: at 0 it paints nothing.
-            if frac > 0 and act > 0:
+            if frac > 0 and act_f > 0:
                 if frac >= 1.0 or self.snap:
                     p.setPen(sung)
                 else:
                     edge = px + w * ((1.0 - frac) if rtl else frac)
                     soft = max(0.75, self.v.edge * fm.height() * 0.22)
                     p.setPen(sung_grad(edge, soft, sung, clear, rtl))
-                p.setOpacity(act)
+                p.setOpacity(act_f)
                 self.lifted_word(p, QPointF(px, ry), txt, lift, fm, grow, cx, cy)
             p.restore()
         p.setOpacity(1.0)
@@ -3977,17 +4650,38 @@ class Pinned(Renderer):
     def draw_block(self, p, ln, rows, fm: QFontMetricsF, x0: float,
                    width: float, top: float, pos: float, act: float,
                    alpha: float) -> float:
-        """A whole line's rows, laid down from `top`. Returns its height."""
-        sung = self.v.sung_colour(ln)
-        base = self.v.base_colour(ln)
+        """A whole line's rows, laid down from `top`, with its readings and
+        romanisation (extras). Returns its height, which block_h foretells."""
+        v = self.v
+        sung = v.sung_colour(ln)
+        base = v.base_colour(ln)
         clear = QColor(sung.red(), sung.green(), sung.blue(), 0)
+        ruby, rufont, rufm, rrows, rfont, rfm = self.extras(ln, rows, fm, width)
+        ruh = v.ruby_h(rufm)
         lifts = self.line_lifts(rows, fm, pos, act)
-        ry = top + fm.ascent()
+        y = top
         for r_i, row in enumerate(rows):
+            marks = ruby[r_i] if r_i < len(ruby) else ()
+            band = ruh if marks else 0.0
+            ry = y + v.ruby_lead(band, ruby) + fm.ascent()
             self.draw_row(p, row, x0, ry, fm, pos, act, alpha, sung, base,
-                          clear, lifts[r_i])
-            ry += fm.height() * 1.06
-        return len(rows) * fm.height() * 1.06
+                          clear, lifts[r_i], ln)
+            if marks:
+                self._reads(p, marks, ruby, row, lifts[r_i], x0, ry, fm,
+                            rufont, rufm, band, pos, act, alpha, sung, base,
+                            clear)
+            y += fm.height() * 1.06 + band
+        if rrows:
+            y += fm.height() * 0.10
+            was = p.font()
+            p.setFont(rfont)
+            rlifts = self.line_lifts(rrows, rfm, pos, act)
+            for r_i, row in enumerate(rrows):
+                self.draw_row(p, row, x0, y + rfm.ascent(), rfm, pos, act,
+                              alpha, sung, base, clear, rlifts[r_i], ln)
+                y += rfm.height() * 1.04
+            p.setFont(was)
+        return y - top
 
     def adlibs_h(self, of: int, live, fm: QFontMetricsF, width: float) -> float:
         """How much room draw_adlibs is going to want under a line.
@@ -3998,8 +4692,9 @@ class Pinned(Renderer):
         h = 0.0
         for j in self.adlibs_of(of):
             if self.act_of(j, live) > 0.02:
-                h += fm.height() * (self.ADLIB_GAP + 1.06 * len(
-                    self.rows_of(self.v.lines[j], fm, width)))
+                ln = self.v.lines[j]
+                h += fm.height() * self.ADLIB_GAP + self.block_h(
+                    ln, self.rows_of(ln, fm, width), fm, width)
         return h
 
     def draw_adlibs(self, p, of: int, live, font: QFont, fm: QFontMetricsF,
@@ -4080,7 +4775,7 @@ class Spotlight(Pinned):
                                  act * 0.9, width, "centre")
                 continue
             rows = self.rows_of(ln, fm_big, width)
-            h = len(rows) * fm_big.height() * 1.06
+            h = self.block_h(ln, rows, fm_big, width)
             top = H * 0.46 - h / 2
             self.draw_block(p, ln, rows, fm_big, x0, width, top, pos,
                             act, act * 0.34)
@@ -4098,7 +4793,7 @@ class Spotlight(Pinned):
             if i is None or v.lines[i].get("dots"):
                 continue
             rows = self.rows_of(v.lines[i], fm_sm, width)
-            h = len(rows) * fm_sm.height() * 1.06
+            h = self.block_h(v.lines[i], rows, fm_sm, width)
             top = (foot + fm_sm.height() * 0.9 if below
                    else head - fm_sm.height() * 0.9 - h)
             self.draw_block(p, v.lines[i], rows, fm_sm, x0, width, top, pos,
@@ -4106,8 +4801,7 @@ class Spotlight(Pinned):
             self.mark(i, top, h, x0, width)
             if below:
                 under = top + h
-        if self.credits_due(pos):
-            self.credits_block(p, x0, width, under + fm_sm.height() * 0.5, H)
+        self.credits_here(p, x0, width, under + fm_sm.height() * 0.5, H, pos)
 
 
 class Karaoke(Pinned):
@@ -4147,7 +4841,7 @@ class Karaoke(Pinned):
             coming = i not in live
             act = 0.0 if coming else self.act_of(i, live)
             rows = self.rows_of(ln, fm, width)
-            own = len(rows) * fm.height() * 1.06
+            own = self.block_h(ln, rows, fm, width)
             h = own + self.adlibs_h(i, live, fm_sm, width)
             top = (max(low + (band - h) / 2, low + divide) if slot
                    else min(low - band + (band - h) / 2, low - divide - h))
@@ -4163,8 +4857,7 @@ class Karaoke(Pinned):
             self.draw_adlibs(p, i, live, small, fm_sm, x0, width, top + own,
                              pos, 0.6 if coming else 1.0)
             under = max(under, top + h)
-        if self.credits_due(pos):
-            self.credits_block(p, x0, width, under + fm_sm.height() * 0.7, H)
+        self.credits_here(p, x0, width, under + fm_sm.height() * 0.7, H, pos)
 
     def run_up(self, ln: dict, pos: float) -> float:
         """How far into its run-up a line that has not started yet is."""
@@ -4208,20 +4901,93 @@ class Word(Pinned):
                 break
         return got
 
+    def word_extras(self, ln: dict, word, fm: QFontMetricsF, width: float):
+        """(readings over the word as (x from its left, reading, start,
+        end), the readings' list, font, metrics; the word's romanisation as
+        one row from 0, its font, metrics), for Readings above and
+        Romanisation "under". Cut out of the whole line laid out flat, so a
+        reading lands on the characters it reads; kept per word."""
+        v = self.v
+        txt, s, e = word
+        key = (id(ln), id(ln.get("pieces")), id(ln.get("pieces_roman")),
+               id(fm), txt, s, e, v.roman, v.furigana, v.periodic,
+               getattr(v, "_ink_gen", 0))
+        kept = self.__dict__.setdefault("_wextras", {})
+        hit = kept.get(key)
+        if hit is not None and hit[0] is ln:
+            return hit[1]
+        px = self._px_of(fm)
+        marks, ruby, rufont, rufm = [], (), None, None
+        flat = self.rows_of(ln, fm, width * 8)
+        row = flat[0] if flat else []
+        x_at = None
+        for run in self.words_of(row):
+            if self.span_of(run) == (s, e):
+                x_at = run[0][1][0]
+                x_at += fm.horizontalAdvance(
+                    run[0][1][2][:len(run[0][1][2]) - len(run[0][1][2].lstrip())])
+                break
+        if x_at is not None and row:
+            got, _small = v.ruby_rows(ln, [row], fm)
+            if got and got[0]:
+                w = fm.horizontalAdvance(txt)
+                marks = [(cx - x_at, read, ms, me) for cx, read, ms, me in got[0]
+                         if x_at - 0.5 <= cx <= x_at + w + 0.5]
+                if marks:
+                    ruby = got
+                    rufont, rufm = self.face_pair(px * 0.34)
+        rrow, rfont, rfm = [], None, None
+        if v.roman == "under" and ln.get("pieces_roman"):
+            rfont, rfm = self.face_pair(px * 0.45)
+            rflat = v.wrap_pieces(v.roman_pieces(ln), rfm, width * 8, "left")
+            picked = [f for f in (rflat[0] if rflat else [])
+                      if f[3] is not None and s <= f[3] < e and f[2].strip()]
+            if picked:
+                x0r = picked[0][0]
+                rrow = [(x - x0r, w_, t, fs, fe) for x, w_, t, fs, fe in picked]
+                last = rrow[-1]
+                rrow[-1] = (last[0], rfm.horizontalAdvance(last[2].rstrip()),
+                            last[2].rstrip(), last[3], last[4])
+        out = (marks, ruby, rufont, rufm, rrow, rfont, rfm)
+        if len(kept) > 64:
+            kept.clear()
+        kept[key] = (ln, out)
+        return out
+
     def show_word(self, p, ln: dict, word, x0: float, width: float, mid: float,
                   px: float, pos: float, alpha: float):
-        """One word, centred on `mid`. Returns the box it took."""
+        """One word, centred on `mid`, with its readings over it and its
+        romanisation under it. Returns (left, width, height, drop below the
+        word's box that the romanisation took)."""
         font, fm = self.face_pair(px)
         p.setFont(font)
         txt, s, e = word
         w = fm.horizontalAdvance(txt)
-        sung = self.v.sung_colour(ln)
-        base = self.v.base_colour(ln)
+        v = self.v
+        sung = v.sung_colour(ln)
+        base = v.base_colour(ln)
         clear = QColor(sung.red(), sung.green(), sung.blue(), 0)
         ox = x0 + (width - w) / 2
-        self.draw_row(p, [(0.0, w, txt, s, e)], ox, mid + fm.ascent() / 2, fm,
-                      pos, 1.0, alpha, sung, base, clear)
-        return ox, w, fm.height()
+        row = [(0.0, w, txt, s, e)]
+        ry = mid + fm.ascent() / 2
+        lifts = self.line_lifts([row], fm, pos, 1.0)[0]
+        self.draw_row(p, row, ox, ry, fm, pos, 1.0, alpha, sung, base, clear,
+                      lifts, ln)
+        marks, ruby, rufont, rufm, rrow, rfont, rfm = self.word_extras(
+            ln, word, fm, width)
+        if marks:
+            self._reads(p, marks, ruby, row, lifts, ox, ry, fm, rufont, rufm,
+                        v.ruby_h(rufm), pos, 1.0, alpha, sung, base, clear)
+        below = 0.0
+        if rrow:
+            rw = rrow[-1][0] + rrow[-1][1]
+            top = mid + fm.height() * 0.5
+            p.setFont(rfont)
+            self.draw_row(p, rrow, x0 + (width - rw) / 2, top + rfm.ascent(),
+                          rfm, pos, 1.0, alpha, sung, base, clear, None, ln)
+            p.setFont(font)
+            below = rfm.height() * 1.1
+        return ox, w, fm.height(), below
 
     def paint(self, p, x0: float, width: float, H: int) -> None:
         v = self.v
@@ -4246,13 +5012,12 @@ class Word(Pinned):
         if not timed:
             p.setFont(line_font)
             rows = self.rows_of(ln, fm_line, width)
-            h = len(rows) * fm_line.height() * 1.06
+            h = self.block_h(ln, rows, fm_line, width)
             self.draw_block(p, ln, rows, fm_line, x0, width, H * 0.46 - h / 2,
                             pos, 1.0, 0.34)
             self.mark(cur, H * 0.46 - h / 2, h, x0, width)
-            if self.credits_due(pos):
-                self.credits_block(p, x0, width, H * 0.46 + h / 2
-                                   + fm_line.height() * 0.35, H)
+            self.credits_here(p, x0, width, H * 0.46 + h / 2
+                              + fm_line.height() * 0.35, H, pos)
             return
 
         subs = []
@@ -4270,22 +5035,27 @@ class Word(Pinned):
             big, of = timed[0], cur
 
         mid = H * 0.46 if not subs else H * 0.42
-        ox, w, h = self.show_word(p, v.lines[of], big, x0, width, mid,
-                                  v.lyric_px() * 2.6, pos, 0.34)
+        ox, w, h, below = self.show_word(p, v.lines[of], big, x0, width, mid,
+                                         v.lyric_px() * 2.6, pos, 0.34)
         self.mark(of, mid - h / 2, h, ox, w)
         sub_px = v.lyric_px() * 1.15
         sub_h = self.face_pair(sub_px)[1].height()
-        y = mid + h * 0.55
+        y = mid + h * 0.55 + below
         for j, word in subs:
-            ox, w, _h = self.show_word(p, v.lines[j], word, x0, width,
-                                       y + sub_h / 2, sub_px, pos, 0.30)
+            ox, w, _h, below = self.show_word(p, v.lines[j], word, x0, width,
+                                              y + sub_h / 2, sub_px, pos, 0.30)
             self.mark(j, y, sub_h, ox, w)
-            y += sub_h * 1.15
-        if self.credits_due(pos):
-            self.credits_block(p, x0, width, y + sub_h * 0.35, H)
+            y += sub_h * 1.15 + below
+        self.credits_here(p, x0, width, y + sub_h * 0.35, H, pos)
 
 
 class Cards(Pinned):
+    def rest(self) -> None:
+        super().rest()
+        if getattr(self, "_still", None) is not None:
+            self._still.clear()
+            self._still_bytes = 0
+
     """A card per line for the whole song, scrolling like the stack; ad-libs
     inset smaller, the credit at the foot of the column."""
 
@@ -4315,16 +5085,33 @@ class Cards(Pinned):
         font, fm = self.face_pair(v.lyric_px())
         small, fm_sm = self.face_pair(v.lyric_px() * 0.66)
         pad = fm.height() * 0.55
-        gap = fm.height() * 0.5
+        gap = fm.height() * 0.5 * float(getattr(v, "line_spacing", 1.0) or 1.0)
 
         top = v.anchor()
         y = top - v.scroll
         still = not v.synced
+        # Nearby lines shown: cards counted (ad-libs ride with their line)
+        # from the one the column is on, the stack's hard edge (focus_trim);
+        # all of them while the column is browsed.
+        band = int(getattr(v, "focus", 0) or 0)
+        here = v.focus_idx if (band and v.synced and live
+                               and getattr(v, "browse", 0.0) < 0.5) else None
+        if here is not None and not 0 <= here < len(v.lines):
+            here = None
+        rank, r_ = [], -1
+        if here is not None:
+            for ln_ in v.lines:
+                if not (ln_.get("background") or ln_.get("credits")):
+                    r_ += 1
+                rank.append(max(0, r_))
+        flying = float(getattr(v, "float_up", 0.0) or 0.0) > 0
         for i, ln in enumerate(v.lines):
             if ln.get("credits"):
-                if -fm.height() * 8 < y < H + gap:
-                    self.credits_block(p, x0, width, y)
-                y += v.layout_line(i, width)[2] + gap
+                _r, cfm, ch = v.layout_line(i, width)[:3]
+                at = self.pin_credits(y, ch, cfm, H)
+                if -fm.height() * 8 < at < H + gap:
+                    self.credits_block(p, x0, width, at)
+                y += ch + gap
                 continue
             if not self.singable(i):
                 continue
@@ -4333,11 +5120,18 @@ class Cards(Pinned):
             inset = width * self.INSET if bg else 0.0
             cx, cw = x0 + inset, width - inset * 2
             rows = self.rows(i, f, cw - pad * 2)
-            h = len(rows) * f.height() * 1.06 + pad * 2
+            h = self.block_h(ln, rows, f, cw - pad * 2) + pad * 2
             room = v.gap_open(i, pos) if ln.get("dots") else 1.0
             h *= room
             act = self.act_of(i, live)
-            if room > 0.0 and -h - gap < y < H + gap:
+            hush = 1.0
+            if here is not None:
+                far = abs(rank[i] - rank[here])
+                if far > band + 1:
+                    hush = 0.0
+                elif far == band + 1:
+                    hush, act = 0.35, 0.0
+            if room > 0.0 and hush > 0.0 and -h - gap < y < H + gap:
                 p.setFont(small if bg else font)
                 dist = v.vfade(y + h / 2)
                 lit = 1.0 if still else act
@@ -4349,11 +5143,16 @@ class Cards(Pinned):
                     p.save()
                     p.setPen(Qt.PenStyle.NoPen)
                     p.setBrush(QColor(255, 255, 255,
-                                      int((14 + 16 * lit) * dist)))
+                                      int((14 + 16 * lit) * dist * hush)))
                     p.drawRoundedRect(QRectF(cx, y, cw, h), pad * 0.7, pad * 0.7)
                     p.restore()
-                    alpha = (0.82 if still else 0.34) * fade
-                    if not (act == 0 and self.STILL_CACHE and self.still_card(
+                    alpha = (0.82 if still else 0.34) * fade * hush
+                    # The kept picture is the words alone, unflown.
+                    ex = self.extras(ln, rows, f, cw - pad * 2)
+                    kept = not (ex[0] or ex[3]) and not (
+                        flying and ln.get("start") is not None
+                        and pos >= ln["start"])
+                    if not (act == 0 and kept and self.STILL_CACHE and self.still_card(
                             p, i, ln, rows, f, cx + pad, cw - pad * 2,
                             y + pad, alpha)):
                         self.draw_block(p, ln, rows, f, cx + pad, cw - pad * 2,
@@ -4639,6 +5438,7 @@ class Spicy(Renderer):
 
     name = "Spicy Lyrics"
     scrolls = False
+    hunts = True
 
     def rest_top(self, i: int) -> float | None:
         offs = getattr(self, "_offs", None)
@@ -4769,8 +5569,34 @@ class Spicy(Renderer):
                             and e - s >= self.LETTER_MIN and not _rtl(core)):
                         letters = self._letters(core, fm, font)
                     out.append(_Frag(r_i, x, w, core, s, e, origin, letters))
+        if hit is not None:
+            self._carry_frags(hit[1], out)
         self._frags[i] = (rows, out)
         return out
+
+    @staticmethod
+    def _carry_frags(old, new) -> None:
+        """The springs of a line's words onto its rebuilt fragments, where the
+        words are the same ones: another source's times for the same sync, or
+        the same words laid out again. The words being sung carry on rather
+        than rise again from their first frame."""
+        if len(old) != len(new) or any(a.core != b.core for a, b in zip(old, new)):
+            return
+        for a, b in zip(old, new):
+            b.sc, b.y, b.g, b.op, b.rest = a.sc, a.y, a.g, a.op, a.rest
+            if a.letters and b.letters and len(a.letters) == len(b.letters):
+                for la, lb in zip(a.letters, b.letters):
+                    lb[3:] = la[3:]
+
+    def remap_lines(self, pairs: dict, n: int) -> None:
+        """Per-line state onto a retimed document's indices (LyricsView.
+        carry_lines): a gap marker that came or went with the new times
+        would otherwise hand every later line its neighbour's."""
+        for name in ("op", "dotline", "hover", "_frags"):
+            got = getattr(self, name)
+            setattr(self, name, {pairs[i]: x for i, x in got.items() if i in pairs})
+        if self.last_line is not None:
+            self.last_line = pairs.get(self.last_line)
 
     def _letters(self, core: str, fm, font):
         offs = self.shaped_offsets(core, font, fm)
@@ -5003,7 +5829,7 @@ class Spicy(Renderer):
     def aim_line(self, pos: float):
         """The line to scroll to: the stack's, not Spicy's. See the class
         docstring. LyricsView.tick asks the same question the same way."""
-        import spicy_lyrics as SL
+        import lyric_doc as SL
         v = self.v
         if not v.lines:
             return None
@@ -5076,7 +5902,8 @@ class Spicy(Renderer):
 
     def animating(self) -> bool:
         now = self.now()
-        if self.scroll_tw is not None or self.wheel_to is not None:
+        if (self.scroll_tw is not None or self.wheel_to is not None
+                or self.hunt_moving()):
             return True
         if any(t.moving(now) for t in self.op.values()):
             return True
@@ -5292,7 +6119,11 @@ class Spicy(Renderer):
             offs.append(off)
             off += h + g
         self._bounds = (H / 2 - off, H / 2)
-        geom = (int(width), int(H))
+        # Current line position, Text size and Line spacing are part of where
+        # the line goes: a change re-aims at once, as a resize does, not at
+        # the next line.
+        geom = (int(width), int(H), self.knob("focus_height", 0.40),
+                round(px, 2), ls)
         if geom != getattr(self, "_geom", geom) and self.last_line is not None \
                 and self.last_line < n:
             self.hide_blur, self.last_user = False, -1e9
@@ -5313,7 +6144,10 @@ class Spicy(Renderer):
             self.sy = H * 0.4
         v.focus_idx = focal if focal is not None else -1
         v.content_h = 0.0
-        base = self.sy
+        # Lost scrolling: the column looks away and back (Renderer.hunt_shift).
+        hunt = self.hunt_shift(H * self.knob("focus_height", 0.40) - self.sy,
+                               -H * 0.25, max(H * 0.25, off - H * 0.30), H)
+        base = self.sy - hunt
 
         rank, r_ = [], -1
         for ln in lines:
@@ -5327,6 +6161,9 @@ class Spicy(Renderer):
         mouse = getattr(v, "mouse_pos", None)
         rects = []
         self._offs = list(offs)
+        trolled = self._trolled()
+        clouds = self.knob("clouds", 0.0) > 0
+        deferred = []
         for i, ln in enumerate(lines):
             top = base + offs[i]
             h = hs[i]
@@ -5335,6 +6172,17 @@ class Spicy(Renderer):
                 a_, gs = shows[i]
                 self._dot_line(p, i, ln, frags[i], x0, width, top, a_, gs)
                 continue
+            if trolled and not ln.get("credits"):
+                dist = abs(rank[i] - rank[here]) if here is not None else 0
+                args = (p, i, ln, lays[i], x0, width, top, pos, states[i],
+                        dist, H)
+                if clouds and states[i] == "A":
+                    deferred.append(args)       # the sung line over the rest
+                else:
+                    self._troll_line(*args)
+                continue
+            if ln.get("credits"):
+                top = self.pin_credits(top, h, lays[i][1], H)
             if top > H + 40 or top + h < -40:
                 if i in self.op and states[i] is not None:
                     st = states[i]
@@ -5380,11 +6228,15 @@ class Spicy(Renderer):
                                   pos, opac)
             else:
                 k = _blur(self.v)
+                if hunt:            # hunting reads every line, as the stack does
+                    k *= 1.0 - getattr(v, "browse", 0.0)
                 blur = min(self.BLUR_STEP * dist, self.BLUR_MAX) * k
                 if hov or self.hide_blur:
                     blur = 0.0
                 self._shadow_line(p, i, ln, lays[i], frags[i], x0, width, top,
                                   st, blur, opac)
+        for args in deferred:
+            self._troll_line(*args)
         v.line_rects = rects
 
     def _static(self, p, x0: float, width: float, H: int) -> None:
@@ -5398,6 +6250,8 @@ class Spicy(Renderer):
             rows, fm, h = lay[0], lay[1], lay[2]
             y = top0 + off
             rects.append((i, v.anchor() + off, h, x0, x0 + width))
+            if ln.get("credits"):
+                y = self.pin_credits(y, h, fm, H)
             if -40 < y + h and y < H + 40:
                 if ln.get("credits"):
                     self._paint_credits(p, rows, fm, x0, y, width,
@@ -5533,6 +6387,52 @@ class Spicy(Renderer):
     def knob(self, name: str, default):
         return getattr(self.v, name, default)
 
+    # ------------------------------------------------- the stack's trolls
+    # No gravity and Clouds are the stack's own painters run on Spicy's
+    # layout: a lay's rows are the stack's (x, w, text, start, end) rows, so
+    # all they need is Spicy's faces (`fonts`).
+    cloud_pixmap = Flow.cloud_pixmap
+    cloud_of = Flow.cloud_of
+    _paint_cloud = Flow._paint_cloud
+    _paint_loose = Flow._paint_loose
+
+    def _trolled(self) -> bool:
+        return self.knob("clouds", 0.0) > 0 or self.knob("zero_g", 0.0) > 0
+
+    def _troll_line(self, p, i, ln, lay, x0, width, top, pos, st, dist,
+                    H) -> None:
+        """Line `i` under No gravity or Clouds, in Spicy's own faces; sung and
+        past words in the sung colour, as Spicy shows them."""
+        rows, fm = lay[0], lay[1]
+        if not rows or lay[5] is None:
+            return
+        clouds = self.knob("clouds", 0.0) > 0
+        if clouds and dist > 3:
+            return
+        if not clouds and (top > 2 * H or top + lay[2] < -H):
+            return
+        act = 1.0 if st in ("A", "S") else 0.0
+        alpha = 1.0 if st == "A" else (self.NOT_SUNG_OP if st == "N"
+                                       else self.SUNG_OP)
+        ox = x0 + lay[8]
+        fonts = (lay[5], lay[6])
+        p.save()
+        if clouds:
+            self._paint_cloud(p, i, ln, rows, fm, ox, top, pos, act, alpha,
+                              dist, x0, width, lay[3], lay[4], (), None,
+                              fonts=fonts)
+        else:
+            self._paint_loose(p, i, ln, rows, fm, ox, top, pos, act, alpha,
+                              lay[3], lay[4], (), None, fonts=fonts)
+        p.restore()
+
+    def _spin_of(self, fr, pos: float) -> float:
+        """Word spin: degrees the piece being sung has turned, else 0."""
+        k = self.knob("spin", 0.0)
+        if k <= 0 or fr.s is None or fr.e is None or not fr.s <= pos < fr.e:
+            return 0.0
+        return 360.0 * k * (pos - fr.s) / max(1e-6, fr.e - fr.s)
+
     def _gate(self, fr) -> float:
         """Pop only past: a syllable shorter than the bar does not swell."""
         bar = self.knob("pop_min", 0.0)
@@ -5603,7 +6503,7 @@ class Spicy(Renderer):
 
     def _halo(self, txt: str, font, step: int):
         """The glyphs as a text-shadow of radius step/2, cached."""
-        key = (txt, font.key(), step)
+        key = (txt, font_key(font), step)
         hit = self._halos.get(key)
         if hit is not None:
             return hit
@@ -5630,9 +6530,10 @@ class Spicy(Renderer):
 
     def _glow(self, p, txt: str, font, fm, at: QPointF, radius: float,
               alpha: float, scale: float, lift: float, ox: float,
-              cy: float, lit=None) -> None:
+              cy: float, lit=None, ln=None) -> None:
         """A text-shadow (0 0 radius, white at alpha), blended between the two
-        nearest half-pixel radii; `lit` (lit x, dark x) keeps it to the sung part."""
+        nearest half-pixel radii; `lit` (lit x, dark x) keeps it to the sung part.
+        `ln`: the line, for the Glow colour setting (white stays Spicy's own)."""
         alpha = min(1.0, alpha) * self.knob("glow_scale", 1.0)
         if alpha <= 0.004:
             return
@@ -5649,6 +6550,8 @@ class Spicy(Renderer):
             if share <= 0.01:
                 continue
             pm, pad = self._halo(txt, font, step)
+            if ln is not None:
+                pm = self._glow_in(pm, ln)      # kept against the halo (_tinted)
             if lit is not None:
                 pm = self._lit_part(pm, at.x() - pad, *lit)
             left = alpha
@@ -5762,6 +6665,12 @@ class Spicy(Renderer):
                     continue
                 p.save()
                 self._flown(p, fl, bx + fr.w / 2, cy)
+            turn = self._spin_of(fr, pos)
+            if turn:
+                p.save()
+                p.translate(bx + fr.w / 2, cy)
+                p.rotate(turn)
+                p.translate(-(bx + fr.w / 2), -cy)
             scale, yoff = self._look(fr)
             lift = -yoff * em
             orx = bx + fr.w * fr.origin
@@ -5770,14 +6679,14 @@ class Spicy(Renderer):
                 lit = self._lit_span(fr, bx, pos, rtl)
                 if every > 0 and fr.s is not None and pos >= fr.s:
                     self._glow(p, fr.core, font, fm, QPointF(bx, base), 6.0,
-                               0.25 * every, scale, lift, orx, cy, lit)
+                               0.25 * every, scale, lift, orx, cy, lit, ln)
                 if held > 0.004:
                     self._glow(p, fr.core, font, fm, QPointF(bx, base), 6.0,
                                0.35 * long_glow * held ** 0.7, scale, lift,
-                               orx, cy, lit)
+                               orx, cy, lit, ln)
             if fr.letters:
                 self._active_letters(p, fr, font, fm, bx, base, scale, lift,
-                                     orx, cy, pos, em, a1, a2, sung)
+                                     orx, cy, pos, em, a1, a2, sung, ln)
             else:
                 st = self.state(pos, fr.s, fr.e)
                 gp = (-20 + 120 * self.progress(pos, fr.s, fr.e) if st == "A"
@@ -5787,7 +6696,9 @@ class Spicy(Renderer):
                 self._put(p, at, fr.core, fm, scale, lift, orx, cy,
                           self._fill(bx, fr.w, gp, a1, a2, rtl, sung).brush())
                 self._glow(p, fr.core, font, fm, at, 4 + 2 * g, g * 0.35,
-                           scale, lift, orx, cy)
+                           scale, lift, orx, cy, ln=ln)
+            if turn:
+                p.restore()
             if fl is not None:
                 p.restore()
         fill = lambda x, w, gp, d=rtl: self._fill(x, w, gp, a1, a2, d, sung)
@@ -5796,7 +6707,7 @@ class Spicy(Renderer):
         p.restore()
 
     def _active_letters(self, p, fr, font, fm, bx, base, gscale, glift, gox,
-                        gcy, pos, em, a1, a2, sung=None) -> None:
+                        gcy, pos, em, a1, a2, sung=None, ln=None) -> None:
         """A letter group: the group's transform, then each letter's own."""
         s, e = fr.s, fr.e - self.LETTER_TRIM
         n = len(fr.letters)
@@ -5830,7 +6741,7 @@ class Spicy(Renderer):
             self._put(p, at, ch, fm, lsc, lift, cx, gcy,
                       self._fill(x, lw, gp, a1, a2, False, sung).brush())
             self._glow(p, ch, font, fm, at, 4 + 12 * lg,
-                       lg * self.LETTER_GLOW_OP, lsc, lift, cx, gcy)
+                       lg * self.LETTER_GLOW_OP, lsc, lift, cx, gcy, ln=ln)
         p.restore()
 
     def _shadow_line(self, p, i, ln, lay, frags, x0, width, top, st, blur,
@@ -5893,6 +6804,12 @@ class Spicy(Renderer):
         p.restore()
 
     PIX_BUDGET = 96 << 20
+
+    def rest(self) -> None:
+        super().rest()
+        self._pix.clear()
+        self._pix_bytes = 0
+        self._halos.clear()
 
     def _keep_pix(self, sig, lvl, pm: QPixmap, pad: int) -> None:
         """Keep a drawn line within a count and a byte budget, dropping the
@@ -6275,8 +7192,7 @@ class PluginScene(Pinned):
         self._fading = False
         if k < 0 or pos >= pages[k]["to"]:
             self._shown = None
-            if self.credits_due(pos):
-                self.credits_block(p, x0, width, H * 0.40, H)
+            self.credits_here(p, x0, width, H * 0.40, H, pos)
             return
         page = pages[k]
         now = mono()

@@ -57,3 +57,7 @@ Docstrings shortened in `editor/glass.py` on 2026-10-25. The full text of each i
 > the player draws its own: a tab per section down the left, a row per
 > setting, and the control for each one right there -- nothing to OK. A
 > change is kept the moment it is made and put on screen with it.
+
+## 2026-12-13: Wrap keeps its heightForWidth until invalidate
+
+Qt asked the same width several times in one layout pass, and each answer was a full packing (`_place`). Answers are now kept per width in `_hfw` and dropped in `invalidate()`, which Qt calls on any change to an item's size, visibility or the margins. One label text change went from 12 packings to about 6. Backup: `glass.py.before-1213relayout`. This is shared code, so it must go to Windows.
