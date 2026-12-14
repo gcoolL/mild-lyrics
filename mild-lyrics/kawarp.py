@@ -24,11 +24,13 @@ SCALE = 1.0
 RANGES = {"passes": (0, 40), "warp": (0.0, 1.0), "saturation": (0.0, 3.0), "scale": (0.5, 4.0)}
 
 
-def look(passes=BLUR_PASSES, warp=WARP, saturation=SATURATION, scale=SCALE) -> tuple:
-    """(passes, warp, saturation, scale) clamped to RANGES; what a frame is built with."""
+def look(passes=BLUR_PASSES, warp=WARP, saturation=SATURATION, scale=SCALE,
+         vignette=True) -> tuple:
+    """(passes, warp, saturation, scale) clamped to RANGES, and whether the corners are
+    darkened; what a frame is built with."""
     c = lambda k, x: min(RANGES[k][1], max(RANGES[k][0], x))   # noqa: E731
     return (int(c("passes", round(passes))), float(c("warp", warp)),
-            float(c("saturation", saturation)), float(c("scale", scale)))
+            float(c("saturation", saturation)), float(c("scale", scale)), bool(vignette))
 
 
 @lru_cache(maxsize=1)
@@ -138,7 +140,7 @@ def _warp(u, v, t: float):
 
 def render(tex, w: int, h: int, time: float, warp: float = WARP,
            saturation: float = SATURATION, scale: float = SCALE,
-           coarse: int = 32) -> QImage:
+           coarse: int = 32, vignette: bool = True) -> QImage:
     """One frame, w x h, at `time` (seconds at speed 1), stretched like Kawarp.
     The noise is worked out `coarse` points across and grown (0: every pixel)."""
     import numpy as np
@@ -169,8 +171,9 @@ def render(tex, w: int, h: int, time: float, warp: float = WARP,
     top = tex[y0, x0] * (1.0 - fx) + tex[y0, x1] * fx
     bot = tex[y1, x0] * (1.0 - fx) + tex[y1, x1] * fx
     c = top * (1.0 - fy) + bot * fy
-    ou, ov = np.meshgrid(u - 0.5, v - 0.5)
-    c = c * (1.0 - (ou * ou + ov * ov) * 0.3)[..., None]
+    if vignette:
+        ou, ov = np.meshgrid(u - 0.5, v - 0.5)
+        c = c * (1.0 - (ou * ou + ov * ov) * 0.3)[..., None]
     grey = (c @ np.array([0.299, 0.587, 0.114]))[..., None]
     c = grey + (c - grey) * saturation
     px8 = np.ascontiguousarray((np.clip(c, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8))
@@ -189,10 +192,11 @@ class Warper:
         self._thread = None
 
     def _frame(self, cover: QImage, size: tuple, lk: tuple, time: float) -> QImage:
-        passes, warp, saturation, scale = lk
+        passes, warp, saturation, scale, vignette = lk
         if self._tex is None or self._tex[0] is not cover or self._tex[1] != passes:
             self._tex = (cover, passes, prepare(cover, passes))
-        small = render(self._tex[2], *grid(*size), time, warp, saturation, scale)
+        small = render(self._tex[2], *grid(*size), time, warp, saturation, scale,
+                       vignette=vignette)
         return small.scaled(*size, Qt.AspectRatioMode.IgnoreAspectRatio,
                             Qt.TransformationMode.SmoothTransformation)
 
