@@ -505,7 +505,7 @@ class Run:
         p.drawRoundedRect(lane.adjusted(-14 * u, -26 * u, 14 * u, 10 * u), 14 * u, 14 * u)
         f = QFont(self.v.family)
         f.setPixelSize(int(13 * u))
-        f.setWeight(QFont.Weight.DemiBold)
+        self.v._weigh(f, QFont.Weight.DemiBold)
         p.setFont(f)
         if s is None:
             p.setPen(QColor(255, 255, 255, 150))

@@ -1014,6 +1014,11 @@ class SpicyError(Exception):
                      or self.code == "rate_limited"))
 
     @property
+    def limited(self) -> bool:
+        """Whether this is the request limit, which clears after `after` seconds."""
+        return self.code == "rate_limited" or (self.status == 429 and self.code != "blocked")
+
+    @property
     def key_fault(self) -> bool:
         """Whether this is the key's fault, and so will not fix itself.
 
@@ -1203,6 +1208,44 @@ def _spicy_refused(status: int, body: dict, after: float) -> SpicyError:
                       after=after)
 
 
+_CF_PAGE = re.compile(r"just a moment|attention required|cf-chl|you have been blocked"
+                      r"|error code: 10(?!15)\d\d", re.I)           # 1015 is a rate limit
+
+
+def _cloudflare_blocked(status: int, headers, raw: bytes) -> bool:
+    """Whether Cloudflare stopped this request as a bot's, with a page of its own in place
+    of the service's answer."""
+    if headers is not None and headers.get("cf-mitigated"):
+        return True
+    text = raw[:20000].decode("utf-8", "replace").lstrip()
+    return status in (403, 429, 503) and not text.startswith("{") and bool(_CF_PAGE.search(text))
+
+
+def spicy_why(exc: SpicyError) -> str:
+    """Why Spicy gave no answer, short enough for the debug overlay's row: a block is told
+    apart from a limit, an outage and no connection."""
+    http = f"HTTP {exc.status}" if exc.status else ""
+    more = " ".join(x for x in (http, exc.code if exc.code != "relay_refused" else "") if x)
+    wait = f", {exc.after:.0f}s left" if exc.after else ""
+    if exc.code == "blocked":
+        return f"BLOCKED as a bot by Cloudflare ({http})"
+    if exc.code == "relay_redecide":
+        return f"BLOCKED: relay turned its own pass down ({http})"
+    if exc.code == "relay_work":
+        return f"bot check not passed: {exc}"
+    if exc.code == "reserved":
+        return "held back for the song on screen"
+    if exc.limited:
+        return f"rate limited{wait}"
+    if exc.status in (401, 403):
+        return f"BLOCKED by Spicy Lyrics ({more})"
+    if exc.status >= 500:
+        return f"Spicy Lyrics' server failed ({more})"
+    if not exc.status:
+        return f"unreachable: {exc}"
+    return f"refused ({more})"
+
+
 def _head_num(headers, name: str):
     """One header as a number, or None where it was not sent or not one."""
     try:
@@ -1278,6 +1321,9 @@ def _spicy_open(req: urllib.request.Request, base: str, timeout: float) -> dict:
         except Exception:                                # noqa: BLE001
             raw = b""
         _spicy_budget(exc.headers)
+        if _cloudflare_blocked(exc.code, exc.headers, raw):
+            raise SpicyError("blocked as a bot by Cloudflare", code="blocked", status=exc.code,
+                             after=_spicy_after(exc.headers)) from None
         body = _spicy_envelope(raw, exc.code) if raw else {}
         wait = _spicy_after(exc.headers)
         bad = _spicy_refused(exc.code, body, wait)
@@ -1379,6 +1425,8 @@ def _spicy_relay_decide(item: dict, timeout: float) -> tuple[int, dict, float]:
             status, raw, wait = r.status, r.read(), 0.0
     except urllib.error.HTTPError as exc:
         status, raw, wait = exc.code, exc.read() or b"{}", _spicy_after(exc.headers)
+        if _cloudflare_blocked(status, exc.headers, raw):
+            return status, {"error": "blocked", "message": "blocked as a bot by Cloudflare"}, wait
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise SpicyError(f"could not reach the Spicy relay ({exc})") from None
     try:
@@ -1419,7 +1467,7 @@ def _spicy_relay_decided(timeout: float) -> dict:
             except SpicyError as bad:
                 raise _spicy_relay_stop(bad, 60.0) from None
             continue
-        if status == 429 and "altcha" in item and wait <= 30:
+        if status == 429 and "altcha" in item and wait <= 30 and got.get("error") != "blocked":
             time.sleep(wait)
             continue
         raise _spicy_relay_stop(SpicyError(str(got.get("message") or f"HTTP {status}"),
@@ -1563,7 +1611,7 @@ def spicy_search(title: str, artist: str = "", album: str = "", sec: float = 0.0
         if exc.temporary and exc.code != "reserved":
             if len(_found_failed) > 256:
                 _found_failed.clear()
-            _found_failed[key] = (time.monotonic() + max(exc.after, SPICY_FAIL_WAIT), exc)
+            _found_failed[key] = (time.monotonic() + _fail_wait(exc), exc)
         raise
     rows = [r for r in ((got.get("Body") or {}).get("results") or [])
             if isinstance(r, dict) and SPICY_ID.match(str(r.get("id") or ""))]
@@ -1571,6 +1619,57 @@ def spicy_search(title: str, artist: str = "", album: str = "", sec: float = 0.0
         _found.clear()
     _found[key] = rows
     return rows
+
+
+# A guest named in a title, as file tags and uploads write it: "(feat. X)", "[with X]", or a
+# bare "ft. X" up to the next bracket or dash, so a "(Remix)" after it stays in the title.
+_GUEST_TAG = re.compile(r"\s*[(\[]\s*(?:feat|ft|featuring|with)\b\.?\s*[^)\]]+[)\]]"
+                        r"|\s+(?:feat|ft|featuring)\b\.?\s+(?:(?!\s[-\u2013\u2014]\s)[^(\[])+(?=\s|$)", re.I)
+
+
+def _row_credits(row: dict) -> set[str]:
+    """Everyone a search result names, in its artists or its title."""
+    return {n for a in row.get("artists") or [] for n in _who(str(a))} | _featured(str(row.get("title") or ""))
+
+
+def _with_guests(rows: list, title: str, artist: str) -> list[dict]:
+    """The exact `rows` crediting the most of the guests `title` and `artist` name, [] where
+    none credits any: the solo version can run as long as the one with them (bad guy, 194.1
+    and 194.8 s), so the length alone does not tell them apart."""
+    guests = _guests(title, artist)
+    score = [(len(guests & _row_credits(r)), r) for r in rows if r.get("tier") == "exact"]
+    best = max((n for n, _r in score), default=0)
+    return [r for n, r in score if n == best] if best else []
+
+
+def _guest_moved(title: str, artist: str, sec: float, look_ahead: bool) -> list[dict]:
+    """The search's exact results for `title` with the guest named in it moved to the artists,
+    [] where it names none. "Artist, Guest" first: it finds the version with them where there is
+    one without too. Then the artist alone, as Spotify does not credit every guest. Only
+    releases that credit that guest or run as long, so a version without them (or another
+    song, "Dancing (With Myself)") is not taken for this one; crediting ones first."""
+    bare = " ".join(_GUEST_TAG.sub(" ", title or "").split())
+    if not bare or bare == " ".join((title or "").split()):
+        return []
+    tags = " ".join(m.group(0) for m in _GUEST_TAG.finditer(title))
+    guests = _featured(tags)
+    names = ", ".join((m.group(1) or m.group(2)).strip() for m in FEATURING.finditer(tags))
+
+    def credited(r: dict) -> bool:
+        return bool(guests & _row_credits(r))
+
+    def as_long(r: dict) -> bool:
+        long = float(r.get("duration") or 0)
+        return bool(sec and long and abs(long - float(sec)) <= SPICY_SAME_CUT)
+
+    lead = (artist or "").strip()
+    whole = lead if guests <= set(_who(lead)) else ", ".join(x for x in (lead, names) if x)
+    for who in dict.fromkeys((whole, lead)):
+        rows = [r for r in spicy_search(bare, who, "", sec, look_ahead)
+                if r.get("tier") == "exact" and (credited(r) or as_long(r))]
+        if rows:
+            return sorted(rows, key=lambda r: not credited(r))
+    return []
 
 
 def spicy_track_id(title: str, artist: str, album: str = "", sec: float = 0.0,
@@ -1581,10 +1680,20 @@ def spicy_track_id(title: str, artist: str, album: str = "", sec: float = 0.0,
     Asked without the album: an edition's name ("Hot Fuss (Deluxe Edition)") makes the
     search miss the song outright. The album is only sent where the name alone is
     ambiguous -- releases with the same title and artists (featured ones included) that
-    differ in length -- and only taken where that search names one of them exact."""
+    differ in length -- and only taken where that search names one of them exact.
+
+    A guest in the title can make the search miss too ("Stan ft. Dido" always does,
+    "(feat. X)" at times), so a miss is asked again with them as an artist. So is an answer
+    that does not credit them; it stands only where no version that does is found."""
     rows = spicy_search(title, artist, "", sec, look_ahead)
     if not rows or rows[0].get("tier") != "exact":
-        return ""
+        rows = _guest_moved(title, artist, sec, look_ahead)
+        if not rows:
+            return ""
+        rows = _with_guests(rows, title, artist) or rows
+    elif _guests(title, artist):
+        rows = (_with_guests(rows, title, artist)
+                or _with_guests(_guest_moved(title, artist, sec, look_ahead), title, artist) or rows)
     top = rows[0]
     if (album or "").strip() and _releases_differ(top, rows):
         try:
@@ -1759,6 +1868,13 @@ def spicy_held(track: str) -> dict | None:
 
 
 SPICY_FAIL_WAIT = 30.0
+
+
+def _fail_wait(exc: SpicyError) -> float:
+    """How long a failed ask is remembered: a rate limit only until its window resets."""
+    return max(exc.after, 1.0) if exc.limited else max(exc.after, SPICY_FAIL_WAIT)
+
+
 _spicy_failed: dict = {}
 _spicy_fresh: set = set()
 
@@ -1783,8 +1899,7 @@ def spicy_lyrics(track: str, refresh: bool = False, timeout: float = TIMEOUT):
         if exc.temporary and exc.code != "reserved":
             if len(_spicy_failed) > 256:
                 _spicy_failed.clear()
-            _spicy_failed[track] = (time.monotonic()
-                                    + max(exc.after, SPICY_FAIL_WAIT), exc)
+            _spicy_failed[track] = (time.monotonic() + _fail_wait(exc), exc)
             if asked:
                 held = spicy_held(track)
                 if held:

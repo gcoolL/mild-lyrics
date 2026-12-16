@@ -210,3 +210,38 @@ masters; `alimiter` (limit -0.5 dBFS, latency compensated) stops the overs
 (plain: 3-12k samples over full scale per minute; this: 0), costing 0.4-1 dB RMS
 on dense metal. Onset exact, length same. File `hrtf/kemar-crossfeed-48k.wav`
 (previous removed); backup `.before-1213spatial3`.
+
+## 2026-12-15: the clock waits for the sound
+
+The user: the editor's timeline "may jump sometimes, or it may sound off to the ear". Their follow.log, 186 starts: about 1 in 20 was 30+ ms ahead and took up to a second to settle. `_where()` said "sounding" as soon as samples were queued, not when the output took them, and the thread looks only every 20 ms.
+
+- `_await_sound()` at every open and resume, and when the queue ran dry: nothing is "on" until the output has taken something since (`taken0`). Until then the thread looks every `START_MS` 3 ms, for at most `START_FOR` 1 s.
+- The output takes whole blocks (1024 frames) and `_mark` steers to their mean, so the first mark takes half of the first block off (`_mark_heard`), never below the place the song was started at.
+
+Recorded on a virtual PipeWire output, clock against sound (song and click track, old | new): worst in the first second after a start 12.9 | 4.9 ms. With every CPU core busy, 0.1-0.4 s after 45 seeks: 18 of 33 clicks over 5 ms, worst 21 | none of 36, worst 2.6 ms. At 0.5x and 0.69x about the same as before: medians within 6 ms, single clicks 10-21 ms, which is the stretcher's own scatter. Shared with Windows, not measured there.
+
+## 2026-12-15: an output that dies is opened again
+
+The user's video of the editor (local file, 0.72x): after a click on the strip the button said playing and the clock stood still for 8.6 s. Pause and play did nothing; the next click brought it back. It was encoded with AMD's AMF, so not filmed on the Linux laptop (Intel); Windows is assumed, not confirmed, and the cause on that machine was not seen.
+
+How it can happen, from Qt 6.12.1's source (`qwindowsaudiosink.cpp`, `qaudio_platform_implementation_support_p.h`): an error on the sink's own thread drops its stream (`handleIOError`). The sink is then Stopped and its `bytesFree()` 0, so `_queued()` reads full and nothing is written again; `suspend()` and `resume()` do nothing without a stream. The writer only looked at `error()` in `_open`. Made to happen here (`sink.reset()` under the writer; the PipeWire node destroyed): the same freeze, the same cure.
+
+- `_stuck()` at every tick while playing: the sink stopped by itself, or took nothing of what is queued for `STALLED` 1.5 s, or a local file's decoder gave nothing for `UNDECODED` 5 s. `_revive()` then starts again from `place`, the last second marked. Tries in a row wait longer each time (a Bluetooth output slow to start is not closed over and over); counted afresh after `STUCK_OVER` 5 s of sound.
+- `_where()` gives `place` for a stopped sink: its queue reads full, which put the song back at the last seek.
+- A seek while paused no longer opens an output and suspends it at once: it is let go of, and opened on play. The strip's click is pause, seek and play within a few ms, so every click did start, suspend, resume. That this is what set it off is a guess.
+- Logged: `engine-stuck` (editor), `local-gap-stuck` (Mild Lyrics), with why, from where and the try. **Look for these in follow.log on Windows.**
+
+Measured on a virtual PipeWire output: click to sound, medians of 80, old 111 and 99 ms, new 121 and 91. Play after a seek made while paused: 24 ms before, 42-62 now. Never reproduced by clicking on Linux (about 300 rounds of quick clicks, null sink and laptop speakers). sing.py's own writer has no such check. Tests: `StuckTests`. Backup `.before-1215stuck`.
+
+## 2026-12-15: no output opens for a moment when a headset goes
+
+The user's follow.log, 18:09:22: a Bluetooth headset dropped out while a stream played. The journal has the node going to `error`, then `pw_stream_connect failed` from us. `_stuck` saw the stopped sink within a tick and `_revive` opened another at once, on the device that had just gone (`dev` names it until LocalPlayer's `_outputs_changed`, 60 ms later). One failed open was `_bad`, an error of the song; LocalPlayer then threw its link away (local_player.md, same date).
+
+- `_no_output()` instead of `_bad` wherever an open fails: the song keeps its place and its Playing state, tick tries again after 0.1 s, doubling to 1 s (`LOST_STEP`), and at once on `setDevice`. After `LOST_FOR` 10 s it is paused where it is; an output turning up later starts nothing. `_bad` is only for a song that does not decode.
+- While lost, a named device no longer in `audioOutputs()` gives way to the default one.
+- The drop to 48 kHz for an output that refuses the rate waits for the third failed try when that rate has opened before.
+- `no_output` says "lost", "back", "gave up": `local-no-output` (Mild Lyrics) and `engine-no-output` (editor) in follow.log.
+
+The enhancer's system-wide mode hit the same: its sink is restarted when the output changes or it is switched off. sing.py's writer had no check at all and got the same (`_reopen`); its clock stood still for good.
+
+Measured on a private PipeWire (own XDG_RUNTIME_DIR and D-Bus, null sinks "headset" and "speaker", WirePlumber with its hardware monitors off), the headset's node destroyed under a playing song: sound on the other output again after 0.06-0.14 s, from where it was heard. Gapless, enhancer, headphone sound, Sing, system-wide on/off/switch, no output for 4 s and for 16 s. Qt's own player always came through it. Not tried: a real Bluetooth dropout, Windows, macOS. Tests: tests/test_device_switch.py. Backups `.before-1215device`.

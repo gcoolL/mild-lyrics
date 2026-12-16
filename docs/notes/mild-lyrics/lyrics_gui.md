@@ -15544,3 +15544,60 @@ The three GitHub PRs were built on an older `main`, so the parts the user wanted
 **Animated covers (#11).** Frames are sorted by number (`frame_files`), because as text `f_1000` came before `f_101`. `best_variant` prefers avc1 over HEVC (Fedora's ffmpeg-free has no HEVC decoder). `whole_file` hands ffmpeg the single mp4 behind a byte-range playlist, which otherwise stopped after the first segment. `MOTION_SECS` is 35 → 60. `MOTION_MISS_SINCE` is bumped so old misses retry. **Not taken:** keeping an undecodable url as "found", because it would be retried on every play. Also not taken: streaming from disk at normal Memory use, so long covers are still thinned to `MOTION_BUDGET`. Note that at 60 s the thinning step roughly doubles against 35 s.
 
 **Music video (#12).** The new Settings ▸ Background ▸ **Video sharpness** (`mv_sharpness`: 640 / 720p / 1080p / match screen; default 640) replaces the PR's NVIDIA-only switch. `video_width()` gives 640 whenever Memory use is low or minimal. It is pushed to `MV.set_width` from apply_memory and from the music-video tick. A sharper video wall is drawn at scene_div 1. The crossfade compares window sizes, not pixmap sizes. Notes are in music_video.md.
+
+## 2026-12-15: Spotify over the bus, the clock keeps its own count
+
+Recorded: Spotify 1.3.12, native, MPRIS, into a virtual output, its answers at 50 Hz beside its sound. Its position is smooth to the millisecond, and right (-33..+38 ms of the sound at the laptop's speakers) after a seek. Otherwise:
+
+- **Pause.** What is queued plays on for 0.26-0.30 s. "Paused" is said 258 ms after the command, as the sound ends, and the sound goes on from there at the resume (-28..-52 ms, always).
+- **Resume.** Its position leaps 0.275-0.278 s further and stays there. The measured correction took the whole poll gap off that and capped it at 0.25, so each resume landed somewhere else: 149-464 ms ahead on one playback.
+- **Small leaps forward, no sound with them:** 0.10-0.25 s within a second of a song starting, 0.13 s when repeat was switched on.
+- **After a seek** it stands at the target for 0.11-0.15 s until the sound starts. `_tick` took that for a player that answers in steps, counted on, and was then pulled back.
+- It also stands still for most of a song's last second, the sound running.
+
+So, with the signals (`got["turned"]`, mpris_watch): `_at_rest` stops the words at "Paused" and the resume goes on from there; `_count` absorbs leaps under `LEAP` 0.4 s into the hold and follows anything else; standing at a target is `held` (`LANDS`), but not in the last 2 s. No pin is sent while the count stands. `unpause_mode` fixed is as it was, as are the debug port, SMTC, macOS and other MPRIS players.
+
+Also: `LyricsView.position(at)`, so both link messages date `pos` and `at` alike (it was the drawn frame's position with the present time); `held` in both; MPRIS `_grain` is None until learnt and is kept over a seek, where it read 0 and let any poll gap through as a leap.
+
+**A standstill is the sound starting over (`_stands`, later the same day).** In all 7 recordings, whenever Spotify says Playing and its position stands still for 0.02-0.18 s (a seek, a song opened, repeat switched off), it is right from there on (mostly within 40 ms). So any standstill is `held` and what was absorbed (`_bias`) is dropped, not only one at our own seek's target. Spotify is trusted to run evenly from its first answer; one that answers in steps shows itself at the first step (it has caught up with the time it stood) and is then not held until `EVEN` even answers. Not in a song's last 2 s. Replayed through the recordings, less the sound: repeat switched off -134..-181 ms before, +18..+25 now; a song opened up to +288 in its first seconds before, within 51 now, settled at +10..+35. The first song of all was ~0.15 s ahead for its first half second while evenness had to be seen first; now within 51 too.
+
+The standstill is missed by slow reads (1 in 9 at 60 ms, nearly always at 240), so `sample_every` is the frames' rate while an editor is connected (`LiveLink.timed`), in the tray and on battery too. `_maybe_announce` says the end of `held` at once; it came with the next message, up to 0.5 s late, and the editor stood still till then.
+
+`_count` takes a leap under 40 ms within 60 ms of the song starting over (`_over_at`) as the sound's: the first answer after a wrap can be ~20 ms early and is put right by the next, where false leaps come 0.1 s or more after it. Absorbed, it made one natural repeat 89 ms late instead of 67.
+
+Windows and macOS: their transports are unchanged from before 2026-12-15, and 2000 random sessions shaped like theirs (port, port without the engine, SMTC, stepped, own player) gave the same 2.9 million positions from the clock before and after. None of it run on Windows.
+
+**Not solved:** after a song repeats by itself Spotify's own position is 31-67 ms behind its sound (3 recordings), until the next seek. PipeWire knows better (the sound is 45-64 ms after the stream goes "running", 15 of 15 starts), but that needs a listener of its own. Where a move in Spotify's own window is under 0.4 s forward, it is not followed.
+
+## 2026-12-15: `Clock.kept_by`, one clock re-sends a stuck seek
+
+The editor's clock and this one both read Spotify, and both could send the click's seek again at a play. The editor's was a jump this clock never heard of: words 0.25 s late (editor/player.md, same date). A clock whose `kept_by(tid)` says yes leaves it to the other.
+
+`Clock.sought` is the other half: a seek the editor sent Spotify itself, over the port, taken as one of ours (`_moved_to`, split out of `seek`). With it, a paused reading still at the place before the seek (`_sought_from`) is waited out, as SEEK_FAR cannot tell one so short. follow.log: `clock-sought`.
+
+## 2026-12-15: installed fonts, and the romanisation's weight
+
+`resolve_font` takes an installed font from its own files before Qt's list (gpu_canvas.md, same date). `_font_later` looks through every installed file (`deep`) before it goes to the network; setting the font by hand does so at once.
+
+`roman_font`, `ruby_font`, `roman_ruby_font`, `credit_font` and the share card set their weight with `setWeight` alone, the lyric font on the wght axis too (`_weigh`). Where Qt knows only a file's default weight the romanisation came out Outfit Thin beside a bold lyric (72 px: ink 1533 against 6342). All use `_weigh` now; also `renderers._face`, the typing game and the pitch score.
+
+A downloaded font typed without its space ("GoogleSans") was lost at every restart: the loose match compared it with the name and its `ALIAS`. Fixed.
+
+Left as they are (user, 12-15): letters a font lacks (Outfit: ǐ ǒ ǔ ŏ ṣ ḥ ṃ) come from another font, one by one.
+
+`split_font`, `WEIGHTS` and `_font_key` moved to local_fonts.py. Tests: test_local_fonts.
+
+## 2026-12-15: the play button shows the press
+
+"Pausing is slow with Spotify": over the bus it plays on and says Paused 255-290 ms after the command (33 recorded pauses; its sound ends at about 280), and a Bluetooth headset adds its own. Mild Lyrics passes the press on in 1-2 ms, the same before and after that day's clock changes (timed against a stand-in player). Nothing showed in between, so the press looked lost.
+
+`player_do` holds the pressed state like shuffle and repeat do (`_ctl_held["play"]`, `CTL_HOLD`), and `shown_playing()` is what the buttons draw (lyrics page, Home's three bars, the desktop strip). The words still run on to where the sound stops, and everything that decides something goes by `song_playing()`, the truth. The 0.26 s itself is silenced since later the same day: mpris_hush.md.
+
+## 2026-12-15: `quiet()` on every transport
+
+Pauses Spotify and the followed player before Mild Lyrics plays itself: local_player.md, "two songs through each other".
+A plugin's player gets PlayPause (it has no Pause); Mild Connect's device is left out, it pauses itself.
+
+## 2026-12-16: no toast for QQ Music's HTTP 500
+
+It happens too often to be news (user). `TROUBLE_USUAL` holds the (source, reason) pairs `on_source_trouble` drops; QQ's other failures (timeouts, other codes) are still said, as is any other source failing in the same walk. The debug overlay and the editor's own lookup still show the 500.

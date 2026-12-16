@@ -7013,7 +7013,9 @@ class PluginScene(Pinned):
             else:
                 font = QFont(self.font(px))
             if weight:
-                font.setWeight(QFont.Weight(weight))
+                # on the wght axis too: the lyric font comes with its own weight set there
+                weigh = getattr(self.v, "_weigh", QFont.setWeight)
+                weigh(font, QFont.Weight(weight))
             got = self._pairs[key] = (font, QFontMetricsF(font))
         return got
 

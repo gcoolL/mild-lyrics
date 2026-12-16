@@ -170,3 +170,9 @@ Comments lifted out of `editor/start.py` on 2026-08-23, before the work that fol
 
 > The player first: it has the community document and its own
 > alignments, and neither is reachable any other way.
+
+## 2026-12-15: "Timing against" said Spotify on a local file
+
+`refresh_track` sets the combo with its signals blocked, and in the new look the buttons (`source_seg`) only heard of changes through that signal: they are told directly now. The import window is a second StartPage, which `_track_changed` never reached; it is `Editor._import_page` while open, and refreshed along with the start page.
+
+The same day, "Local file" read "ocal fil" in the import window. The card's `setMinimumWidth(720)` stood in place of what its rows need (771 with "nothing playing", more with a long name), so the row was squeezed. It is a strut in the card's layout now, the song's name (`_Name`) gives way with an ellipsis and a tooltip, and the window opens 900 wide with the card filling it: at 720 it was cut off at the right.

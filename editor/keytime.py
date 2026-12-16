@@ -11,8 +11,9 @@ from PyQt6.QtCore import QEvent, QObject
 from PyQt6.QtWidgets import QApplication
 
 # Below this a wait is noise (event clocks tick in whole ms, 15.6ms on
-# Windows); above it the tap is moved back.
-QUIET_MS = 20.0
+# Windows); above it the tap is moved back. On Linux waits were read right to
+# 3ms (measured on KWin, 2026-12-15).
+QUIET_MS = 5.0 if sys.platform.startswith("linux") else 20.0
 # Windows' event clock ticks every 15.6ms: half a tick is the honest middle.
 SLACK_MS = 8.0 if sys.platform == "win32" else 0.0
 CALIBRATE = 5               # presses seen before any correction

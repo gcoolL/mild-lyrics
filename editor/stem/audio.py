@@ -50,14 +50,18 @@ def read(path: str):
         return torch.from_numpy(data.T.copy()), int(sr)
     except Exception:
         pass
-    import tempfile
     import os
+    import tempfile
 
     import noconsole
-    tmp = os.path.join(tempfile.gettempdir(), f"sync-read-{os.getpid()}.wav")
+    # What soundfile cannot open (m4a, so every fetched YouTube song). Its own rate and both
+    # channels since 12-16: this was 16 kHz mono, and demucs separated that. Float, as AAC
+    # decodes past full scale and 16-bit would clip it.
+    fd, tmp = tempfile.mkstemp(prefix="sync-read-", suffix=".wav")
+    os.close(fd)
     try:
-        noconsole.run(["ffmpeg", "-v", "quiet", "-y", "-i", str(path),
-                       "-ac", "1", "-ar", str(RATE), tmp], check=True)
+        noconsole.run(["ffmpeg", "-nostdin", "-v", "quiet", "-y", "-i", str(path), "-vn",
+                       "-ac", "2", "-c:a", "pcm_f32le", tmp], check=True)
         import soundfile
         data, sr = soundfile.read(tmp, dtype="float32", always_2d=True)
         return torch.from_numpy(data.T.copy()), int(sr)

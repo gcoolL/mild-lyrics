@@ -31,3 +31,13 @@ Docstrings shortened in `editor/stem/separate.py` on 2026-10-25. The full text o
 > output. The arithmetic is apply_model's, operation for operation, so the
 > result is the same to the bit; see there for the weights. A bag of models
 > is combined the way apply_model combines it, again for the one row.
+
+## 2026-12-16: "Faster separation" (Spectrogram settings, `voc_quick`, off)
+
+Overlap 0.1 instead of 0.25: 43 windows instead of 51 for a 295 s song. 60 s of audio took
+55-59 s against 74-79 s (i7-1255U, CPU); the result differs by -18.5 dB, not judged by ear.
+The overlap goes to the child process before the editor's pid. A vocal already kept is used
+as it is, whichever setting made it.
+
+Tried for speed and no use: thread counts, need_weights=False attention (already off);
+onnxruntime ran the 16 GB machine out of memory. OpenVINO not tried.

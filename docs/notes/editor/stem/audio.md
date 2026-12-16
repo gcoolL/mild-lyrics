@@ -30,3 +30,14 @@ Docstrings shortened in `editor/stem/audio.py` on 2026-10-25. The full text of e
 > together, and none of that is information about where the words are; taking
 > each clip's own mean and spread out is what lets a bedroom recording and a
 > loudness-war master look the same to the model.
+
+## 2026-12-16: m4a files separated from a 16 kHz mono copy
+
+`read()` falls back to ffmpeg for what soundfile cannot open, m4a above all. It asked for
+16 kHz mono, right for the mel but handed to demucs too, so every vocal separated from an m4a
+was mono, empty above ~8 kHz and leaked more synth (reported: Feint - Fading Wind). Now the
+file's own rate, stereo, float. Vocals kept from before are not redone by themselves:
+"separate again" does it. `tests/test_stem_read.py`.
+
+Speed, same day, i7-1255U, 30 s of audio: 2 threads 69 s, 4 57 s, 6 49 s, 8-12 ~47 s;
+overlap 0.1 instead of 0.25 40 s but the result differs at -17 dB, so left alone.

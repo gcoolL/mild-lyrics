@@ -54,3 +54,9 @@ app" because Windows could not resolve that ID to an app.
   "<name>.lnk" the ID, or makes the shortcut if it is missing. Same for the editor. It needs pywin32.
   `IPersistFile.Load` must be given STGM_READWRITE, otherwise Save fails with Access Denied.
 - The icon comes from the shortcut (pythonw's icon today). The app has no icon file of its own.
+
+## 2026-12-15: off while the window is elsewhere
+
+`shown`, as in mpris_player.md: a queue left paused while the window follows another player is taken off the flyout.
+Starting it pauses Spotify and the followed player through `try_pause_async` (`SmtcTransport.quiet`). Neither has been
+tried on Windows; both are covered by fakes in tests/test_two_players.py.

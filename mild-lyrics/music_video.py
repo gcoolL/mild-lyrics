@@ -31,7 +31,7 @@ WIDE = 640                 # frames and song files are kept this wide at most: s
 NVIDIA = sys.platform.startswith("linux") and os.path.exists("/proc/driver/nvidia/version")
 KEEP_FOR = 7 * 86400       # which video a song has, kept this long
 KEEP_NONE = 86400          # ...and that it has none: a wrong "none" heals in a day
-PICK_V = 13                # picks made by an older pick() are asked again (v1 took fan lyric videos,
+PICK_V = 14                # picks made by an older pick() are asked again (v1 took fan lyric videos,
                            # v2 a still cover with audio under it: Take Me To The Beach; v3 kept a
                            # failed check as "no video" for a week: The Search; v5 took a channel
                            # only named like the artist: "NFRealMuic" for Mansion; v6 passed over
@@ -41,7 +41,8 @@ PICK_V = 13                # picks made by an older pick() are asked again (v1 t
                            # under a title card: "Minecraft Volume Alpha - 11 - Mice on Venus";
                            # v10 passed over a verified channel without the ♪ badge: femtanyl;
                            # v11 a still cover whose third preview was mid-fade: Solar Eclipses;
-                           # v12 a slideshow of a few stills, each preview a new one: NI4NI)
+                           # v12 a slideshow of a few stills, each preview a new one: NI4NI;
+                           # v13 a verified animation channel's Minecraft "Music Video": Fly Away)
 STILL_SHARE = 0.6          # this share of a video's storyboard frames looking alike: a still picture, not a video
 STILL_OFF = 8.0            # ...where alike is a mean difference under this, 0-255, frames shrunk to 8x8
 DRIFT = 0.35               # the picture is shown while it is this near the audio
@@ -83,6 +84,9 @@ NOT_IT = re.compile(r"\b(lyrics?|audio|visuali[sz]er|live|cover|remix|slowed|spe
                     r"sessions?|songline|unplugged|tiny desk|interview|commentary|rehearsal|in studio|"
                     r"traduc\w*|paroles|vietsub|engsub|eng sub|sub espa\w*|перевод|текст)\b"
                     r"|가사|해석|歌詞|和訳|翻訳|中字|中文|翻译|字幕", re.I)    # lyric videos, also as fans title them
+# someone else's film set to the song, on a channel that is not the artist's (fan animators have the ✓ too)
+FAN = re.compile(r"\b(minecraft|roblox|fortnite|fnaf|gacha|sfm|[agmp]mv|fan[\s-]?(?:made|video|animation)|parody|"
+                 r"un[\s-]?official)\b", re.I)
 FILLER = {"official", "music", "video", "videoclip", "clip", "mv", "m", "v", "hd", "hq", "4k", "uhd", "remastered",
           "remaster", "feat", "ft", "featuring", "prod", "explicit", "clean"}
 TRACK_NO = re.compile(r"(?:^|[-–—|:]\s*)(?:track\s*)?#?\d{1,2}\s*(?:[-–—|:.]\s|$)", re.I)  # "Album - 11 - Song"
@@ -135,13 +139,14 @@ def ranked(rows: list, title: str, artist: str, length: float, why: list | None 
     `long_ok`, when its sound can be matched, a short film calling itself one comes last). Only
     from the artist's own channel (named for them, with the ♪ Official Artist Channel badge, or
     their verified VEVO), or a verified one that calls it the official video: a fan's upload
-    titled "(Official Video)" is still a fan's upload. Never a "- Topic" channel (audio), nor an
-    album's track numbered in its title (an upload of the record under a title card).
+    titled "(Official Video)" is still a fan's upload, and so is a verified animator's "Minecraft
+    Music Video" (FAN). Never a "- Topic" channel (audio), nor an album's track numbered in its
+    title (an upload of the record under a title card).
     `why` gets (id, reason) for each result turned down."""
     no = (lambda r, reason: why.append((r.get("id"), reason))) if why is not None else (lambda r, reason: None)
     name = re.sub(r"\s*[\(\[].*$", "", title or "").strip() or title
     need = _words(name)
-    people = [_squash(a) for a in re.split(r",|&|\bfeat\.?|\bft\.?|\bwith\b|\bx\b", artist or "") if _squash(a)]
+    people = _people(artist)
     named = set(_words(artist))
     scored = []
     for r in rows:
@@ -166,13 +171,39 @@ def ranked(rows: list, title: str, artist: str, length: float, why: list | None 
         if people and not any(p in where for p in people):
             no(r, "artist")
             continue
-        owners = r.get("collab") or [{"channel": channel, "artist": r.get("artist"), "verified": r.get("verified")}]
-        own = any(_own(o, people) for o in owners)    # a collab upload (label and artist): each co-owner
-        if not own and not (any(o.get("verified") for o in owners) and OFFICIAL.search(raw)):
+        own = _by_artist(r, people)
+        if not own and not (any(o.get("verified") for o in _owners(r)) and OFFICIAL.search(raw)):
             no(r, f"channel:{channel[:30]}")
+            continue
+        if not own and FAN.search(raw) and not FAN.search(title or ""):
+            no(r, "fan:" + FAN.search(raw).group(0).lower())
             continue
         scored.append(((not film, own, bool(OFFICIAL.search(raw)), int(r.get("view_count") or 0)), r["id"]))
     return [vid for _s, vid in sorted(scored, key=lambda x: x[0], reverse=True)]
+
+
+def _people(artist: str) -> list[str]:
+    return [_squash(a) for a in re.split(r",|&|\bfeat\.?|\bft\.?|\bwith\b|\bx\b", artist or "") if _squash(a)]
+
+
+def _owners(r: dict) -> list:
+    """Who put a search result up: each co-owner of a collab upload (label and artist), else its channel."""
+    return r.get("collab") or [{"channel": r.get("channel") or "", "artist": r.get("artist"),
+                                "verified": r.get("verified")}]
+
+
+def _by_artist(r: dict, people: list) -> bool:
+    return any(_own(o, people) for o in _owners(r))
+
+
+def _other_kind(r: dict, people: list) -> str:
+    """The YouTube category of someone else's "music video" where it is not Music (a fan's film set
+    to the song: Film & Animation, Gaming), else "". Asked after stream(), which fills KIND. One
+    calling itself official is let be: Enemy's, on League of Legends' channel, is under Gaming."""
+    kind = KIND.get(r.get("id")) or ""
+    if kind in ("", "Music") or _by_artist(r, people) or re.search(r"\bofficial\b", r.get("title") or "", re.I):
+        return ""
+    return kind
 
 
 def _own(o: dict, people: list) -> bool:
@@ -401,7 +432,8 @@ def _collab(renderer: dict) -> list:
 
 def find(title: str, artist: str, length: float) -> str:
     """Ask YouTube for the song's music video; its id, or "". The best three are looked at in
-    turn, and one whose picture barely moves (a still cover under the audio) is passed over."""
+    turn, and one whose picture barely moves (a still cover under the audio) is passed over, as is
+    someone else's that YouTube does not file under Music."""
     import stream_source as SS
     if time.time() < BLOCKED[0]:
         raise RuntimeError("YouTube asked to confirm we are not a bot: not asked for a while")
@@ -421,6 +453,7 @@ def find(title: str, artist: str, length: float) -> str:
     why: list = []
     import audio_analysis as AA
     best = ranked(rows, title, artist, length, why, long_ok=can_build() and not AA.usable())
+    by_id, people = {r["id"]: r for r in rows}, _people(artist)
     for vid in best[:3]:
         if still_thumbs(vid) is True:      # (2026-10-22: a page lookup each got the IP bot-checked)
             why.append((vid, "still picture"))
@@ -428,6 +461,10 @@ def find(title: str, artist: str, length: float) -> str:
         stream(vid)                        # the lookup playing it makes anyway (kept), so no extra ask
         if (RATE.get(vid) or SLIDES) < SLIDES:
             why.append((vid, f"slideshow:{RATE[vid]:.2f}"))
+            continue
+        kind = _other_kind(by_id[vid], people)
+        if kind:
+            why.append((vid, f"category:{kind}"))
             continue
         return vid
     log("no-video", title=title, artist=artist, length=round(length, 1), results=len(rows),
@@ -438,6 +475,7 @@ def find(title: str, artist: str, length: float) -> str:
 _STREAMS: dict = {}         # vid -> (link, seconds, when the link stops working): one lookup per video
 AUDIO: dict = {}            # vid -> its smallest sound-only link, from the same lookup (audio_map)
 RATE: dict = {}             # vid -> rate_of() its picture stream, from the same lookup
+KIND: dict = {}             # vid -> its YouTube category ("Music", "Gaming"), from the same lookup
 _STREAM_LOCK = threading.Lock()
 
 
@@ -485,6 +523,7 @@ def stream(vid: str, fresh: bool = False) -> tuple[str, float]:
                  and str(f.get("protocol")).startswith("http") and 0 < (f.get("height") or 0) <= 720]
         RATE[vid] = rate_of(max(usual, key=lambda f: (f["height"], f.get("tbr") or 0)) if usual else info,
                             length)
+        KIND[vid] = next(iter(info.get("categories") or []), "")
         exp = re.search(r"[?&]expire=(\d+)", url)
         if url:
             _STREAMS[vid] = (url, length, float(exp.group(1)) if exp else time.time() + 3600)

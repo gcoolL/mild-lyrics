@@ -867,8 +867,6 @@ class Home(Pages, SoundPage):
             self.say("Qt Multimedia is not available, so songs cannot play here")
             return
         QTimer.singleShot(0, self.autoplay_fill)          # autoplay's songs queued now, not near the end
-        if self.online:
-            self.pause_spotify()
         self.say(f"Playing {item.get('name', '')} in Mild Lyrics")
 
     # ------------------------------------------------------------ autoplay
@@ -1404,10 +1402,6 @@ class Home(Pages, SoundPage):
             t["_auto"] = True
         self.auto_smooth()
         self.say(f"Playing a queue made from {item.get('name', 'it')}")
-
-    def pause_spotify(self) -> None:
-        self.spot.act("pause", "(() => { try { if (Spicetify.Player.isPlaying())"
-                               " Spicetify.Player.pause(); return true; } catch (e) { return true; } })()")
 
     def queue_guest(self, item: dict) -> bool:
         """A listener's suggested song onto whichever queue is playing; False when it cannot go there."""
@@ -2424,7 +2418,7 @@ class Home(Pages, SoundPage):
         pad = S(24) if self.bp in ("L", "M") else S(12)
         cy = r.center().y()
         x = r.x() + pad
-        playing = self.v.song_playing()
+        playing = self.v.shown_playing()
         if not L["rail"]:
             self.button(p, x, cy - S(20), "", "t_prev", icon="prev", style="ghost", h=40)
             x += S(44)
@@ -2546,7 +2540,7 @@ class Home(Pages, SoundPage):
         self.artist_links(p, QRectF(art.right() + S(12), art.y() + S(28), tw, S(20)), it, 13.5, False)
         cx = r.center().x()
         cy = r.y() + S(30)
-        playing = self.v.song_playing()
+        playing = self.v.shown_playing()
         self.button(p, cx - S(64), cy - S(18), "", "t_prev", icon="prev", style="ghost", h=36)
         self.button(p, cx - S(20), cy - S(20), "", "t_play", icon="pause" if playing else "play",
                     style="primary", h=40)
@@ -3661,7 +3655,7 @@ class Home(Pages, SoundPage):
                 light = QColor(255, 255, 255)        # Text ▸ Sung colour: white, as in the lyrics view
             self.mini_column(p, pad, y, bottom, lw, rows, light, pos, due)
         cy = ctl_y + S(19)
-        playing = self.v.song_playing()
+        playing = self.v.shown_playing()
         self.button(p, pad - S(2), cy - S(17), "", "t_prev", icon="prev", style="ghost", h=34)
         bp_ = QRectF(pad + S(38), cy - S(19), S(38), S(38))
         self.rr(p, bp_, S(19), INK)

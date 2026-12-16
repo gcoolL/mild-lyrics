@@ -8,6 +8,8 @@ MODEL = "htdemucs"
 # Seconds of audio demucs holds at once: the most the model was trained on,
 # halved on each out-of-memory down to the least that still sounds right.
 WINDOW = (2.0, 7.8)
+# How much of each window the next one does again: demucs' own, and "Faster separation".
+OVERLAP, OVERLAP_QUICK = 0.25, 0.1
 
 
 def _device(want: str = "auto") -> str:
@@ -17,7 +19,7 @@ def _device(want: str = "auto") -> str:
     return "cuda" if torch.cuda.is_available() else "cpu"
 
 
-def _vocals_only(model, mix, dev: str, seg: float, overlap: float = 0.25):
+def _vocals_only(model, mix, dev: str, seg: float, overlap: float = OVERLAP):
     """The vocal row of `apply_model(model, mix[None], split=True,
     shifts=0)[0]`, bit for bit, without summing the other sources; None if
     demucs lacks what this needs."""
@@ -69,7 +71,7 @@ def _vocals_only(model, mix, dev: str, seg: float, overlap: float = 0.25):
     return est[0, 0]
 
 
-def vocal(wave, rate: int, device: str = "auto", say=None):
+def vocal(wave, rate: int, device: str = "auto", say=None, overlap: float = OVERLAP):
     """(stem, rate): the vocal of `wave` (channels, samples), at demucs' rate."""
     import torch
     from demucs.apply import apply_model
@@ -105,10 +107,10 @@ def vocal(wave, rate: int, device: str = "auto", say=None):
                  " — this is the slow part…")
             try:
                 with torch.no_grad():
-                    only = _vocals_only(model, mix[None], dev, seg)
+                    only = _vocals_only(model, mix[None], dev, seg, overlap)
                     if only is None:
                         got = apply_model(model, mix[None], device=dev, split=True,
-                                          overlap=0.25, shifts=0, progress=False,
+                                          overlap=overlap, shifts=0, progress=False,
                                           segment=seg)[0]
                         only = got[list(model.sources).index("vocals")]
                         del got
@@ -135,7 +137,7 @@ def vocal(wave, rate: int, device: str = "auto", say=None):
             torch.cuda.empty_cache()
 
 
-def vocal_apart(wave, rate: int, device: str = "auto", say=None):
+def vocal_apart(wave, rate: int, device: str = "auto", say=None, overlap: float = OVERLAP):
     """vocal(), in a process of its own on Windows: "TTML Editor: vocal separation" in Task
     Manager (procname.py), and torch's memory back to the system the moment it ends. Where
     that process cannot be started, the editor's own, as before; one that fails says why."""
@@ -149,11 +151,11 @@ def vocal_apart(wave, rate: int, device: str = "auto", say=None):
         # Named on Linux too since 12-12 (comm "ttml-separation"); unnamed it is this interpreter.
         exe = procname.exe("editor-separation")
         if os.name == "nt" and not procname.ours(exe):
-            return vocal(wave, rate, device, say)
+            return vocal(wave, rate, device, say, overlap)
     except Exception:                                       # noqa: BLE001
-        return vocal(wave, rate, device, say)
+        return vocal(wave, rate, device, say, overlap)
     if not exe:
-        return vocal(wave, rate, device, say)
+        return vocal(wave, rate, device, say, overlap)
     import shutil
     import subprocess
     import tempfile
@@ -172,12 +174,12 @@ def vocal_apart(wave, rate: int, device: str = "auto", say=None):
         try:
             with open(errs, "wb") as err_to:
                 proc = subprocess.Popen([exe, "-m", "editor.stem.separate", src, str(int(rate)), device, out,
-                                         str(os.getpid())],
+                                         str(float(overlap)), str(os.getpid())],
                                         cwd=str(root), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                         stderr=err_to,     # CREATE_NO_WINDOW; POSIX takes no flags
                                         creationflags=0x08000000 if os.name == "nt" else 0)
         except OSError:
-            return vocal(wave, rate, device, say)
+            return vocal(wave, rate, device, say, overlap)
         got_rate, why = None, ""
         try:
             for raw in proc.stdout:
@@ -204,7 +206,7 @@ def vocal_apart(wave, rate: int, device: str = "auto", say=None):
 
 
 def _child(argv: list[str]) -> int:
-    """`-m editor.stem.separate MIX.npy RATE DEVICE OUT.npy EDITOR_PID`: vocal_apart's other end."""
+    """`-m editor.stem.separate MIX.npy RATE DEVICE OUT.npy [OVERLAP [EDITOR_PID]]`: vocal_apart's other end."""
     import os
     import sys
     import threading
@@ -231,7 +233,7 @@ def _child(argv: list[str]) -> int:
         while os.getppid() == pid:
             time.sleep(1.0)
         os._exit(1)
-    if len(argv) > 4:
+    if len(argv) > 5:
         pid = int(argv.pop())
         threading.Thread(target=orphaned if os.name == "nt" else orphaned_posix,
                          args=(pid,), daemon=True).start()
@@ -248,10 +250,10 @@ def _child(argv: list[str]) -> int:
         import numpy as np
         import torch
         from editor.stem import spare_cores
-        src, rate, device, out = argv
+        src, rate, device, out, *rest = argv
         wave = torch.from_numpy(np.load(src))
         with spare_cores():
-            stem, srate = vocal(wave, int(rate), device, say)
+            stem, srate = vocal(wave, int(rate), device, say, float(rest[0]) if rest else OVERLAP)
         np.save(out, stem.numpy().astype(np.float32))
         sys.stdout.write(f"done {int(srate)}\n")
     except Exception as e:                                  # noqa: BLE001

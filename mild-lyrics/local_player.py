@@ -311,6 +311,7 @@ class LocalPlayer(QObject):
     ran_out = pyqtSignal()        # it has ended and there is nothing after it
     sing_said = pyqtSignal(str)   # Sing has something to tell the listener
     _cmd = pyqtSignal(str, float)
+    starting = None               # () -> None: play was asked for; the window pauses whoever else plays
 
     def __init__(self) -> None:
         super().__init__()
@@ -459,15 +460,16 @@ class LocalPlayer(QObject):
         if (pl is None or t is not self.current or pl.source() != src or self.cast is not None
                 or pl.playbackState() != QMediaPlayer.PlaybackState.StoppedState
                 or self.ended or self._cued or _mono() - self._stop_asked < 1.0
-                or pl.mediaStatus() in (S.EndOfMedia, S.NoMedia, S.LoadingMedia)):
-            return
+                or pl.mediaStatus() in (S.EndOfMedia, S.NoMedia, S.LoadingMedia, S.InvalidMedia)):
+            return                              # (InvalidMedia: an error, told and dealt with)
         length = pl.duration() / 1000.0
         self._note("local-stopped", pos=round(pos, 3), heard=round(self._heard, 3),
                    st=pl.mediaStatus().name, stream=bool(t.get("stream")))
         if not t.get("stream") or src.isLocalFile() or (length and pos >= length - 5):
             return                              # a file (a kept one too), or the song's end: nothing to fetch
         with self._lock:
-            self._resume_at = self._heard
+            if self._resume_at is None:
+                self._resume_at = self._heard
         self._error(None, "the stream stopped by itself")
 
     def _error(self, _err, why: str) -> None:
@@ -498,6 +500,17 @@ class LocalPlayer(QObject):
             return
         if t is None or not t.get("stream") or self.resolver is None:
             self.failed.emit(why or "it would not play")
+            return
+        if self._kept_instead(t):
+            # Whole on disk already: no new link, which YouTube may refuse for a while (2026-12-15,
+            # 403 for 20 s, three times). Not from inside the player's own error signal.
+            self._refetch = None
+            at, src = self._resume_at if self._resume_at is not None else self._heard, self.player.source()
+
+            def go():
+                if t is self.current and self.player.source() == src and not self._to_kept(at, _mono(), on=True):
+                    self._error(None, why)      # gone meanwhile: a link after all
+            QTimer.singleShot(0, go)
             return
         k = self.resolver.key(t)
         if self._refetch == k:
@@ -582,12 +595,20 @@ class LocalPlayer(QObject):
             return 0.0
         return _mono() - self._paused_at
 
+    def _starts(self) -> None:
+        """Play was asked for by hand (not one song following another): followed from here, and
+        whoever else plays is paused. No longer "long paused" either: a restored song takes a moment
+        to load, and Spotify playing on took the window back meanwhile, so both played (2026-12-15)."""
+        self._paused_at = None
+        self.active = True
+        if self.starting is not None:
+            self.starting()
+
     def play(self, tracks: list[dict], i: int = 0) -> bool:
         if not tracks or not self._make():
             return False
         self._remember(tracks)
         self.queue = list(tracks)
-        self._paused_at = None
         self._resume_at = None
         self._by_skip = False
         self.last_step = 0
@@ -601,7 +622,7 @@ class LocalPlayer(QObject):
             random.shuffle(self.queue)
             self.queue.insert(0, first)
             self.idx = 0
-        self.active = True
+        self._starts()
         self._load()
         return True
 
@@ -668,7 +689,6 @@ class LocalPlayer(QObject):
             return False
         self.queue = q
         self.idx = max(0, min(int(old.get("idx") or 0), len(q) - 1))
-        self._paused_at = None
         self._by_skip = False
         self.last_step = 0
         self._cued = False
@@ -677,7 +697,7 @@ class LocalPlayer(QObject):
         pos = float(old.get("pos") or 0.0)
         length = float(old.get("len") or 0.0)
         at = pos if pos > 3 and not (length and pos > length - 3) else None
-        self.active = True
+        self._starts()
         self._load()
         self._resume_at = at
         self.changed.emit()
@@ -823,7 +843,7 @@ class LocalPlayer(QObject):
             self.failed.emit("Qt Multimedia is not available")
             return
         self._cued = False
-        self.active = True
+        self._starts()
         at = self._resume_at
         self._load()
         self._resume_at = at
@@ -900,8 +920,9 @@ class LocalPlayer(QObject):
         return self.ident.overlay(t) if self.ident is not None and not t.get("stream") else t
 
     def resume_after_end(self) -> None:
-        """Songs were added after the queue ran out: go on with the first of them."""
-        if (self.ended or self.wants_next) and self.idx + 1 < len(self.queue):
+        """Songs were added after the queue ran out: go on with the first of them, unless another
+        player was followed since (it plays; this would start over it)."""
+        if self.active and (self.ended or self.wants_next) and self.idx + 1 < len(self.queue):
             self.ended = self.wants_next = False
             self.idx += 1
             self._load()
@@ -1015,6 +1036,7 @@ class LocalPlayer(QObject):
         sp.mediaStatusChanged.connect(lambda st, pl=sp: pl is self.player and self._status(st))
         sp.playbackStateChanged.connect(lambda _s, pl=sp: pl is self.player and self._sample())
         sp.positionChanged.connect(lambda _p, pl=sp: pl is self.player and self._sample())
+        sp.no_output.connect(lambda what, secs, pl=sp: pl is self.player and self._no_output(what, secs))
         sp._gap.connect(lambda late, gap, was, now: self._note(
             "sing-gap", late=late, silent=gap, queue=was, queue_now=now))
         sp.errorOccurred.connect(lambda err, why, pl=sp: self._error(err, why) if pl is self.player
@@ -1195,7 +1217,17 @@ class LocalPlayer(QObject):
         gp.next_failed.connect(lambda why: self._note("local-gap-next-failed", why=why))
         gp.gap.connect(lambda late, gap, was, now: self._note(
             "local-gap-late", late=late, silent=gap, queue=was, queue_now=now))
+        gp.stuck.connect(lambda why, at, tries: self._note("local-gap-stuck", why=why, at=at, tries=tries))
+        gp.no_output.connect(lambda what, secs, pl=gp: pl is self.player and self._no_output(what, secs))
         return gp, GP.GaplessOut(gp)
+
+    def _no_output(self, what: str, secs: float) -> None:
+        """No sound output would open (a headset gone, the next one not there yet): the song waits
+        in the player, which tries again by itself, so nothing is fetched anew. Given up on, it is
+        paused where it was and Play tries once more."""
+        self._note("local-no-output", what=what, after=secs)
+        if what == "gave up":
+            self.failed.emit("no sound output would open, so it is paused")
 
     def _gap_pick(self, src: QUrl) -> None:
         """A song is about to load: onto the gapless player when it fits, off it when not. Not
@@ -1829,7 +1861,8 @@ class LocalPlayer(QObject):
         if self._cued:                     # Next/Previous on a restored queue: start it moving
             if not self._make():
                 return
-            self._cued, self.active = False, True
+            self._cued = False
+            self._starts()
             self.idx = max(0, min(len(self.queue) - 1, self.idx + d))
             self._resume_at = None
             self._load()
@@ -1875,6 +1908,8 @@ class LocalPlayer(QObject):
                 return
             n = 0
         self.idx = max(0, n)
+        if not ended and self._paused_at is not None:      # skipped while paused: it plays from here
+            self._starts()
         self._load()
 
     def jump(self, i: int) -> bool:
@@ -1883,6 +1918,8 @@ class LocalPlayer(QObject):
             return False
         self.last_step = 1 if i > self.idx else -1
         self.idx, self.ended = i, False
+        if self._paused_at is not None:
+            self._starts()
         self._load()
         return True
 
@@ -1896,10 +1933,34 @@ class LocalPlayer(QObject):
         if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
             self._blend_drop("paused")
             self.player.pause()
+        elif self._dead():
+            self._starts()
+            self._again()
         else:
+            self._starts()
             self.player.play()
-            self.active = True
         self._sample()
+
+    def _dead(self) -> bool:
+        """The song would not play and was given up on: its source plays no more."""
+        from PyQt6.QtMultimedia import QMediaPlayer
+        return (self.current is not None and self.player is not None and self.cast is None and not self._cued
+                and self.loading is None and self._refetch is None
+                and self.player.mediaStatus() == QMediaPlayer.MediaStatus.InvalidMedia
+                and self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState)
+
+    def _again(self) -> None:
+        """Play on a song given up on (_dead): loaded afresh, from where it was. Played as it
+        stood, the dead source ended at once and the queue moved on (2026-12-15)."""
+        t = self.current
+        at = self._resume_at if self._resume_at is not None else self._heard
+        self._note("local-again", at=round(at, 3))
+        t["_retries"] = 0
+        if t.get("stream") and self.resolver is not None:
+            self.resolver.live.pop(self.resolver.key(t), None)      # the link that would not play
+        with self._lock:
+            self._resume_at = at if at > 0 else None
+        self._load()
 
     def pause(self) -> None:
         self._blend_drop("paused")
@@ -1908,9 +1969,15 @@ class LocalPlayer(QObject):
             self._sample()
 
     def stand_down(self) -> None:
-        """Another player is wanted now: pause, and stop being followed."""
+        """Another player is wanted now: pause, and stop being followed. A link still on its way
+        would start the song over that player when it lands: the song waits for Play instead."""
         self.pause()
         self.active = False
+        if self.loading is not None or self._refetch is not None:
+            if self.loading is None and self._resume_at is None:
+                self._resume_at = self._heard
+            self.loading = self._refetch = None
+            self._cued = True
 
     def set_volume(self, v: float) -> None:
         self.volume = max(0.0, min(1.0, v))
@@ -1997,7 +2064,7 @@ class LocalPlayer(QObject):
         if what == "seek" and self.player is not None:
             to, now = max(0.0, arg), _mono()
             from PyQt6.QtMultimedia import QMediaPlayer
-            early = self.loading is not None or (
+            early = self.loading is not None or self._dead() or (
                 self.player.mediaStatus() == QMediaPlayer.MediaStatus.LoadingMedia
                 and self._resume_src is not None and self.player.source() == self._resume_src)
             if self.log is not None:
@@ -2006,6 +2073,7 @@ class LocalPlayer(QObject):
                            **({"held": True} if early else {}))
             if early:
                 # not loaded yet (a lookup, a link not served yet): Qt drops the seek, so it starts there
+                # (a song given up on: once Play loads it again)
                 with self._lock:
                     self._resume_at = to
                     self._snap = (to, now, self._snap[2], self._snap[3])
@@ -2030,17 +2098,22 @@ class LocalPlayer(QObject):
             self._sing_apply()
             self._sing_want()
 
-    def _to_kept(self, to: float, now: float) -> bool:
-        """A seek in a stream already kept whole goes onto the file: a new request upstream
-        held each stream seek 0.4-0.7 s (11-30), a file's are tens of ms."""
-        t = self.current
+    def _kept_instead(self, t: dict | None) -> str:
+        """The kept file of the stream playing from a link, or ""."""
         if (t is None or not t.get("stream") or self.sing_on or self.cast is not None
                 or self.player.source().isLocalFile()):
-            return False
-        kept = self._heard_file(t)[0]
+            return ""
+        return self._heard_file(t)[0] or ""
+
+    def _to_kept(self, to: float, now: float, on: bool | None = None) -> bool:
+        """A seek in a stream already kept whole goes onto the file: a new request upstream
+        held each stream seek 0.4-0.7 s (11-30), a file's are tens of ms. `on`: play after
+        (None: as it is now)."""
+        kept = self._kept_instead(self.current)
         if not kept:
             return False
-        on = self._snap[2]
+        if on is None:
+            on = self._snap[2]
         self._note("local-to-kept", to=round(to, 3))
         self._resume_src = QUrl.fromLocalFile(kept)
         with self._lock:
@@ -2087,7 +2160,9 @@ class LocalPlayer(QObject):
                                or self._gap_next is not None):
                 self._blend_watch((length - pos) / self.rate)
             self._level_song(glide=True)
-            self._heard = pos
+            # A new source on its way to the place says 0:00 till it is there: that is not heard
+            # (taken for it, a song whose links failed lost its place, 2026-12-15).
+            self._heard = pos if self._resume_at is None else self._resume_at
             # (Sing needs the file: with it on, a stream is kept as soon as it plays)
             if pos >= (SING_KEEP_AFTER if self.sing_on else HS.HEARD_AFTER) and self.store is not None \
                     and self._kept_for is not self.current:

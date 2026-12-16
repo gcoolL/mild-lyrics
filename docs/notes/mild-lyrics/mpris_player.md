@@ -16,3 +16,10 @@ Docstrings shortened in `mild-lyrics/mpris_player.py` on 2026-10-25. The full te
 > that name out (it is not somebody else's player). Uses its own private bus
 > connection with GLib's main loop, which is what Qt runs on here.
 > Notes: docs/notes/mild-lyrics/home_page.md.
+
+## 2026-12-15: on the bus only while the window is on it
+
+`shown` (`LyricsView.own_on_offer`): the own player is published while it is followed or plays, not whenever it has a
+queue. A queue left paused while the window followed Spotify was offered in KDE's taskbar popup as Mild Lyrics' song.
+It leaves within about 3 s (`HAND_BACK` and the 1 s tick) and is back once it is played from the app. The TTML Editor
+passes no `shown` and is as it was. See local_player.md, same date.

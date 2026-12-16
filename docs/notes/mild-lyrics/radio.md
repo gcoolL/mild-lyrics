@@ -65,3 +65,9 @@ already uses), then the time zone's country (`/etc/localtime` against
 `zone.tab`; there is no table on Windows), and the locale only last. The
 answer is kept for the session. The lookup runs on the view's own worker, so
 the page never waits on it. Tests: test_radio 56, test_radio_ui 17.
+
+## 2026-12-15: a station pauses the others however it starts
+
+`RadioPlayer.play` calls `starting` (`LyricsView.station_starts`): the own player stands down, Spotify and the followed
+player are paused. Before, only tuning in did it, and Spotify only over the debug port; Play on a paused station did
+neither. See local_player.md, same date.

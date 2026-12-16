@@ -478,3 +478,38 @@ c=VISIONOS, answered 206 in 0.1-0.5 s, and played through the relay in ffmpeg in
 Not explained: in the first test run, one song through ffmpeg and the relay failed after 18.25 s.
 That fits a 403 waited out until the link was 20 s old. The run didn't log the link's client or
 the relay's rows, and the same song and six others worked on every try after that.
+
+## 2026-12-16: visionos links refused past their first 1 MB
+
+Reported: no song that was not kept on disk would play. follow.log had `relay-open-failed`
+403s after 20 s of asking, a new link, the same again, every ~31 s.
+
+Some c=VISIONOS links serve bytes 0-1048575 and answer 403 to anything past that, so to the
+whole-file ask (`bytes=0-`) too. They do not get better (4 asked again 25 s later). IPv4 and IPv6
+alike. New sessions: 6 links of 24 refused, some minutes later 0 of 54, while the running app,
+on the sessions it keeps per thread (`_audio_ytdl`), had every link refused in the same minutes.
+So the refusal seems to go with the yt-dlp session. Default clients (TVHTML5): 0 of 8 refused.
+
+- `stream_relay.refused_past(url)`: a two-byte ask at 1 MB, ~0.06 s. `_audio_info` asks it of each
+  visionos link; refused, the thread's session is dropped and a new one asked once
+  (`audio-first-refused` row), then the default clients (`audio-first-missed`, "refused past 1 MB").
+- `stream_relay.open_new`: a VISIONOS link's first 403 is checked at byte 0. Served there: raised
+  at once instead of waited on for 20 s. Other links wait as before.
+
+Tests: tests/test_capped_links.py (no network).
+
+### Later the same day: the check missed capped links
+
+California Love still would not play. `refused_past` asked for 2 bytes at 1048576, which a capped
+link still serves (100 KB from there is refused). It now asks for the file's last 2 bytes: on 60
+kept links that agreed with the whole-file ask every time (41 served, 19 refused). New sessions are refused too at times
+(2 of 4 for this song), so the default clients after them matter.
+
+- Kept links: `Resolver.live` from stream-urls.json drops googlevideo links without `whole`, set
+  on every link resolved since the check.
+- `stream_relay._serve_kept`: with two readers waiting on a refused link, the first took `err` and
+  the other waited 25 s (READ_WAIT) with no download running. It now asks again.
+
+Live, a new session per lookup: 9 links of 35 refused, the check right on all 35. 6 lookups hit a
+refusal: 3 got a good link from the second session, 3 from the default clients; all 6 played whole.
+So the refusal is not only a long-kept session's, as first thought above.

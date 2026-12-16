@@ -8,6 +8,7 @@ import threading
 import time
 
 import desktop_strip as DS
+import gpu_canvas as GC
 
 PORTS = range(28974, 28980)     # the first free one: a fixed link survives restarts
 TICK_MS = 100                   # how often the window's state is looked at while a page is open
@@ -397,7 +398,8 @@ class Overlay:
             font_file = ""
         if self.hub is not None:
             self.hub.font = font_file
-        out.update(font=str(getattr(v, "family", "") or ""), font_url="/font" if font_file else "",
+        # the page's browser knows an installed font by its own name, not by the one the app gave it
+        out.update(font=str(getattr(v, "family", "") or "").replace(GC.ALIAS, ""), font_url="/font" if font_file else "",
                    weight=int(weight) if weight else 900, sung=hexed(sung), duet=hexed(duet),
                    glow_colour=hexed(glow_c),
                    glow=round(float(getattr(v, "glow", 0.0) or 0.0), 2),

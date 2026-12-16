@@ -28,6 +28,8 @@ import time
 import numpy as np
 from PyQt6.QtCore import QByteArray, QMetaObject, QObject, Qt, QThread, QTimer, QUrl, pyqtSignal
 
+import out_delay as OD
+
 RATE = 48000              # frames a second when a song's own rate is not known
 AHEAD = 2.0               # seconds a song is decoded ahead of what is written out
 REFILL = 0.5              # ...topped up once this much of it is used: not woken for every write
@@ -35,9 +37,19 @@ BUFFER = 0.25             # seconds kept queued in the output, at first
 BUFFER_MOST = 1.0         # ...doubled each time the writer was late and it ran dry, up to this
 HOLD_MOST = 0.6           # a seek: the longest what is queued plays on, waiting for the new sound
 TICK_MS = 20              # the writer's interval
+START_MS = 3              # ...while it waits to see the output take the first sound
+START_FOR = 1.0           # seconds it looks that often, at most
 RAMP = 0.03               # seconds a change of a song's own level in the samples is spread over
 VOL_FLOOR = 1e-5          # -100 dB: the least level in the sums, so one back from silence scales too
 CHUNK = 2048              # frames written at a time, at most
+FX_CHUNK = 8192           # ...with the enhancer on, whose cost under a busy window is per piece, not per frame
+FX_LEAST = 4096           # ...and the least it is given, while half of what is kept queued is still there
+STALLED = 1.5             # seconds an output may take nothing of what is queued before it is opened again...
+UNDECODED = 5.0           # ...and a file's decoder give nothing before it is started again...
+STUCK_MOST = 4            # ...each doubled for every try in a row, this many times at most
+STUCK_OVER = 5.0          # seconds of sound after which the next try counts as the first again
+LOST_STEP = (0.1, 1.0)    # seconds between tries at an output that will not open: at first, at most
+LOST_FOR = 10.0           # ...and how long it is tried before the song is paused where it is
 NEXT_WAIT = 3.0           # seconds the next song may keep the output silent before it is given up
 EARLY = 5.0               # a stream that ends this far before its length was cut short, not over
 # At a join, a song's last (and the next one's first) near-silent stretch is left out when it is
@@ -176,6 +188,7 @@ class _Decode:
         self.duration: float | None = None      # the whole song's, from ffmpeg's report
         self.error = ""
         self.eof = False
+        self.born = time.monotonic()
         self.got = 0                            # bytes ever decoded
         self._chunks: collections.deque = collections.deque()
         self._have = 0                          # bytes not yet taken
@@ -466,6 +479,26 @@ class _Feed(QThread):
         # Emptied at once, each lyric-line click was 0.18 s of silence (0.35 s 1 in 10, 12-13),
         # ffmpeg's start; Qt's player, 0.02. Since when (None: not holding).
         self.hold: float | None = None
+        # The output sounds once it has taken more than `taken0` frames: what it had when it
+        # opened, resumed or ran dry. Queued is not heard yet (an output takes 10-130 ms to
+        # start): counted as heard, the clock ran ahead of the sound and was pulled back.
+        self.taken0 = 0
+        self.moving = False                 # it has: seen by the last mark
+        self.began = 0.0                    # when it was last waited for (START_FOR)
+        # An output can die by itself. Qt's sink then has no stream: it takes nothing, a pause and
+        # a resume do nothing to it, and the clock stood still until the next seek opened another
+        # (the editor, 2026-12-15, filmed after a click on its strip; read in Qt's source and made
+        # to happen here, the cause on that machine not seen). _stuck looks for it at every tick,
+        # _revive opens it again.
+        self.took = (0, 0.0)                # (frames it had taken, since when no more)
+        self.tries, self.revived = 0, 0.0   # times opened again in a row, when last
+        self.place = (None, 0.0)            # (song, second of it) last known to be heard
+        # No output opens for a moment while a headset goes and the system moves on to another.
+        # Told as an error of the song, its good link was thrown away for new ones (2026-12-15,
+        # a Bluetooth headset dropping out: nothing played again). The song waits instead.
+        self.lost: float | None = None      # since when none has opened (None: not so)
+        self.lost_n, self.again = 0, 0.0    # tries since then, when the next is due
+        self.opened = 0                     # the rate an output last opened at
         self.fx_late = False                # the enhancer asked for before scipy was in: plain till then
         self.fade_heard = None              # (s long, done 0..1) of the one heard: for the GUI
 
@@ -578,12 +611,16 @@ class _Feed(QThread):
         # Named stereo: without it the stream is aux0,aux1, which the volume bar leaves to voice chat.
         fmt.setChannelConfig(QAudioFormat.ChannelConfig.ChannelConfigStereo)
         fmt.setSampleFormat(QAudioFormat.SampleFormat.Float)
-        dev = self.o.dev if self.o.dev is not None else QMediaDevices.defaultAudioOutput()
+        dev = self.o.dev
+        if dev is None or (self.lost is not None and dev not in QMediaDevices.audioOutputs()):
+            dev = QMediaDevices.defaultAudioOutput()    # none named, or the named one is gone
         self.sink = QAudioSink(dev, fmt)
         # Room for the most it may queue; how much is kept queued is `ahead`, grown in place.
         self.sink.setBufferSize(int(BUFFER_MOST * self.rate) * 8)
         self.io = self.sink.start()
         self.written, self.last, self.waiting = 0, None, None
+        self._await_sound()
+        OD.playing_to(dev)
         for s in self.songs:
             s.at = None
         self.chain, self.flushed = None, False
@@ -599,7 +636,79 @@ class _Feed(QThread):
             self._close()
             return False
         self._sink_volume()
+        self.opened = self.rate
+        if self.lost is not None:
+            away, self.lost, self.lost_n = time.monotonic() - self.lost, None, 0
+            self.o._no_out.emit(self.gen, "back", round(away, 2))
         return True
+
+    def _no_output(self) -> None:
+        """None would open, while playing: the song keeps its place and tick() tries again, sooner
+        when another is picked ("device"). After LOST_FOR it is paused there: an output that turns
+        up much later does not start it by itself."""
+        now = time.monotonic()
+        if self.lost is None:
+            self.lost, self.lost_n = now, 0
+            self.o._no_out.emit(self.gen, "lost", 0.0)
+        self.lost_n += 1
+        self.again = now + min(LOST_STEP[1], LOST_STEP[0] * 2 ** (self.lost_n - 1))
+        if now - self.lost > LOST_FOR:
+            away, self.lost, self.on = now - self.lost, None, False
+            self.o._no_out.emit(self.gen, "gave up", round(away, 2))
+
+    def _await_sound(self) -> None:
+        """The output is started (opened, resumed, or given sound after running dry): not heard
+        until it has taken some of what is queued."""
+        self.taken0 = self.written - self._queued()
+        self.moving, self.began = False, time.monotonic()
+        self.took = (self.taken0, self.began)
+
+    def _gone(self) -> bool:
+        """The output's stream has ended by itself: nothing it says of its queue is true."""
+        if self.sink is None:
+            return False
+        from PyQt6.QtMultimedia import QAudio
+        return self.sink.state() == QAudio.State.StoppedState
+
+    def _stuck(self) -> str:
+        """While playing: why no sound can come any more, "" while it can."""
+        now, more = time.monotonic(), 2 ** min(self.tries, STUCK_MOST)
+        head = self.songs[0]
+        if self._gone():
+            return "the output stopped"
+        queued = self._queued()
+        taken = self.written - queued
+        if taken != self.took[0] or queued == 0:
+            self.took = (taken, now)
+            if self.moving and self.tries and now - self.revived > STUCK_OVER:
+                self.tries = 0
+        elif now - self.took[1] > STALLED * more:
+            return "the output took nothing"
+        if (head.url.isLocalFile() and head.dec is not None and not head.dec.ready()
+                and now - head.dec.born > UNDECODED * more):
+            return "nothing was decoded"
+        return ""
+
+    def _revive(self, why: str) -> None:
+        """Opened (and decoded) again from where it was last heard. At once the first time; an
+        output that keeps dying is left alone a while longer before each try."""
+        now = time.monotonic()
+        if self.tries and now - self.revived < 0.25 * 2 ** min(self.tries, STUCK_MOST):
+            return
+        song, secs = self.place
+        if song not in self.songs:
+            song, secs = self.songs[0], self.songs[0].start_s
+        self.tries, self.revived = self.tries + 1, now
+        self.o._was_stuck.emit(why, round(secs, 3), self.tries)
+        self.heard = song
+        self._restart(secs)
+
+    def _pace(self) -> None:
+        """Look often while the first sound is waited for, so the clock starts with it."""
+        soon = self.on and not self.moving and time.monotonic() - self.began < START_FOR
+        ms = START_MS if soon else TICK_MS
+        if self.t is not None and self.t.interval() != ms:
+            self.t.setInterval(ms)
 
     def _queued(self) -> int:
         return (self.sink.bufferSize() - self.sink.bytesFree()) // 8 if self.sink is not None else 0
@@ -612,20 +721,25 @@ class _Feed(QThread):
         """(the song heard now, the second of it heard now, whether sound is coming out)."""
         if not self.songs:
             return None, 0.0, False
+        if self.place[0] in self.songs and self._gone():
+            return (*self.place, False)     # what its queue says is no longer true
         q = self._queued()
-        h = self.written - q - (self.chain.latency() if self.chain is not None else 0)
+        taken = self.written - q
+        h = taken - (self.chain.latency() if self.chain is not None else 0)
         heard = self.songs[0]
         for s in self.songs[1:]:
             if s.at is not None and (s.cross if s.cross is not None else s.at) <= h:
                 heard = s
         if heard.at is None:
             return heard, heard.start_s, False
-        return heard, heard.at_out(max(0, h - heard.at), self.rate), q > 0 and self.on
+        return heard, heard.at_out(max(0, h - heard.at), self.rate), \
+            q > 0 and self.on and taken > self.taken0
 
     def _mark(self, song, secs: float, on: bool) -> None:
         """Where the GUI thread's position() counts on from, not over a seek it made since. The
         output says where it is in steps of its period: a clock running on is only steered."""
         o = self.o
+        self.place = (song, secs)
         if o._pos_gen != self.pos_gen:
             return
         now = _now()
@@ -642,6 +756,12 @@ class _Feed(QThread):
         if song is None:
             self.fade_heard = None
             return
+        if on and not self.moving:
+            # The first of it, just taken: the output takes it in blocks, and the clock runs
+            # through the middle of them (_mark steers to their mean), not along their tops.
+            step = self.written - self._queued() - self.taken0
+            secs = max(song.start_s, secs - 0.5 * step * song.tempo / float(self.rate))
+        self.moving = on
         self._fade_seen(self.written - self._queued() - (self.chain.latency() if self.chain is not None else 0))
         crossed = song is not self.heard
         if crossed:
@@ -661,7 +781,9 @@ class _Feed(QThread):
     def _restart(self, at_s: float, hold: bool = False) -> None:
         """The heard song from `at_s`, the output emptied of what was queued. A song already
         begun after it is named to follow again from 0:00, so a seek back keeps the join.
-        `hold`: playing, what is queued plays on till the new place has sound (_held)."""
+        `hold`: playing, what is queued plays on till the new place has sound (_held).
+        Paused, the output is let go of, and opened when it plays, not opened to be suspended at
+        once and resumed a moment later (every click on the editor's strip: see _stuck)."""
         if not self.songs:
             return
         if self.heard in self.songs:
@@ -683,10 +805,10 @@ class _Feed(QThread):
                     self.hold = time.monotonic()
                 for s in self.songs:
                     s.at = None             # nothing of it written yet: position() holds at at_s
-            elif not self._open():
-                self.o._bad.emit(self.gen, "the output would not open")
             elif not self.on:
-                self.sink.suspend()
+                self._close()
+            elif not self._open():
+                self._no_output()
         self._mark(song, song.start_s, False)
 
     def _held(self) -> bool:
@@ -701,11 +823,8 @@ class _Feed(QThread):
             return True
         self.hold = None
         if not self._open():
-            self.on = False
-            self.o._bad.emit(self.gen, "the output would not open")
+            self._no_output()
             return True
-        if not self.on:
-            self.sink.suspend()
         return False
 
     def _command(self, what: str, arg) -> bool:
@@ -719,6 +838,7 @@ class _Feed(QThread):
             self._drop_fade()
             self._drop_all()
             self.on, self.ended, self.told, self.fixed, self.waiting = False, False, None, False, None
+            self.lost = None
             if song is not None:
                 song.start(0.0, None, self.tempo, self.space)
                 self.songs, self.heard = [song], song
@@ -788,20 +908,25 @@ class _Feed(QThread):
             head = self.songs[0]
             if self.ended or head.dec is None:      # played out, or stopped: from where it is
                 self._restart(0.0 if self.ended else head.start_s)
+            self.on, self.lost, self.again = True, None, 0.0
             if self.sink is not None:
+                self._await_sound()
                 self.sink.resume()
-            self.on = True                  # the output opens once the song's rate is known
+            elif self.fixed and self.songs[0].dec is not None:
+                # Now, not once there is sound: an output takes 10-130 ms to start, the decoder
+                # its own time, and so both run at once. Not opened, the tick tries (_open_first).
+                if not self._open():
+                    self._no_output()
         elif what == "pause":
             if self.hold is not None:
-                self.hold = time.monotonic() - HOLD_MOST     # opened now, at the new place
-                self._held()
+                self._close()               # at the new place already: opened there when it plays
             if self.sink is not None:
                 self.sink.suspend()
-            self.on = False
+            self.on, self.lost = False, None
             self._mark_heard()
         elif what == "stop":                # pos_gen: from 0:00, nothing decoded till it plays
             self.pos_gen = arg
-            self.on = False
+            self.on, self.lost = False, None
             self._drop_fade()
             self._close()
             if self.songs:
@@ -814,21 +939,25 @@ class _Feed(QThread):
                 self.ended, self.waiting = False, None
                 self._mark(self.songs[0], 0.0, False)
         elif what == "device":
+            self.again = 0.0                # none would open: this one is tried at once
             if self.songs and self.sink is not None:
                 song, secs, _on = self._where()
                 self.heard = song
                 self._close()
                 self._restart(secs)
                 if self.on and not self._open():
-                    o._bad.emit(self.gen, "the output would not open")
+                    self._no_output()
         return True
 
     def _open_first(self) -> bool:
         """The output opened for the song at the head, at its own rate once that is known.
         False while it is not; an output that will not take the rate is opened at 48 kHz, the
-        song decoded to it again."""
+        song decoded to it again. A rate that opened before is not what is wrong, at first: the
+        output is gone (_no_output)."""
         head = self.songs[0]
         if head.dec is None or not head.dec.ready():
+            return False
+        if self.lost is not None and time.monotonic() < self.again:
             return False
         if not self.fixed:
             self.rate = head.dec.rate or RATE
@@ -837,14 +966,13 @@ class _Feed(QThread):
                 self.nxt.start(self.nxt.skip, self.rate, self.tempo, self.space)
         if self._open():
             return True
-        if self.rate != RATE:
+        if self.rate != RATE and (self.opened != self.rate or self.lost_n > 2):
             self.rate = RATE
             head.start(head.start_s, RATE, self.tempo, self.space)
             if self.nxt is not None:
                 self.nxt.start(self.nxt.skip, RATE, self.tempo, self.space)
             return False                    # opened next tick, when decoded at 48 kHz
-        self.on = False
-        self.o._bad.emit(self.gen, "the output would not open")
+        self._no_output()
         return False
 
     def tick(self) -> None:
@@ -866,10 +994,17 @@ class _Feed(QThread):
             elif head.dec.ready():
                 self.told = head
                 o._ready.emit(self.gen, head)
+        self._pace()
         if not self.on or head is None:
             self.last = None
             if not self.cmds and (head is None or head.dec is None or self.told is head):
                 self.t.stop()               # asleep until send()
+            return
+        if self.hold is not None and self.moving:
+            self.moving, self.began = False, time.monotonic()     # the new place is looked for often
+        why = self._stuck()
+        if why:
+            self._revive(why)
             return
         if self.sink is None and not self._open_first():
             return
@@ -891,6 +1026,10 @@ class _Feed(QThread):
         import enhancer
         return enhancer.ready()
 
+    def _fx_chunk(self) -> int:
+        """Frames given to the enhancer at once, at most: more as the queue is grown for being late."""
+        return max(FX_CHUNK, int(self.ahead * self.rate) // 2)
+
     def _write(self) -> None:
         o = self.o
         now = time.monotonic()
@@ -902,8 +1041,15 @@ class _Feed(QThread):
                 # (Not when it ran on time and the queue was short: a song only starting to decode.)
                 was, self.ahead = self.ahead, min(BUFFER_MOST, self.ahead * 2)
                 o._gap.emit(round(late, 3), round(late - was_q, 3), was, self.ahead)
+        if queued == 0 and self.moving:
+            self._await_sound()             # ran dry: what is written now is not heard yet
         free = min(self.sink.bytesFree() // 8, int(self.ahead * self.rate) - queued)
         wrote = False
+        chunk, dry = CHUNK, None            # dry: how long the first sound written came too late (s)
+        if self.chain is not None:
+            chunk = self._fx_chunk()
+            if free < FX_LEAST and queued > int(self.ahead * self.rate) // 2:
+                free, wrote = 0, True       # enough is queued: more at once later (not a short queue)
         fx, self.fx_next = self.fx_next, None
         if fx is not None and self.fx is not None:
             self.fx = fx
@@ -923,7 +1069,7 @@ class _Feed(QThread):
                 song.at = self.written
                 if len(self.songs) > 1:     # a new song in the stream: its own level at once
                     self.g = song.vol / self.R
-            most = min(free, CHUNK)
+            most = min(free, chunk)
             nxt = self.nxt
             if nxt is not None and nxt.fade > 0 and dec is not None:
                 left = self._frames_left(song, nxt.cut)
@@ -956,14 +1102,20 @@ class _Feed(QThread):
             if g1 == self.g:
                 out = x if g1 == 1.0 else x * np.float32(g1)
             else:
-                out = x * np.linspace(self.g, g1, k, dtype=np.float32)[:, None]
+                r = min(k, int(RAMP * self.rate))       # over RAMP, however long the piece is
+                out = x * np.float32(g1)
+                out[:r] = x[:r] * np.linspace(self.g, g1, r, dtype=np.float32)[:, None]
             self.g = g1
             if self.chain is not None:
                 out = self.chain.process(out)
+            if dry is None and self.chain is not None:
+                dry = time.monotonic() - now - queued / float(self.rate) if queued else 0.0
             self.io.write(out.tobytes())
             if o._tap_on:                   # before the volume, as Qt's tap has it: the visualiser reads loudness
-                pos = song.at_out(self.written - song.at, self.rate)
-                o._tapped.emit(self.gen, x.mean(axis=1).astype(np.float32).tobytes(), pos)
+                m = x.mean(axis=1).astype(np.float32)
+                for i in range(0, k, CHUNK):
+                    pos = song.at_out(self.written + i - song.at, self.rate)
+                    o._tapped.emit(self.gen, m[i:i + CHUNK].tobytes(), pos)
             self.written += k
             free -= k
         if self.ended and self.chain is not None and not self.flushed \
@@ -973,6 +1125,11 @@ class _Feed(QThread):
             n = self.chain.latency()
             self.io.write(self.chain.process(np.zeros((n, 2), np.float32)).tobytes())
             self.written += n
+        if dry is not None and dry > 0.01:
+            # The enhancer took longer than the queue lasted: as above, and not seen there, which
+            # times only the wait between two writes (2026-12-16: half the sound gone, nothing logged).
+            was, self.ahead = self.ahead, min(BUFFER_MOST, self.ahead * 2)
+            o._gap.emit(round(time.monotonic() - now, 3), round(dry, 3), was, self.ahead)
         self._mark_heard()
         q = self._queued()
         self.last = (time.monotonic(), q / float(self.rate), wrote)
@@ -1013,7 +1170,7 @@ class _Feed(QThread):
         if b.dec is None or (b.dec.done() and b.dec.avail() == 0):
             self._drop_fade()               # nothing to fade into: the stream ends as it would
             return 0
-        k = min(free, CHUNK, f["n"] - f["i"], b.dec.avail())
+        k = min(free, CHUNK if self.chain is None else self._fx_chunk(), f["n"] - f["i"], b.dec.avail())
         a_on = a.dec is not None and not a.dec.done()
         if a_on and not a.dec.eof:
             k = min(k, a.dec.avail())       # a still decoding: in step with it
@@ -1033,8 +1190,10 @@ class _Feed(QThread):
             out = self.chain.process(out)
         self.io.write(out.tobytes())
         if self.o._tap_on:
-            pos = b.at_out(self.written - b.at, self.rate)
-            self.o._tapped.emit(self.gen, mix.mean(axis=1).astype(np.float32).tobytes(), pos)
+            m = mix.mean(axis=1).astype(np.float32)
+            for i in range(0, k, CHUNK):
+                pos = b.at_out(self.written + i - b.at, self.rate)
+                self.o._tapped.emit(self.gen, m[i:i + CHUNK].tobytes(), pos)
         self.written += k
         f["i"] += k
         if f["i"] >= f["n"]:
@@ -1130,12 +1289,18 @@ class GaplessPlayer(QObject):
     advanced = pyqtSignal(object)
     next_failed = pyqtSignal(str)
     gap = pyqtSignal(float, float, float, float)    # late, silent, queue was, queue now (s)
+    stuck = pyqtSignal(str, float, int)             # opened again: why, from where (s), tries in a row
+    # No output opens: "lost" (still trying, the song waits where it is), then "back", or
+    # "gave up" (paused there), and how many seconds it has been.
+    no_output = pyqtSignal(str, float)
     # From the writer's thread; the slots they reach are this object's, so on the GUI thread.
     _gap = pyqtSignal(float, float, float, float)
+    _was_stuck = pyqtSignal(str, float, int)
     _crossed = pyqtSignal(int, object)
     _ready = pyqtSignal(int, object)
     _done = pyqtSignal(int)
     _bad = pyqtSignal(int, str)
+    _no_out = pyqtSignal(int, str, float)
     _next_bad = pyqtSignal(int, str)
     _tapped = pyqtSignal(int, bytes, float)
     _fx_bad = pyqtSignal(str)
@@ -1173,8 +1338,10 @@ class GaplessPlayer(QObject):
         self._ready.connect(self._on_ready)
         self._done.connect(self._on_done)
         self._bad.connect(self._on_bad)
+        self._no_out.connect(self._on_no_out)
         self._next_bad.connect(self._on_next_bad)
         self._gap.connect(self._on_gap)
+        self._was_stuck.connect(self.stuck)
         self._tapped.connect(self._on_tapped)
         self._fx_bad.connect(self._on_fx_bad)
         self._fade_began.connect(lambda gen, n: gen == self._gen and self.fade_began.emit(n))
@@ -1226,6 +1393,14 @@ class GaplessPlayer(QObject):
         self._beat.stop()
         self._set(self.M.MediaStatus.InvalidMedia, self.M.PlaybackState.StoppedState)
         self.errorOccurred.emit(None, why)
+
+    def _on_no_out(self, gen: int, what: str, secs: float) -> None:
+        """The song is fine, so its status stays: only "gave up" shows, as a pause."""
+        if gen != self._gen:
+            return
+        if what == "gave up" and self._go:
+            self.pause()
+        self.no_output.emit(what, secs)
 
     def _on_tapped(self, gen: int, data: bytes, pos: float) -> None:
         out = self._tap

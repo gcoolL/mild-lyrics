@@ -352,6 +352,7 @@ class Editor(QMainWindow):
         self.wave.lanes_all = bool(K.config().get("lanes_all", True))
         self.wave.show_loose = bool(K.config().get("wave_loose", True))
         self.wave.drag_edit = bool(K.config().get("wave_drag", True))
+        self.wave.scrubs = bool(K.config().get("wave_scrub", True))
         self._wave_scroll()
         self._beat_setup(K.config())
         self.wave.look = VL.look()
@@ -1611,6 +1612,8 @@ class Editor(QMainWindow):
         if "wave_drag" in changed:
             self.wave.drag_edit = bool(cfg.get("wave_drag", True))
             self.wave.unsetCursor()
+        if "wave_scrub" in changed:
+            self.wave.scrubs = bool(cfg.get("wave_scrub", True))
         if "out_delay" in changed:
             OD.mode = str(cfg.get("out_delay", "auto"))
         if "out_delay_ms" in changed:
@@ -2444,6 +2447,9 @@ class Editor(QMainWindow):
         self.track.setText(name or "nothing playing")
         self._who()
         self.start.refresh_track()
+        page = getattr(self, "_import_page", None)      # the import window's own, while open
+        if page is not None:
+            page.refresh_track()
         self.wave.length = self.player.duration()
         if self.player.kind == "spotify":
             got = self.player.audio_path()
@@ -2484,10 +2490,18 @@ class Editor(QMainWindow):
         if not meta["title"]:
             self.say("name the song first — Song info…, or type a title")
             return
-        words = [w for ln in self.doc.lines for g in ln.groups()
-                 for w in g.text().split()]
-        tid = self.player.track_id() if self.player.kind == "spotify" else ""
-        against = "Spotify" if self.player.kind == "spotify" else "the lyric"
+        # The player's length, Spotify id and stream are this song's only while
+        # it is on this very song: fetched under another, it was searched for
+        # at the other's length, and kept as it.
+        here = self.plays(meta["title"], meta["artist"])
+        spotify = self.player.kind == "spotify"
+        tid = self.player.track_id() if spotify and here else ""
+        mild = getattr(self.player, "_mild", dict)()
+        lasts = self.player.duration() if here else 0.0
+        about = self.doc.meta.get("Title")
+        ends = (self._doc_length() if not about or sources.same_cut(
+            meta["title"], meta["artist"], str(about), str(self.doc.meta.get("Artist") or ""))
+            else 0.0)
         kept = sources.LA._kept(tid or sources.audio_key(meta["artist"], meta["title"]))
 
         def done(path, err=None):
@@ -2516,17 +2530,22 @@ class Editor(QMainWindow):
 
         def job(say):
             say(f"searching SoundCloud and YouTube for “{meta['title']}”…")
-            return sources.audio_hits(meta["title"], meta["artist"],
-                                      meta["length"])
+            length, against = sources.song_length(
+                meta["title"], meta["artist"], lasts if spotify else 0.0,
+                "Mild Lyrics" if mild else "Spotify",
+                0.0 if spotify else lasts, ends)
+            return (sources.audio_hits(meta["title"], meta["artist"], length),
+                    length, against)
 
-        def got(hits, err):
+        def got(res, err):
+            hits, length, against = res or ([], 0.0, "")
             if err or not (hits or kept):
                 done("", err or "nothing found for that search")
                 return
             gated = [u for u, why in sources.audio_hits.gated
                      if why == sources.LA.GO_PLUS]
-            dlg = AudioPick(hits or [], meta["length"], against, kept, self,
-                            gated=len(gated))
+            dlg = AudioPick(hits or [], length, against, kept, self,
+                            gated=len(gated), ends=ends)
             if dlg.exec() != QDialog.DialogCode.Accepted or not dlg.chosen():
                 if then is not None:
                     then("")
@@ -2557,8 +2576,8 @@ class Editor(QMainWindow):
                 then("")
 
         # Mild Lyrics' own player streaming this song: that very stream, not a search.
-        own = str(getattr(self.player, "_mild", dict)().get("audio") or "")
-        if own.startswith(("http://", "https://")) and not ask:
+        own = str(mild.get("audio") or "")
+        if own.startswith(("http://", "https://")) and here and not ask:
             def job0(say):
                 say(f"taking “{meta['title']}” from Mild Lyrics…")
                 import stream_source
@@ -2606,16 +2625,18 @@ class Editor(QMainWindow):
             artist, _, rest = stem.partition(" - ") if " - " in stem \
                 else ("", "", stem)
             title = rest or stem
-        return {"title": title.strip(), "artist": artist.strip(),
-                "length": self.player.duration() or self._doc_length()}
+        return {"title": title.strip(), "artist": artist.strip()}
+
+    def plays(self, title: str, artist: str) -> bool:
+        """Whether the player is on this very song, in this version of it."""
+        name, by = self.player.title(), self.player.artist()
+        if self.player.kind == "local" and not by.strip() and " - " in name:
+            by, _, name = name.partition(" - ")         # a file's own name
+        return sources.same_cut(title, artist, name, by)
 
     def _doc_length(self) -> float:
-        """How long the song is, as far as the timed document knows.
-
-        Not nothing: `fetched` searches by length as well as by name, and a
-        document that has been timed to the end knows that number even when
-        no player is running to say it.
-        """
+        """Where the document's last timed word ends, 0 with none: the song is
+        at least that long."""
         ends = [s.end for ln in self.doc.lines for g in ln.groups()
                 for s in g.syls if s.timed and s.end is not None]
         return max(ends) if ends else 0.0
@@ -2645,7 +2666,7 @@ class Editor(QMainWindow):
                 return
             self.wave.env, length = res
             self.wave.length = length or self.player.duration()
-            if getattr(self.player, "kind", None) == "local":
+            if getattr(self.player, "kind", None) == "local" and self.wave.scrubs:
                 self.scrubber.load(self.player.heard())
             self.wave.update()
             self.say(f"waveform ready — {self.wave.length:.0f}s")
@@ -2865,15 +2886,17 @@ class Editor(QMainWindow):
             return
         dlg = QDialog(self)
         dlg.setWindowTitle("Import lyrics")
-        dlg.resize(720, 620)
+        # The new look's card is 720 at least, and its margins: at 720 it opened cut off at the right.
+        _fit_screen(dlg, T.px(900) if T.LOOK == "new" else 720, 620)
         page = StartPage(self, standalone=True, parent=dlg)
         page.loaded.connect(self.take_doc)
         page.refresh_track()
         box = QVBoxLayout(dlg)
         box.setContentsMargins(0, 0, 0, 0)
         box.addWidget(page)
-        self._import_window = dlg
+        self._import_window, self._import_page = dlg, page
         dlg.exec()
+        self._import_page = None
         gone, self._import_window = self._import_window, None
         if gone is not None:
             gone.setParent(None)
@@ -5103,8 +5126,11 @@ class Editor(QMainWindow):
             self.say(why + "; Spectrogram draws the song without them")
             return
 
+        quick = bool(K.config().get("voc_quick", False))
+
         def job(say):
-            got = vocalmap.VocalMap.build(path, stems=True, say=say, own=own)
+            got = vocalmap.VocalMap.build(path, stems=True, say=say, own=own,
+                                          quick=quick)
             # Worked out here, off the window's thread: the marks are a
             # second of pitch tracking, and asked for first by the strip's
             # paint they froze the editor for that second the moment the

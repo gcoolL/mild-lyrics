@@ -2001,8 +2001,6 @@ class Pages:
             self.say("That queue could not be played")
             return
         QTimer.singleShot(0, self.autoplay_fill)
-        if self.online:
-            self.pause_spotify()
         cur = self.player.current or {}
         self.say(f"Back to {cur.get('title', 'that queue')}")
 
@@ -3822,7 +3820,7 @@ class Pages:
             self.v.update()
 
     def play_station(self, st: dict) -> None:
-        """Tune in: the own player stands down, Spotify is paused, Radio Browser is told."""
+        """Tune in (whoever else plays is paused: LyricsView.station_starts); Radio Browser is told."""
         radio = self.v.radio
         if radio is None or self.offline:
             self.say("You're offline" if self.offline else "Radio is not available here")
@@ -3832,13 +3830,9 @@ class Pages:
                      else "Leave the listen-along first: a station cannot be shared")
             return
         self.release_pin_for("mild")
-        if self.player.active:
-            self.player.stand_down()
         if not radio.play(st):
             self.say("Qt Multimedia is not available, so stations cannot play here")
             return
-        if self.online:
-            self.pause_spotify()
         threading.Thread(target=lambda: _quiet(RDO.clicked, st.get("uuid", "")), daemon=True,
                          name="station-click").start()
         self.say(f"Tuned to {st.get('name', '')}")

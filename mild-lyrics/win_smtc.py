@@ -47,8 +47,9 @@ class WinSmtc:
 
     BUTTONS = {0: "Play", 1: "Pause", 6: "Next", 7: "Previous"}   # SystemMediaTransportControlsButton
 
-    def __init__(self, player, pkg: str, call, run_async, log=None) -> None:
+    def __init__(self, player, pkg: str, call, run_async, log=None, shown=None) -> None:
         self.player, self.pkg, self.call, self.run_async = player, pkg, call, run_async
+        self.shown = shown                     # () -> bool: whether a queue is on offer (mpris_player.Mpris)
         self.log = log or (lambda ev, **kw: None)
         self.inbox = _Inbox()
         self.inbox.pressed.connect(self._pressed)
@@ -74,7 +75,7 @@ class WinSmtc:
         if self._dead:
             return
         pl = self.player
-        if not pl.queue:
+        if not pl.queue or (self.shown is not None and not self.shown()):
             state = {"on": False}
             self._was = None
         else:

@@ -192,6 +192,7 @@ class Wave(QWidget):
         self._scrub = None          # time under the pointer while scrubbing, else None
         self._scrub_sent = None     # (when, time) of the last seek sent while scrubbing
         self.scrub_every = SCRUB_EVERY
+        self.scrubs = True          # dragging off the words scrubs; False: a press only seeks
         self.scrub_seeks = True     # seek while scrubbing; a scrub_began slot may say no
         self._scrub_timer = QTimer(self)
         self._scrub_timer.setSingleShot(True)
@@ -1300,7 +1301,11 @@ class Wave(QWidget):
         return min(t, self.length) if self.length > 0 else t
 
     def _scrub_start(self, x: float) -> None:
-        """A press off the words: seek there, and keep seeking while held."""
+        """A press off the words: seek there, and keep seeking while held
+        (only there with `scrubs` off: nothing is held, the song plays on)."""
+        if not self.scrubs:
+            self.seeked.emit(self._scrub_t(x))
+            return
         self._scrub = self.pos = self._scrub_t(x)
         self._scrub_sent = None
         self.scrub_seeks = True

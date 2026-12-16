@@ -493,3 +493,17 @@ No Intel VA-API driver is installed here (only radeonsi/nouveau/d3d12), so h264_
 Backups: `music_video.py.before-1214mvgpu`, `lyrics_gui.py.before-1214mvgpu`; new `video_gl.py`. Shared code (the GPU canvas is used on Windows too: DXGI's painter is flipped, which `draw` handles through `paintFlipped`), so send it to Windows. Not yet seen by the user in the real app.
 
 Later the same day: "some characters in the lyrics are getting messed up". Letters were sheared into diagonal stripes ("This", "Match point"). `video_gl` set `GL_UNPACK_ALIGNMENT` to 1 for the planes and left it there. Qt's GL engine uploads 8-bit pictures (Grayscale8, odd widths) assuming the default 4, so their rows slid sideways. Reproduced offscreen with a 301-wide Grayscale8 image drawn after a frame: striped (max diff 255), and identical after the fix (diff 0). `upload` now sets it back to 4.
+
+## 2026-12-15: a fan's film set to the song is no video (Fly Away)
+
+Reported: Fly Away (TheFatRat feat. Anjulie) showed "some random Minecraft video". The search's first result is TheFatRat's own upload (`cMg8KaMdDYo`), but it is a visualiser (`still_part` 0.82), so `find` passed it over, as decided on 2026-10-23. Next was `GQa-ESnI9ZI`, ZAMination's "“Alex and the Dragon” [VERSION A] Minecraft Animation Music Video", then Squared Media's "(Minecraft Animation) [Music Video]" and Erik GT's "Cars 3 TheFatRat Music Video". `ranked` takes a ✓ channel that calls it the official video, which is meant for labels, but `OFFICIAL` matches "music video" alone, and large fan animators have the ✓ too.
+
+Two checks now, both only for uploads that are not on the artist's own channel (`_by_artist`, collab co-owners included):
+- `FAN` in `ranked`: minecraft, roblox, fortnite, fnaf, gacha, sfm, amv/gmv/mmv/pmv, fan made/video/animation, parody, unofficial ("Unofficial Music Video" matched `OFFICIAL` too). Not where the song's own title has such a word. Logged as `fan:<word>`; no lookup.
+- `_other_kind` in `find`: a title without "official" whose YouTube category is known and is not Music is passed over, logged as `category:<name>`. The category comes from the page `stream()` already looks up for each candidate (`KIND`, beside `RATE`), so there is no extra ask.
+
+Categories looked up live: the three fan films are Film & Animation, Gaming and Film & Animation. The label uploads (1theK, HYBE LABELS, SMTOWN, JYP Entertainment, riserecords) are all Music. Enemy on League of Legends' own channel is Gaming, which is why a title saying "official" is let be.
+
+Fly Away → none now (the chosen Background shows). Believer, Palette (IU) and The Other Side (Memphis May Fire) came out unchanged in a live run. Known limit: a ✓ fan channel filing its film under Music, with none of the `FAN` words in the title, still passes. PICK_V 13→14. New tests/test_mv_fan_videos.py (8, offline, real search rows); the old finder fails it with `GQa-ESnI9ZI`. The older test_music_video / test_mv_* are not in the Linux tree, so they were not run.
+
+Backups: `music_video.py.before-1215fanvideo` and this note's. Not OS-gated: send to Windows. Not yet seen by the user in the real app.

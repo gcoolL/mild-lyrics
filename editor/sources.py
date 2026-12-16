@@ -425,6 +425,51 @@ def detect_roles(doc: M.Doc, alternate: bool = False) -> str:
 
 # --------------------------------------------------------------------------
 # --------------------------------------------------------------------------
+# Words in a title that make it another length, past lyric_sources' ALT_CUT.
+_LENGTH_WORDS = re.compile(r"\b(radio|edit|extended|mix|short|full|long|tv|movie|version|ver"
+                           r"|intro|outro|interlude|part|pt|medley)\b", re.I)
+
+
+def same_cut(title: str, artist: str, other: str, by: str) -> bool:
+    """Whether two titles and artists name one song in one version, as far as
+    names can say: "LED" is neither "LED (Live)" nor "LED (Radio Edit)"."""
+    if not (title or "").strip() or not (other or "").strip():
+        return False
+    if not LS._same_artist(by, artist)[1]:
+        return False
+    here, there = LS._kinds(title), LS._kinds(other)
+    if here and there and not here & there:
+        # One of them romanised or translated: the artist is all there is.
+        return bool(artist.strip() and by.strip())
+
+    def words(t: str) -> set:
+        return {w.lower() for w in _LENGTH_WORDS.findall(t)}
+    return (LS._same_song(title, other) and LS._same_song(other, title)
+            and words(title) == words(other))
+
+
+def song_length(title: str, artist: str, player: float = 0.0, said: str = "Spotify",
+                file: float = 0.0, ends: float = 0.0) -> tuple[float, str]:
+    """(how long this song is in seconds, who says so), (0, "") when nobody
+    does. `player`: the length of what is playing, 0 unless that is this very
+    song (same_cut). Then Apple Music's, then `file`: the open file's, which
+    may be the wrong copy that is being replaced. A length the lyric (its last
+    word at `ends`) does not fit in is another version's: passed over."""
+    def fits(sec: float) -> bool:
+        return sec > 0 and sec >= ends - 1.0
+    if fits(player):
+        return player, said
+    try:
+        card = LS.apple_song({"title": title, "artist": artist}).get("card") or {}
+    except Exception:                                   # noqa: BLE001
+        card = {}
+    sec = float(card.get("length") or 0.0)
+    if (fits(sec) and card.get("sure")
+            and same_cut(title, artist, card.get("title") or "", card.get("artist") or "")):
+        return sec, "Apple Music"
+    return (file, "the open file") if fits(file) else (0.0, "")
+
+
 def audio_key(artist: str, title: str) -> str:
     """A stable filename for a song with no track id: a slug of the names plus
     a hash."""

@@ -483,3 +483,7 @@ Tests: tests/test_sing_let_go.py. The wait and the unloading use fakes. The chil
 real model on a 15 s tone: stopped after the first chunk, the child exits within 5 s, and a new
 split of the same song finishes. Backups: `sing.py.before-1210singoff`,
 `local_player.py.before-1210singoff`.
+
+## 2026-12-15: an output that dies is opened again
+
+`_reopen`, as gapless_player's `_no_output` (see there, same date): a Sing player whose headset went stood still for good, and one that could not open its output told it as an error of the song. Constants doubled here (`LOST_STEP`, `LOST_FOR`), so numpy is still not imported with the module.

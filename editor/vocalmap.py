@@ -416,9 +416,10 @@ class VocalMap:
     @classmethod
     def build(cls, path: str, stems: bool = True, device: str = "auto",
               spare: float = 0.4, say=None, reuse: bool = True,
-              own: str = "") -> "VocalMap":
+              own: str = "", quick: bool = False) -> "VocalMap":
         """Separate `path`, or read back the last time it was separated.
-        `own`: a vocal somebody already has, used instead of separating."""
+        `own`: a vocal somebody already has, used instead of separating.
+        `quick`: separate with less overlap; a kept vocal is used either way."""
         import numpy as np
         tell = say or (lambda _m: None)
         store = cache_dir() / f"{_key(path)}{'' if stems else '-mix'}.npz"
@@ -455,7 +456,9 @@ class VocalMap:
                 del sep
             elif stems:
                 from .stem import separate
-                sep, srate = separate.vocal_apart(wave, rate, device, tell)
+                sep, srate = separate.vocal_apart(
+                    wave, rate, device, tell,
+                    separate.OVERLAP_QUICK if quick else separate.OVERLAP)
                 del wave
                 mono = audio.mono16k(sep, srate)
                 _keep_stem(path, sep, srate, tell)

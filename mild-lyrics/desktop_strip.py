@@ -738,7 +738,7 @@ class Strip(QWidget):
 
     def _playing(self) -> bool:
         try:
-            return bool(self.v.song_playing())
+            return bool(self.v.shown_playing())
         except Exception:                                   # noqa: BLE001
             return self.v.clock.status == "Playing"
 

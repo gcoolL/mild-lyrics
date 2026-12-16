@@ -328,3 +328,36 @@ Test: tests/test_local_loading_refetch.py. Not caused by the direct (glwindow) p
 spots (`_base`, `_apply_gain`). At volume 0 it gives 0 even with
 `_gain_one`, so a mute (such as following the editor) holds on a new stream
 that the desktop mixer has not set yet. See mixer_volume.md, same date.
+
+## 2026-12-15: two songs through each other
+
+Seen on Linux: Spotify played Space Cadet, and the taskbar's popup for Mild Lyrics offered its own restored queue
+(Made For Love) with a Play button. Play there started it over Spotify, and the window stayed on Spotify. Causes:
+
+- Nothing paused Spotify. Only `play_stream` and `queue_back` did (`Home.pause_spotify`), and only over the debug port.
+  Now every start asked for by hand goes through `LocalPlayer._starts` -> `starting` (`LyricsView.quiet_others`) ->
+  the transport's `quiet()`: Spotify and the player the window was on are paused, over the port, the bus, Windows'
+  media sessions or AppleScript. Other players (a video in a tab) play on. One song following another asks nothing.
+- A restored queue counts as paused for an hour (`restore`), so while its song loaded, `LocalOverlay.read` found Spotify
+  playing and handed the window back: the song then played with nothing in the window steering it. `_starts` clears
+  `_paused_at` first.
+- The queue stayed on offer (see mpris_player.md).
+
+Found by reading, same result: a link that landed after `stand_down` started the song over the player just picked (the
+song now waits, cued), and autoplay's songs landing after the window had moved on did too (`resume_after_end`).
+
+Spotify's sound runs on ~0.26 s after a pause, so that much can still overlap. Not covered: Spotify (or a browser)
+started by hand while the own player plays; both play then, as before.
+
+Tests: tests/test_two_players.py (private bus, stand-in Spotify); also the real window offscreen the same way, old code
+and new. Not tried: the real Spotify, Windows, macOS. Backups: `.before-1215quiet`.
+
+## 2026-12-15: a headset dropping out ended playback until a restart
+
+See gapless_player.md, same date, for the output itself. What made it last, in `_error`: the engine's "the output would not open" was taken for a dead link, so the good one was dropped and a new one asked for. YouTube answered the new ones 403 for 20 s each, three times over, and the song was given up on, though it lay whole in the store (kept 57 s earlier). Why it refused them is not known: the same lookup was served at once ten minutes later.
+
+- The engine's output is no longer the song's error (`_no_output`: logged; a toast only when it is paused). A kept file was deleted over it too, when it was the source.
+- A link that fails goes on from the kept file when there is one (`_kept_instead`, `local-to-kept`), one event-loop turn later, not inside Qt's error signal. A new link only when nothing is kept.
+- `_heard` stays at `_resume_at` while a new source loads. It took that source's 0:00, so the place was lost at the second failure.
+- Play on a song given up on (`_dead`: InvalidMedia) loads it again from its place (`_again`, `local-again`), tries counted afresh; a line clicked before that is the place. Played as it stood, the dead source ended at once and the queue moved on.
+- `_unasked_stop` leaves InvalidMedia alone: the error had been told, and it told it again.

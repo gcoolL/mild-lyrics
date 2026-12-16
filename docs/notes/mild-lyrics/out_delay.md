@@ -205,3 +205,14 @@ User: the playhead sometimes skipped slightly ahead. The live editor's follow lo
 Checked muted (playhead sampled every ~1 ms, 65 ms delay, 1x and 0.69x): seeks
 hold exactly at the target, nothing skips over 1 ms; a pause runs on 57 ms (1x)
 / 31 ms (0.69x), steps at most 2 ms; no step back anywhere.
+
+## 2026-12-15: read sooner, eased in, and half a block more
+
+Measured with a silent file on the laptop's speakers against the driver's own figure (`/proc/asound/.../status`, `delay`):
+
+- **Half a block.** PipeWire's Latency is from the start of a block; gapless_player's clock runs through its middle. At quantum 1024 the editor was 10-11 ms ahead of the driver. `delay(blocks=True)` adds half the quantum; only the editor's ffmpeg branch asks for it. Now within 0.5 ms (p5-p95 -1.7..+3.5). Mild Lyrics' own player still asks without: the user has an offset set by hand for it.
+- **The first play.** The first reading came before the stream existed and said 0, kept for 10 s: 33-46 ms ahead, then one step. Now `playing_to(device)` reads the output itself when it is chosen (its Latency at the set quantum), a stream counts only once it runs and is linked, and until one was read ("exact") it is read again every second.
+- **Which stream.** The one linked to the song's output first; a voice call's is no longer counted.
+- **Eased.** A changed reading is taken up over `EASE` 0.5 s, or at once if nobody asked for `UNSEEN` 0.5 s. Each kind of clock (`blocks` or not) has its own easing.
+
+Not measured: Bluetooth and the G435 (the radio is invisible to software: Calibrate), and any quantum but 1024.

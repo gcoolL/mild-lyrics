@@ -8712,3 +8712,48 @@ Backups: lyric_sources.py / lyrics_gui.py .before-1213reserve. Still to send to 
 - `spicy_bridge.py` and `docs/spicy-bridge/` are no longer referenced but left on disk.
 - Files: lyric_sources.py, lyrics_gui.py, doctor.py, mild-setup.py, README.md
   (backups `.before-1214relayonly`). Both OSes: send to Windows.
+
+## 2026-12-16 — A guest in the title made Spicy's search miss
+
+"StreetPass Millionaire (feat. hackerling)" (AQUASINE) showed lrc.red although Spicy has a community syllable
+sync: its search answers that title with another song (`related`), and "StreetPass Millionaire" with the song
+(`exact`). Reported for MusicBee; every player whose song has no Spotify id is affected. Over 13 known songs,
+"(feat. X)" was exact for all and a bare "ft. X" for none, while the title without the guest was exact for all.
+
+When the first search is not exact, `spicy_track_id` now asks for the title without the guest, by
+"Artist, Guest" (`_guest_moved`). That picks the version with the guest where one without exists too (Levitating
++ DaBaby, bad guy + Justin Bieber, Say So + Nicki Minaj: the artist alone gave the solo version when no length was
+sent). Spotify does not credit every guest, and an uncredited one can make the search answer nothing (a made-up
+guest on StreetPass Millionaire; five famous songs did not mind), so the artist alone is asked last. At most two
+requests more, only on a miss. An exact result counts only if it credits the guest or is within `SPICY_SAME_CUT`
+of the length. A "(Remix)" after "ft. X" stays in the title. `SP_V` 7 (stream_source) asks songs kept as "not on
+Spotify" again. Tests: tests/test_spicy_guest.py. Backups: *.before-1216feat. Both OSes: send to Windows.
+
+## 2026-12-16 — The version with the guest; a song refused for the limit is asked again
+
+73 releases that have several versions, looked up as players tag them: 0 wrong of 234 with the exact length, 14
+wrong of 702 with the length 1 s off or cut to whole seconds, 12 wrong of 229 with none. Most named the guest and
+still got the solo version ("bad guy" 194.1 s, with Justin Bieber 194.8 s). `_with_guests` now takes the exact
+results crediting the most named guests first. An answer crediting none of them is searched again with the guest
+as an artist, and stands only where that finds no version with them.
+
+505 (Arctic Monkeys) showed another source: a test run had spent the window (30 requests, counted per address).
+The song was never asked again, and the refusal was remembered 30 s when the window reset in 10. Now `_fail_wait`
+remembers a limit only until its reset, and the fetcher walks the song again then (`_spicy_reask`) if it is still
+the one on screen. Tests: tests/test_spicy_guest.py, tests/test_spicy_reask.py. Backups: lyric_sources.py
+.before-1216version, lyrics_gui.py .before-1216reask. Never measure against Spicy flat out while the app runs.
+
+## 2026-12-16 — The debug overlay says when Spicy blocks
+
+Every Spicy failure read "unreachable" in the overlay, and a refused search by name (songs with no Spotify id)
+left no "spicy" row at all. `spicy_why` now words the SpicyError: BLOCKED (Cloudflare's own page, code "blocked",
+found by `_cloudflare_blocked`; the relay turning its own pass down; a 401/403), bot check not passed, rate limited,
+server failed, unreachable. The fetcher keeps it in `_here.spicy_why`, and a failed search files it as a "spicy" ask.
+Tests: tests/test_spicy_block.py. Backups: *.before-1216block. Both OSes: send to Windows.
+
+## 2026-12-16 — No TTML could be read ("expected 4, got 0")
+
+The .before-1216version change added a second top-level `_credits` (a search row's artists), which replaced the one
+reading a TTML header, so `parse_ttml` raised for every document: live pushes from the editor, opening a file, and
+every source that hands over TTML. The new one is now `_row_credits`. tests/test_parse_ttml.py reads a pushed document
+and fails on any top-level name defined twice. Backups: *.before-1216credits. Both OSes: send to Windows.

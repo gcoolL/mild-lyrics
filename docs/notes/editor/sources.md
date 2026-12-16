@@ -391,3 +391,13 @@ Comments lifted out of `editor/sources.py` on 2026-08-23, before the work that f
 **line 397** — on `            continue`
 
 > the words do not add up; leave it be
+
+## 2026-12-15: which song the player's length belongs to
+
+The user: fetched songs' lengths are sometimes off, the version not being the one playing. The title and artist came from the lyric or the boxes, the length and the Spotify id from whatever the player was on. So a song was searched for at another's length, and its copy looked for and kept under the other's id; "From Mild Lyrics" asked the id-based sources for the song playing.
+
+- `same_cut()`: one song in one version, by names. `LS._same_song` both ways, plus `_LENGTH_WORDS` (radio edit, extended mix, ...), which it lets pass. Titles in different scripts go by the artist.
+- `song_length()`: the player's where it is on this very song, then Apple Music's, then the open file's (it may be the wrong copy being replaced), else unknown. A length the lyric's last word does not fit in is passed over. The lyric's end is no longer searched for as if it were the length: every right copy read "length off".
+- `Editor.plays()` guards the length, the id, the kept copy and Mild Lyrics' own stream in `fetch_audio`, and `StartPage.meta()` for the lyrics.
+
+Copies kept under the wrong id before this stay there: "Fetch again" replaces one. Two releases with the same name and artist still cannot be told apart. Tests: tests/test_editor_song.py. Backups `.before-1215stuck`.

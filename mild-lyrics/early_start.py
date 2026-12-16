@@ -50,10 +50,11 @@ def _port(argv: list[str]) -> int:
 
 
 def _font_setting(LS) -> str:
-    """The Font setting's family, roughly as split_font reads it ("Outfit:900" -> Outfit)."""
+    """The Font setting's family, without its weight ("Outfit:900" -> Outfit)."""
     try:
+        from local_fonts import split_font
         got = json.loads((LS.config_root() / "gui.json").read_text(encoding="utf-8"))
-        return str(got.get("font") or "").rpartition(":")[0] or str(got.get("font") or "")
+        return split_font(str(got.get("font") or ""))[0]
     except Exception:                                    # noqa: BLE001
         return ""
 
@@ -111,7 +112,11 @@ def begin(argv: list[str]) -> None:
             _APP.append(app)
             GC.settle_fonts(app)
             fonts = LS.cache_root() / "fonts"
-            fams = GC.register_fonts(fonts) + [_font_setting(LS), "Segoe UI"]
+            fams = GC.register_fonts(fonts)
+            own = _font_setting(LS)
+            if own and own + GC.ALIAS not in fams:       # not downloaded: installed here?
+                fams.append(GC.register_local(own) or own)
+            fams.append("Segoe UI")
             _warm_fonts(fonts, [f for f in dict.fromkeys(fams) if f])
     except Exception:                                    # noqa: BLE001
         pass

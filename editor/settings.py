@@ -108,6 +108,9 @@ def sections(classic: bool = True) -> list[tuple[str, list[tuple]]]:
              "The full mix. No demucs needed."),
             ("Start with the vocal view on", "vocal_on", "bool", None, False,
              "Isolates the vocal when a song opens. Needs demucs."),
+            ("Faster separation", "voc_quick", "bool", None, False,
+             "About a sixth less work, a slightly rougher vocal. Counts from "
+             "the next song separated."),
             ("Brightness", "voc_bright", "num", (0.0, 100.0, 5.0, 0, "%"),
              50.0, ""),
             ("Contrast", "voc_contrast", "num", (0.0, 100.0, 5.0, 0, "%"),
@@ -193,6 +196,8 @@ def sections(classic: bool = True) -> list[tuple[str, list[tuple]]]:
             ("Remember the speed", "rate_keep", "bool", None, False, ""),
             ("Remember the volume", "volume_keep", "bool", None, True,
              "Local files only."),
+            ("Scrub on the waveform", "wave_scrub", "bool", None, True,
+             "Off: a click still jumps there, dragging does nothing."),
             ("Hear audio while scrubbing", "scrub_audio", "bool", None, True,
              "Dragging the playhead on the waveform plays the song under it, "
              "at the speed you drag. Local files only."),

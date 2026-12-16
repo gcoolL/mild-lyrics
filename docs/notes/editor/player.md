@@ -475,3 +475,31 @@ Comments lifted out of `editor/player.py` on 2026-08-23, before the work that fo
 > about to go. Without this the position kept advancing for a quarter
 > of a second after a pause -- the player's poll interval -- and
 > anything stamped in that window was late by however long it took.
+
+## 2026-12-15: the timeline against the sound
+
+Local files: see gapless_player.md and out_delay.md of the same date. With Spotify (lyrics_gui.md, same date):
+
+- `_steady`: one clock at 1x, pulled to the readings over `LOCK` 0.3 s, whole past `SNAP` 0.5 s and after anything that is not plain playing. Taken as they came, the readings hopped it back up to 6.6 ms, 63 times in two minutes; now none over 3 ms.
+- `DRAIN` 0.258: after a pause the playhead glides on to where the sound stops (`gliding`, as LocalPlayer's). It froze at the press, then jumped ahead by that much.
+- `LAND` 0.13, `START`, `START_MOVED`: a seek or a play is waited for as long as its sound takes. It ran ahead and was then dragged back over a second or two.
+- `_assumption` settles on its own clock's reading where no player is linked; it used to run its full 1.5 s.
+- `_Pump` reads 33 times a second (Spotify stands still only ~0.1 s, lyrics_gui.md `_stands`) while this clock is the one timed against, 50 while it waits at a seek, 4 otherwise.
+
+`keytime.QUIET_MS` is 5 on Linux since the same day: keytime.md.
+
+## 2026-12-15: back on Spotify from a local file, the words 0.25 s late
+
+A Windows recording (Spotify over its port, Mild Lyrics open): after Spotify -> local file -> Spotify, the words ran a constant 0.24 s behind the voice from the first play until a line was clicked. Measured by matching the recording's sound to the waveform the editor drew: 0.00 s off on the first Spotify stretch (after a click), 0.24 on the second. The sound itself started for 30 ms, cut out and started again.
+
+Every switch makes a new `SpotifyPlayer`, so a new `Clock`, and a clock that finds Spotify paused sends a seek at the next play (`_reseek`, "a jump before we came may be stuck"). It seeks to Spotify's own position, which has just leapt ~0.27 s on. Mild Lyrics' clock had watched the pause, takes that leap for no sound, and takes off up to its 0.25 s cap. The editor's seek had made the leap real.
+
+Now `Clock.kept_by`, set by the editor to `_player_keeps`: while a running Mild Lyrics is on the same Spotify song (link state under LINK_STALE old, not its own player), only its clock re-sends. It is asked at the play, not when the pause is found: the link may not have said anything yet then. The editor alone re-sends as before. follow.log: `clock-reseek-left`. Not over the session bus, where a paused find arms nothing.
+
+### A short move while Spotify is paused
+
+Over the port, a seek of under STOP_NEAR (0.5 s) made in the editor while Spotify is paused was taken by Mild Lyrics' clock as pause bookkeeping: the words and the editor's own playhead (it follows the link) went back to the old place, and after a move back of 0.2-0.45 s they stayed 0.15-0.4 s off after play too. Simulated, not recorded.
+
+`SpotifyPlayer.seek` now says where it sent Spotify, and when (`Link.sought`, extra fields on the `state` request it made anyway, so a Mild Lyrics from before this just answers). `Clock.sought` puts that clock where a seek of its own would. The time is the editor's own (perf_counter, mono()'s clock), taken before the seek is sent: dated on arrival, Spotify's true readings could be older than it and were refused for SEEK_GRACE.
+
+Not done: telling a move from bookkeeping by the paused position moving later, as `_at_rest` does over the bus. Whether it stays put over the port is unmeasured. So a short move made in Spotify's own window while paused is still missed.

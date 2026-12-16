@@ -34,7 +34,7 @@ FAKE_TAPS = ((0.013, 0.6), (0.023, -0.4))   # (seconds, gain) of the mid copies 
 MONO_DB = -40.0                 # side this far under the mid: the song is mono
 XTC_DELAY = 0.15e-3             # laptop speakers: how much later the far speaker reaches an ear
 XTC_MOST = 0.6                  # how much of the crosstalk is cancelled at "100%"
-BLOCK = 512                     # frames worked on at once inside (the room's FFT partition)
+BLOCK = 512                     # frames worked on inside are a multiple of this (the room's FFT partition)
 LOOK = 128                      # frames the limiter looks ahead
 LATENCY = BLOCK + LOOK
 CEILING = 0.98                  # the limiter's most: -0.18 dBFS
@@ -538,29 +538,30 @@ class _Glide:
 
 
 class _Ols:
-    """Uniform-partitioned overlap-save convolution of [n, 2] blocks of `size` frames with `ir`
-    (complex64: a room does not need more)."""
+    """Uniform-partitioned overlap-save convolution of [k * size, 2] frames with `ir`
+    (complex64: a room does not need more). All k partitions are worked on in the same few calls."""
 
     def __init__(self, ir: np.ndarray, size: int) -> None:
         P = max(1, -(-len(ir) // size))
         pad = np.zeros((P * size, 2), np.float32)
         pad[:len(ir)] = ir
         parts = pad.reshape(P, size, 2)
-        self.H = np.fft.rfft(np.concatenate([parts, np.zeros_like(parts)], axis=1), axis=1).astype(np.complex64)
-        self.X = np.zeros_like(self.H)
-        self.prev = np.zeros((size, 2), np.float32)
-        self.size, self.i = size, 0
+        H = np.fft.rfft(np.concatenate([parts, np.zeros_like(parts)], axis=1), axis=1).astype(np.complex64)
+        self.H = H[::-1].copy()                         # last partition first, as the spectra lie
+        self.X = np.zeros_like(H[1:])                   # the spectra of the P - 1 blocks before, oldest first
+        self.prev = np.zeros((1, size, 2), np.float32)
+        self.size = size
 
     def run(self, x: np.ndarray) -> np.ndarray:
-        P = len(self.H)
-        self.i = (self.i - 1) % P                       # the newest spectrum at i, older after it
-        self.X[self.i] = np.fft.rfft(np.concatenate([self.prev, x]), axis=0)
-        self.prev = np.array(x, np.float32)           # a copy: the caller reuses its buffer
-        k = P - self.i                                  # X[i:] meets H[:k], X[:i] meets H[k:]
-        Y = (self.X[self.i:] * self.H[:k]).sum(axis=0)
-        if self.i:
-            Y += (self.X[:self.i] * self.H[k:]).sum(axis=0)
-        return np.fft.irfft(Y, n=2 * self.size, axis=0)[self.size:]
+        P, S = len(self.H), self.size
+        new = np.array(x, np.float32).reshape(-1, S, 2)     # a copy: the caller reuses its buffer
+        k = len(new)
+        old = np.concatenate([self.prev, new[:-1]])
+        self.prev = new[-1:].copy()
+        X = np.concatenate([self.X, np.fft.rfft(np.concatenate([old, new], axis=1), axis=1).astype(np.complex64)])
+        self.X = X[k:]
+        Y = np.einsum("kfcp,pfc->kfc", np.lib.stride_tricks.sliding_window_view(X, P, axis=0), self.H)
+        return np.fft.irfft(Y, n=2 * S, axis=1)[:, S:].reshape(-1, 2)
 
 
 class _Room:
@@ -580,16 +581,21 @@ class _Room:
         self.at = 0
 
     def run(self, x: np.ndarray) -> np.ndarray:
-        B, T = len(x), self.TAIL
+        """Any whole number of BLOCKs."""
+        T = self.TAIL
         y = self.head.run(x)
         if self.tail is None:
             return y
-        y = y + self.due[self.at:self.at + B]
-        self.gather[self.at:self.at + B] = x
-        self.at += B
-        if self.at >= T:
-            self.due = self.tail.run(self.gather).astype(np.float32)
-            self.at = 0
+        i = 0
+        while i < len(x):                                # up to the end of each big block
+            n = min(len(x) - i, T - self.at)
+            y[i:i + n] += self.due[self.at:self.at + n]
+            self.gather[self.at:self.at + n] = x[i:i + n]
+            self.at += n
+            i += n
+            if self.at >= T:
+                self.due = self.tail.run(self.gather).astype(np.float32)
+                self.at = 0
         return y
 
 
@@ -747,17 +753,20 @@ class Chain:
                 st.reset()
 
     def process(self, x: np.ndarray) -> np.ndarray:
-        """float32 [n, 2] in, float32 [n, 2] out, LATENCY frames later."""
+        """float32 [n, 2] in, float32 [n, 2] out, LATENCY frames later.
+
+        All whole BLOCKs of it go through in one pass. Every numpy call here lets go of Python's
+        lock and waits for it again, up to ~1 ms each while the window draws the lyrics: a BLOCK
+        (10.7 ms) at a time that was 0.36x real time, and half the sound was missing (2026-12-16).
+        The calls are as many for 8192 frames as for 512, so give it long pieces."""
         n = len(x)
         if n == 0:
             return np.zeros((0, 2), np.float32)
         self.inbuf = np.concatenate([self.inbuf, np.asarray(x, np.float64).reshape(-1, 2)])
-        done = []
-        while len(self.inbuf) >= BLOCK:
-            blk, self.inbuf = self.inbuf[:BLOCK], self.inbuf[BLOCK:]
-            done.append(self._block(blk))
-        if done:
-            self.outbuf = np.concatenate([self.outbuf] + done)
+        k = len(self.inbuf) // BLOCK * BLOCK
+        if k:
+            blk, self.inbuf = self.inbuf[:k], self.inbuf[k:]
+            self.outbuf = np.concatenate([self.outbuf, self._block(blk)])
         out, self.outbuf = self.outbuf[:n], self.outbuf[n:]
         return out.astype(np.float32)
 
@@ -786,12 +795,17 @@ class Chain:
             m = m[:, None] if isinstance(m, np.ndarray) else m
             x = x * (1 - m * 0.5) + wet * m
         for stage in self.stages:
-            try:
-                y = stage(x)
-                if y is not None and y.shape == x.shape and np.all(np.isfinite(y)):
-                    x = y
-            except Exception:           # a plugin's fault never stops the sound
-                pass
+            parts = []                  # a plugin gets a BLOCK at a time, whatever came in
+            for i in range(0, B, BLOCK):
+                p = x[i:i + BLOCK]
+                try:
+                    y = stage(p)
+                    if y is not None and y.shape == p.shape and np.all(np.isfinite(y)):
+                        p = y
+                except Exception:       # a plugin's fault never stops the sound
+                    pass
+                parts.append(p)
+            x = np.concatenate(parts)
         m = [g.take(B) for g in self.mat]
         if any(isinstance(v, np.ndarray) for v in m) or tuple(m) != IDENTITY:
             m = [v[:, None] if isinstance(v, np.ndarray) else v for v in m]

@@ -137,3 +137,25 @@ registers itself is only its default face and FreeType over-bolds it (lyrics_gui
 file registered before its weights came is taken back out (`removeApplicationFont`).
 `_REGISTERED` keeps each file's id; `families_of(path)` gives what a family file was registered
 as. Used by the window, early_start and the editor (editor/theme.md).
+
+## 2026-12-15: installed fonts loaded from their own files (`register_local`)
+
+Reported: on Windows, Font set to "SF Pro Rounded bold" with the font installed, and everything drawn in Segoe UI. And on Linux, Outfit installed from Google Fonts' zip drew smeared. Both are Qt 6.12.1:
+
+- **Windows, FreeType engine** (`platform_args`). `QWindowsFontDatabaseFT` lists a family only if a value under the registry's `Fonts` key, less "(TrueType)", is the face's name as GDI gives it. Any other name and the family is not there (QTBUG-136804, open). The reporter's "Downloaded fonts 432 B" was `fallback-warm.svg` alone, written for "SF Pro Rounded bold" and Segoe UI.
+- **A variable font installed on the system.** Its face is taken for the file's default weight (`calculateActualWeight` reads OS/2: 100 for Outfit), so any bold under 64 px is thickened on top of the bold its axis has. Ink of one line at 40 px, weight 700: 8369 installed, 6336 as it should be; from 64 px up both 6340. Text either side of 64 px looked like two fonts.
+
+Loaded with `addApplicationFontFromData` Qt registers the file's named instances and knows each one's weight, which is how the downloaded fonts are loaded since 12-12. So `register_local(family)` does that with an installed family's files (`local_fonts.files_of`), under its `ALIAS`. Order in `first_family` and `resolve_font`: downloaded, installed and loaded by us, then Qt's own list. Linux does it for variable fonts only, as Qt draws installed static ones right. `WINDOWS_OWN` are left to Qt.
+
+`renamed` takes the untouched tables' checksums from the file instead of adding them up: byte for byte the same on 71 fonts, 316 -> 15 ms for 17 MB.
+
+On the reporter's machine: `python local_fonts.py "SF Pro Rounded"` says what is listed, what would be loaded and what Qt lists.
+
+Run with Windows Python 3.13 and PyQt6 6.12.1 under Wine 11.23 (the `windows` platform, FreeType), fonts put in the registry by hand. Not yet seen on a real Windows, nor with SF Pro Rounded itself:
+
+| installed | Qt's own | loaded by us |
+|---|---|---|
+| static family, named "… (OpenType)" in the registry | not listed, drawn in Tahoma | right, every weight |
+| the same, "… (TrueType)" | listed; 400 drawn in bold | right |
+| Outfit variable, 40 px bold | 8371 with the axis, 3709 by setWeight alone | 6336 both |
+| Outfit variable, 72 px bold | 6342 with the axis, 1533 (Thin) by setWeight alone | 6342 both |

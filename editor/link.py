@@ -105,6 +105,11 @@ class Link(QObject):
     def ask_state(self) -> None:
         self._send({"cmd": "state"})
 
+    def sought(self, pos: float, tid: str, at: float) -> None:
+        """ask_state, saying too that this editor sent Spotify to `pos` (its own seconds) at `at`
+        (perf_counter). Part of `state`: a player from before this answers it as ever."""
+        self._send({"cmd": "state", "sought": float(pos), "tid": str(tid), "at": float(at)})
+
     def ask_doc(self, own: bool = True) -> bool:
         """Ask the player for lyrics. `own` asks for the song's own document
         rather than the screen (which may be ours); older players need the

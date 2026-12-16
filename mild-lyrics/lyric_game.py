@@ -434,10 +434,10 @@ class Run:
         u = max(0.8, min(1.6, min(W / 1440.0, H / 900.0)))
         big = QFont(self.v.family)
         big.setPixelSize(int(30 * u))
-        big.setWeight(QFont.Weight.Bold)
+        self.v._weigh(big, QFont.Weight.Bold)
         small = QFont(self.v.family)
         small.setPixelSize(int(14 * u))
-        small.setWeight(QFont.Weight.DemiBold)
+        self.v._weigh(small, QFont.Weight.DemiBold)
         fm = QFontMetricsF(big)
         space = fm.horizontalAdvance(" ")
         widths = [fm.horizontalAdvance(t) for t, _s in words]
@@ -455,7 +455,7 @@ class Run:
         own = g.own_shown()                 # a romanised line: as written, small, over what is typed
         ownf = QFont(self.v.family)
         ownf.setPixelSize(int(20 * u))
-        ownf.setWeight(QFont.Weight.DemiBold)
+        self.v._weigh(ownf, QFont.Weight.DemiBold)
         own_h = QFontMetricsF(ownf).height() * 1.2 if own else 0.0
         own_w = min(most, QFontMetricsF(ownf).horizontalAdvance(own)) if own else 0.0
         cw = max([w for _r, w in rows] + [420 * u, own_w]) + 56 * u

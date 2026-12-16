@@ -15,20 +15,75 @@ import time
 MODES = ("auto", "off")
 mode = "auto"
 REFRESH = 10.0          # seconds between readings, while someone asks
+REFRESH_FIRST = 1.0     # ...until one was read off a playing stream
 MOST = 0.5              # past this a reading is a fault, not a delay
+EASE = 0.5              # seconds a changed reading is taken up over, while playing
+UNSEEN = 0.5            # not asked for this long: nobody is watching, taken at once
 
-_got = {"sec": 0.0, "at": -1e9, "ok": False, "busy": False}
+# `ok`: something was read. `exact`: off a stream of ours, not only the output's own word.
+# `block`: seconds of sound the output takes at once.
+_got = {"sec": 0.0, "block": 0.0, "at": -1e9, "ok": False, "busy": False, "exact": False}
+_out = {"name": ""}     # the output the song goes to, its PipeWire node name
+# Each kind of clock's own (delay's `blocks`): what it was last told, easing.
+_shown = {k: {"from": 0.0, "to": 0.0, "t0": -1e9, "seen": -1e9} for k in (False, True)}
+_lock = threading.Lock()
 
 
-def delay() -> float:
+def delay(blocks: bool = False) -> float:
     """Seconds of output delay now (0 when off, unmeasured or not PipeWire).
-    Never waits: a stale reading is refreshed on a thread."""
+    Never waits: a stale reading is refreshed on a thread, and one that changed
+    is eased in, so the words and the playhead never step with it.
+    `blocks`: for a clock that counts what the output has taken
+    (gapless_player). PipeWire's figure is from the start of a block, such a
+    clock runs through the middle of it: half a block more (2026-12-15, against
+    the speakers' driver)."""
     if mode == "off" or not sys.platform.startswith("linux"):
         return 0.0
-    if time.monotonic() - _got["at"] > REFRESH and not _got["busy"]:
+    now = time.monotonic()
+    if now - _got["at"] > (REFRESH if _got["exact"] else REFRESH_FIRST):
+        _ask()
+    return _eased(now, blocks)
+
+
+def _ask() -> None:
+    if not _got["busy"]:
         _got["busy"] = True
         threading.Thread(target=_refresh, name="out-delay", daemon=True).start()
-    return _got["sec"] if _got["ok"] else 0.0
+
+
+def _eased(now: float, blocks: bool = False) -> float:
+    with _lock:
+        s, sec = _shown[blocks], (_got["sec"] + (_got["block"] / 2.0 if blocks else 0.0) if _got["ok"] else 0.0)
+        watched = now - s["seen"] <= UNSEEN
+        s["seen"] = now
+        if sec != s["to"]:
+            s["from"] = _at(s, now) if watched else sec
+            s["to"], s["t0"] = sec, now
+        return _at(s, now)
+
+
+def _at(s: dict, now: float) -> float:
+    k = (now - s["t0"]) / EASE
+    if k >= 1.0:
+        return s["to"]
+    return s["from"] + (s["to"] - s["from"]) * max(0.0, k)
+
+
+def playing_to(device) -> None:
+    """The song's output (a QAudioDevice) is, or is about to be, opened: its
+    delay is read now where it is not known, so the first seconds of a song are
+    not timed without one. Any thread; never waits."""
+    if mode == "off" or not sys.platform.startswith("linux"):
+        return
+    try:
+        name = bytes(device.id()).decode("utf-8", "replace")
+    except Exception:                                   # noqa: BLE001
+        return
+    if name != _out["name"]:
+        _out["name"], _got["exact"] = name, False
+        _got["at"] = -1e9
+    if not _got["exact"]:
+        _ask()
 
 
 LOSSLESS = frozenset({".wav", ".flac", ".aif", ".aiff", ".w64", ".wv", ".ape"})
@@ -88,13 +143,16 @@ def said() -> str:
 
 
 def _refresh() -> None:
+    name = _out["name"]
     try:
-        got = measure()
+        got, exact, block = _read(os.getpid(), name)
     except Exception:                                   # noqa: BLE001
-        got = None
-    if got is not None:
-        _got["sec"], _got["ok"] = got, True
-    _got["at"], _got["busy"] = time.monotonic(), False
+        got, exact, block = None, False, 0.0
+    if name == _out["name"]:                # else read off the output before this one
+        if got is not None:
+            _got["sec"], _got["block"], _got["ok"], _got["exact"] = got, block, True, exact
+        _got["at"] = time.monotonic()
+    _got["busy"] = False
 
 
 def _run(*cmd: str) -> str:
@@ -118,38 +176,73 @@ def _live_quantum(driver: int) -> tuple[int, int] | None:
 
 
 def measure(pid: int | None = None) -> float | None:
-    """Seconds from this process's playback streams to the device: their
-    downstream Latency param (quantum, samples, ns) at the live quantum.
-    None when there is no such stream to read."""
-    pid = os.getpid() if pid is None else pid
+    """Seconds from this process's playback streams to the device. None when
+    there is no such stream to read."""
+    got, exact, _block = _read(os.getpid() if pid is None else pid, "")
+    return got if exact else None
+
+
+def _read(pid: int, out: str) -> tuple[float | None, bool, float]:
+    """(seconds to the device, whether a stream of ours said so, seconds of
+    sound the graph takes at once). Only streams
+    that run and are linked: one just made says 0 until it is. The ones to the
+    output `out` (its node name) first: a voice call's is not the song's. With
+    none yet, the output's own word at the quantum the graph is set to."""
     text = _run("pw-dump")
     if not text:
-        return None
+        return None, False, 0.0
     objs = json.loads(text)
-    settings = {}
+    meta: dict = {}
     for o in objs:
-        if o.get("type", "").endswith("Metadata") and (o.get("props") or {}).get("metadata.name") == "settings":
-            settings = {m.get("key"): m.get("value") for m in o.get("metadata") or []}
-    best = None
+        if o.get("type", "").endswith("Metadata"):
+            name = (o.get("props") or {}).get("metadata.name")
+            meta[name] = {m.get("key"): m.get("value") for m in o.get("metadata") or []}
+    settings = meta.get("settings") or {}
+    nodes, links = {}, {}
     for o in objs:
         info = o.get("info") or {}
-        p = info.get("props") or {}
-        if p.get("media.class") != "Stream/Output/Audio" or str(p.get("application.process.id")) != str(pid):
-            continue
-        lat = [x for x in (info.get("params") or {}).get("Latency") or [] if x.get("direction") == "Input"]
-        if not lat:
-            continue
-        x = lat[0]
-        live = _live_quantum(int(p.get("node.driver-id", -1)))
-        q, rate = live or (int(settings.get("clock.force-quantum") or 0)
-                           or int(settings.get("clock.quantum") or 1024),
-                           int(settings.get("clock.rate") or 48000))
-        sec = ((x.get("minQuantum", 0) + x.get("maxQuantum", 0)) / 2.0 * q
-               + (x.get("minRate", 0) + x.get("maxRate", 0)) / 2.0) / rate \
-            + (x.get("minNs", 0) + x.get("maxNs", 0)) / 2e9
-        if 0.0 <= sec <= MOST:
-            best = sec if best is None else max(best, sec)
-    return best
+        if o.get("type", "").endswith("Node"):
+            nodes[o.get("id")] = info
+        elif o.get("type", "").endswith("Link"):
+            links.setdefault(info.get("output-node-id"), set()).add(info.get("input-node-id"))
+
+    def prop(i, key: str) -> str:
+        return str(((nodes.get(i) or {}).get("props") or {}).get(key))
+
+    mine = [i for i in nodes if prop(i, "media.class") == "Stream/Output/Audio"
+            and prop(i, "application.process.id") == str(pid)
+            and nodes[i].get("state") == "running" and links.get(i)]
+    mine = [i for i in mine if any(prop(t, "node.name") == out for t in links[i])] or mine
+    secs = [x for x in (_latency(nodes[i], settings, True) for i in mine) if x is not None]
+    if secs:
+        sec, block = max(secs)
+        return sec, True, block
+    if not out:
+        said = (meta.get("default") or {}).get("default.audio.sink")
+        out = str(said.get("name") or "") if isinstance(said, dict) else ""
+    for i in nodes:
+        if out and prop(i, "node.name") == out and prop(i, "media.class") == "Audio/Sink":
+            sec, block = _latency(nodes[i], settings, False) or (None, 0.0)
+            return sec, False, block
+    return None, False, 0.0
+
+
+def _latency(info: dict, settings: dict, live: bool) -> tuple[float, float] | None:
+    """A node's downstream Latency param (quantum, samples, ns) and the quantum,
+    in seconds, at the one its driver runs at now (`live`) or the one that is
+    set."""
+    lat = [x for x in (info.get("params") or {}).get("Latency") or [] if x.get("direction") == "Input"]
+    if not lat:
+        return None
+    x = lat[0]
+    now = _live_quantum(int((info.get("props") or {}).get("node.driver-id", -1))) if live else None
+    q, rate = now or (int(settings.get("clock.force-quantum") or 0)
+                      or int(settings.get("clock.quantum") or 1024),
+                      int(settings.get("clock.rate") or 48000))
+    sec = ((x.get("minQuantum", 0) + x.get("maxQuantum", 0)) / 2.0 * q
+           + (x.get("minRate", 0) + x.get("maxRate", 0)) / 2.0) / rate \
+        + (x.get("minNs", 0) + x.get("maxNs", 0)) / 2e9
+    return (sec, q / rate) if 0.0 <= sec <= MOST else None
 
 
 if __name__ == "__main__":

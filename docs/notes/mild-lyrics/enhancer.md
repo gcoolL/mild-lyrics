@@ -245,3 +245,24 @@ off. So off with System-wide on stops the PipeWire child again and hands the def
 switch is slower there (every app's stream moves), as before. Kept: the in-app chain staying put
 (gapless "fxs"), and enhancer_pw.shape ignoring room_mix (room level to 0 no longer restarts the
 child). 92 tests OK.
+
+## 2026-12-16: half the sound missing while the lyrics are on screen
+
+Reported with bass +12, clarity -6, compressor and hall at 100%. Seen live: pw-top counted ~23.5
+errors a second on the app's stream, of 47 cycles (half), and follow.log had nothing.
+
+- Cause: every numpy/scipy call in the chain lets go of Python's lock and waits up to ~1 ms to get
+  it back while the window thread draws. The chain ran all its calls for each 512 frames (10.7 ms).
+  Those settings: 15x real time with the window idle, 0.36x with it fully busy. Room off: 0.7x. The
+  settings were not at fault.
+- `Chain.process` now takes all whole BLOCKs in one pass (`_Ols` does k partitions at once; plugin
+  stages still get 512 at a time). Same output within 4e-7; 58x idle, 1.46x busy at 8192 frames.
+- gapless_player: pieces of `FX_CHUNK` 8192 (half the kept queue once that has grown), none under
+  `FX_LEAST` 4096 while half the queue is there. sing.py the same way.
+- The gap detector timed only the wait between writes. A write slower than the queue now counts too:
+  logged as local-gap-late, and the queue is doubled (up to 1 s).
+- The level ramp is over RAMP, not over the whole piece (170 ms with long ones; caught by tests).
+- The visualiser's tap still gets 2048 frames at a time.
+- Real player, muted, window thread fully busy: before, 5.2 s of song in 15 s and 544 errors;
+  after, in step, 0-7 errors.
+- Backups `.before-1216batch` (enhancer, gapless_player, sing). Shared code: goes to Windows.

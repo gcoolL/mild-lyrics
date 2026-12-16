@@ -28,6 +28,8 @@ STEP = CHUNK - N_FFT         # ...and the samples of them that are kept: a chunk
 IDLE = 8.0                   # seconds the splitting process waits for another song before it goes
 BUFFER = 0.2                 # seconds of sound queued ahead in the output, at first
 BUFFER_MOST = 0.8            # ...doubled after each gap (the queue ran dry) up to this
+LOST_STEP = (0.1, 1.0)       # an output that will not open: as gapless_player's (numpy is not imported for them here)
+LOST_FOR = 10.0
 RAMP = 0.03                  # seconds a change of vocal level is spread over (the volume: the output's)
 _HEARD = re.compile(r"yt_([\w-]{11})_a\.")
 
@@ -805,6 +807,9 @@ if QObject is not None:
             self.cmds: list = []
             self.sink = None
             self.io = None
+            # An output that died (a headset gone) or would not open: gapless_player._no_output.
+            self.lost = None            # since when none has opened
+            self.again, self.pause_s = 0.0, 0.0     # when the next try is due, the wait after it
 
         def send(self, what: str, arg=None) -> None:
             """A command for the feed, waking it where it sleeps: paused or stopped it does
@@ -867,7 +872,9 @@ if QObject is not None:
             # Named stereo: without it the stream is aux0,aux1, which the volume bar leaves to voice chat.
             fmt.setChannelConfig(QAudioFormat.ChannelConfig.ChannelConfigStereo)
             fmt.setSampleFormat(QAudioFormat.SampleFormat.Float)
-            dev = self.o.dev if self.o.dev is not None else QMediaDevices.defaultAudioOutput()
+            dev = self.o.dev
+            if dev is None or (self.lost is not None and dev not in QMediaDevices.audioOutputs()):
+                dev = QMediaDevices.defaultAudioOutput()    # none named, or the named one is gone
             self.sink = QAudioSink(dev, fmt)
             self.sink.setBufferSize(int(self.ahead * SR) * 8)
             self.io = self.sink.start()
@@ -884,9 +891,41 @@ if QObject is not None:
                         self.chain = enhancer.Chain(SR, fx)
                     except Exception:               # noqa: BLE001  scipy broken: plain sound
                         self.chain = None
-            if self.io is not None:
-                self._sink_volume()     # a fresh output starts at its volume: a fade-in starts at 0, not at the last song's
-            return self.io is not None
+            if self.io is None:
+                self._close()           # written to, it raised at every tick (2026-12-15)
+                return False
+            self._sink_volume()         # a fresh output starts at its volume: a fade-in starts at 0, not at the last song's
+            return True
+
+        def _gone(self) -> bool:
+            """The output's stream has ended by itself: it takes nothing more."""
+            from PyQt6.QtMultimedia import QAudio
+            return self.sink is None or self.sink.state() == QAudio.State.StoppedState
+
+        def _reopen(self) -> bool:
+            """Playing with no output: another opened from where it was last heard, tried for
+            LOST_FOR while the song waits there (2026-12-15: it stood still, or was told as an
+            error of the song, whose kept file was then thrown away)."""
+            o, now = self.o, time.monotonic()
+            o._frame = o._at[0]
+            o._mark(o._frame)               # the clock waits with it
+            if self.lost is None:
+                self.lost, self.pause_s = now, LOST_STEP[0]
+            if now < self.again:
+                return False
+            if self._open():
+                away, self.lost = now - self.lost, None
+                self.again = now + LOST_STEP[1]     # one that dies at once is not opened without end
+                o._no_out.emit("back", round(away, 2))
+                return True
+            if self.pause_s == LOST_STEP[0]:
+                o._no_out.emit("lost", 0.0)
+            self.again = now + self.pause_s
+            self.pause_s = min(LOST_STEP[1], 2 * self.pause_s)
+            if now - self.lost > LOST_FOR:
+                away, self.lost, o._on = now - self.lost, None, False
+                o._no_out.emit("gave up", round(away, 2))
+            return False
 
         def tick(self) -> None:
             # The player's calls on the GUI thread change the same things (the song, the place)
@@ -908,28 +947,31 @@ if QObject is not None:
                 elif what == "seek":
                     o._frame = arg
                     if self.sink is not None:
-                        on = o._on
-                        self._open()        # what was queued belongs to the old place
-                        if not on:
+                        on = o._on          # what was queued belongs to the old place
+                        if self._open() and not on:
                             self.sink.suspend()
                     o._mark(arg)
                 elif what == "play":
+                    self.lost, self.again = None, 0.0
                     if self.sink is None:
-                        if not self._open():
-                            o._failed.emit("the output would not open")
-                            return
+                        self._open()        # if not, _reopen goes on trying
                     else:
                         self.sink.resume()
                     o._on = True
-                elif what == "pause" and self.sink is not None:
-                    self.sink.suspend()
-                    o._on = False
-                    o._mark(self._heard())
-                elif what == "device" and self.sink is not None:
-                    on, o._frame = o._on, self._heard()
-                    self._open()
-                    if not on:
+                elif what == "pause":
+                    if self.sink is not None and not self._gone():
                         self.sink.suspend()
+                        o._mark(self._heard())
+                    o._on, self.lost = False, None
+                elif what == "device":
+                    self.again = 0.0        # none would open: this one is tried at once
+                    if self.sink is not None:
+                        on, o._frame = o._on, (o._at[0] if self._gone() else self._heard())
+                        if self._open() and not on:
+                            self.sink.suspend()
+            if o._on and o.pcm is not None and self._gone() and not self._reopen():
+                self.last = None
+                return
             if not o._on or self.sink is None or o.pcm is None:
                 self.last = None
                 if not o._on and not self.cmds:
@@ -939,7 +981,8 @@ if QObject is not None:
                 import enhancer
                 if enhancer.ready():                # scipy came in after the output opened:
                     o._frame = self._heard()        # opened again where it is, with the chain
-                    self._open()
+                    if not self._open():
+                        return
             pcm, voice, n = o.pcm, o.voice, len(o.pcm)
             now = time.monotonic()
             if self.last is not None and o._frame < n:
@@ -949,22 +992,34 @@ if QObject is not None:
                     # The queue is empty now, so a longer one opens with nothing lost.
                     was, self.ahead = self.ahead, min(BUFFER_MOST, self.ahead * 2)
                     o._gap.emit(round(late, 3), round(late - queued, 3), was, self.ahead)
-                    if self.ahead != was:
-                        self._open()
-            free = self.sink.bytesFree() // 8
+                    if self.ahead != was and not self._open():
+                        return
+            free, most = self.sink.bytesFree() // 8, 2048
+            if self.chain is not None:
+                # The enhancer costs per piece, not per frame, while the window is busy (enhancer.
+                # Chain.process): long pieces, and none while over half the queue is still there.
+                room = self.sink.bufferSize() // 8
+                most = max(8192, room // 2)
+                if free < min(4096, room // 2):
+                    free = 0
             while free >= 256 and o._frame < n:
                 a = o._frame
-                b = min(n, a + min(free, 2048), (a // STEP + 1) * STEP)
+                b = min(n, a + min(free, most), (a // STEP + 1) * STEP)
                 k = b - a
                 slew = k / (RAMP * SR)
                 want = (1.0 - o.keep) if voice is not None and voice.has(a) else 0.0
                 r1 = self.r + max(-slew, min(slew, want - self.r))
                 out = pcm[a:b].astype(np.float32)
                 if (self.r or r1) and voice is not None and voice.data is not None and b <= len(voice.data):
-                    out -= voice.data[a:b] * np.linspace(self.r, r1, k, dtype=np.float32)[:, None]
+                    g = np.full((k, 1), r1, np.float32)
+                    m = min(k, int(RAMP * SR))      # over RAMP, however long the piece is
+                    g[:m, 0] = np.linspace(self.r, r1, m, dtype=np.float32)
+                    out -= voice.data[a:b] * g
                 out *= np.float32(1.0 / 32768.0)
                 if o._tap_on:               # what is sung along to, before the volume, as Qt's tap has it
-                    o._tapped.emit(o._gen, out.mean(axis=1).astype(np.float32, copy=False).tobytes(), a / SR)
+                    m = out.mean(axis=1).astype(np.float32, copy=False)
+                    for i in range(0, k, 2048):
+                        o._tapped.emit(o._gen, m[i:i + 2048].tobytes(), (a + i) / SR)
                 self.r = r1
                 nxt, self.fx_next = self.fx_next, None
                 if nxt is not None and self.chain is not None:
@@ -1028,7 +1083,8 @@ if QObject is not None:
         _loaded = pyqtSignal(object, object)
         _warmed = pyqtSignal(str, object, object)
         _ended = pyqtSignal()
-        _failed = pyqtSignal(str)
+        no_output = pyqtSignal(str, float)              # as GaplessPlayer's
+        _no_out = pyqtSignal(str, float)
         _gap = pyqtSignal(float, float, float, float)   # late, silent, queue was, queue now (s)
         _tapped = pyqtSignal(int, bytes, float)         # the song or place it belongs to, mono float32, its second
 
@@ -1063,7 +1119,7 @@ if QObject is not None:
             self._loaded.connect(self._took)
             self._warmed.connect(self._warm_took)
             self._ended.connect(self._end)
-            self._failed.connect(lambda why: self.errorOccurred.emit(None, why))
+            self._no_out.connect(self._on_no_out)
             self._tapped.connect(self._on_tapped)
             self._beat = QTimer(self, interval=100, timeout=self._tick)
 
@@ -1256,6 +1312,11 @@ if QObject is not None:
 
         def playbackState(self):                            # noqa: N802
             return self._state
+
+        def _on_no_out(self, what: str, secs: float) -> None:
+            if what == "gave up" and self._go:
+                self.pause()
+            self.no_output.emit(what, secs)
 
         def _end(self) -> None:
             self._go = False

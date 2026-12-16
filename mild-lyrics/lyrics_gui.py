@@ -126,6 +126,8 @@ import lyric_sources as LS  # noqa: E402
 import offload  # noqa: E402
 import lyric_formats as LF  # noqa: E402
 import macplayer as MP  # noqa: E402
+import mpris_hush as HU  # noqa: E402
+import mpris_watch as MW  # noqa: E402
 import noconsole  # noqa: E402
 import shared_tls  # noqa: E402
 shared_tls.install()   # one TLS context for urllib: a fresh one parsed Windows' certificates each time (shared_tls.py)
@@ -164,6 +166,8 @@ import connect as CN  # noqa: E402
 import market_tab as MT  # noqa: E402
 import power as PW  # noqa: E402
 import gpu_canvas as GC  # noqa: E402
+import local_fonts as LFN  # noqa: E402
+from local_fonts import font_key as _font_key, split_font  # noqa: E402
 import direct_canvas as DCV  # noqa: E402
 import perf_opts as POPT  # noqa: E402
 import frame_clock as FCK  # noqa: E402
@@ -255,6 +259,9 @@ LINE_EARLY = 1e-6                   # a line jump lands this far before its star
 # Spotify over the port: a paused reading this near where the words stopped is its pause
 # bookkeeping, not a move (measured -0.21..+0.13s); see the 2026-12-03 note.
 STOP_NEAR = 0.5
+LEAP, LEAP_LEAST = 0.4, 0.015   # Spotify's position over the bus jumps on by this much, no sound with it (_count)
+LANDS, EVEN = 1.0, 5    # seconds that Spotify standing still over the bus is its sound not begun (_stands)
+REST_MOVED = 0.02       # Spotify's position over the bus stands still while paused: more is a move
 # How long after the restart Spotify's engine stamps the sound really starts again (Linux:
 # 32-41ms over 7 unpauses, 2026-12-03); unmeasured elsewhere.
 RESUME_START = 0.035 if sys.platform.startswith("linux") else 0.0
@@ -264,8 +271,12 @@ RESUME_STEP_FLOOR = 0.06
 def _step_floor(got: dict) -> float:
     """How large a step must be on this player to mean anything:
     RESUME_STEP_FLOOR, or the player's own answer resolution where the
-    transport knows it."""
-    return max(RESUME_STEP_FLOOR, abs(float(got.get("grain") or 0.0)))
+    transport knows it. A transport that has yet to learn it (a "grain" of
+    None) says nothing of any step."""
+    grain = got.get("grain", 0.0)
+    if grain is None:
+        return math.inf
+    return max(RESUME_STEP_FLOOR, abs(float(grain)))
 
 
 def _within(want: float, cap: float) -> float:
@@ -357,7 +368,7 @@ UNPAUSE_DELAY = 0.25
 
 APP_NAME = "Mild Lyrics"
 APP_SLUG = "mild-lyrics"
-APP_VERSION = "1.2.5"
+APP_VERSION = "1.2.5.1"
 
 SAY_DRIFT = 0.25
 SAY_EVERY = 0.5
@@ -365,6 +376,7 @@ SAY_EVERY = 0.5
 POLL_IDLE = 0.4
 GENIUS_TYPED_MS = 150
 TROUBLE_QUIET = 3600.0
+SPICY_AGAIN_SLACK = 1.0     # seconds past the end of Spicy's limit before a song is asked again
 FOLLOW_DRIFT = 0.35
 # How close Spotify must be to the editor's file to be left alone (its position
 # agrees to ~50ms); FOLLOW_DRIFT still marks a new place.
@@ -439,6 +451,8 @@ SRC_LABEL = {"spicy": "Spicy Lyrics Community", "apple": "Apple Music",
 
 
 TROUBLE_MUTE: set = set()
+# (source, reason) never toasted: too frequent to be news. The debug overlay still shows it.
+TROUBLE_USUAL = {("qq", "HTTP 500")}
 
 
 def unreached(bad) -> str:
@@ -500,7 +514,7 @@ DEFAULTS = {
     "tray": TR.DEFAULT, "tray_told": False, "instances": TR.INSTANCES_DEFAULT,
     "update_check": True, "auto_update": False, "show_changelog": True,
     "last_version": "",
-    "unpause_mode": "measured", "out_delay": "auto",
+    "unpause_mode": "measured", "out_delay": "auto", "instant_pause": True,
     "fps_cap": FPS_CAP_DEFAULT, "fps_cap_set": False, "gpu": "auto",
     "frame_ahead": "auto", "vblank": "auto", "memory": "auto",
     "roman": "off", "genius_auto": False, "furigana": False,
@@ -745,6 +759,7 @@ MENU_SECTIONS = [
         ("Unpause hold",      "unpause_mode", "choice", UNPAUSE_MODES),
         ("Output delay",      "out_delay",    "choice", OD.MODES),
         ("Auto resync",       "resync",       "bool",   None),
+        ("Instant pause",     "instant_pause", "bool",  None),
     ]),
     ("Sources", [
         ("Source list",       "source_list",  "choice", SOURCE_LISTS),
@@ -1008,6 +1023,8 @@ DRAWER_WHEN = {
     "art_side": lambda w: w.np_layout in ("panel", "card"),
     "view_mode": lambda w: w.np_layout == "panel",
     "show_panel": lambda w: w.np_layout == "panel",
+    # Spotify over the session bus: nowhere else does it play on after a pause and say when it stops.
+    "instant_pause": lambda w: sys.platform.startswith("linux"),
     # Laptops only: a machine with no battery has nothing to save.
     "power_save": lambda w: PW.has_battery(),
     **{k: (lambda w: PW.has_battery() and w.power_save != "off")
@@ -1063,6 +1080,7 @@ DRAWER_LABEL = {"viz_mode": "Style", "viz": "Strength", "viz_dim": "Dim"}
 # drawing is the switch between the GPU and the CPU, so "cpu" finds it.
 SEARCH_ALSO = {"gpu": "cpu graphics opengl hardware acceleration",
                "out_delay": "latency audio output pipewire late early",
+               "instant_pause": "spotify slow delay stop volume mute",
                "source_list": "syncs simple extended advanced",
                "frame_ahead": "gpu cpu",
                "gpu_present": "flip dxgi direct3d present wayland swap compose classic",
@@ -1225,7 +1243,7 @@ DRAWER_PAGES = [
     ("Look", "Troll", [("rest", "Troll")]),
     ("Lyrics", "Sources", [("rest", "Sources")]),
     ("Lyrics", "Blends", [("rest", "Blends")]),
-    ("Lyrics", "Timing", [("h", "Clock"), "offset", "auto_time", "out_delay", "resync",
+    ("Lyrics", "Timing", [("h", "Clock"), "offset", "auto_time", "out_delay", "resync", "instant_pause",
                           "unpause_delay", "unpause_mode",
                           ("h", "Lines"), "interlude", "merge_ms", ("rest", "Timing")]),
     ("Lyrics", "Romanisation", [("rest", "Romanisation")]),
@@ -3320,6 +3338,33 @@ class SessionTransport:
                 return self._read_one(want_volume, self.HOME)
             return self._read_any(want_volume)
 
+    def quiet(self) -> list:
+        """Pause Spotify and the player followed here, where they play: Mild Lyrics is about to
+        play itself. Anything else (a video in a tab) plays on. The names of those paused."""
+        out = []
+        with self._gate:
+            held = self._held
+            for who in dict.fromkeys((self.HOME, self.pinned or (self.who if self.any_player else self.HOME))):
+                if not who or who in PL.VIRTUAL:        # (Mild Connect's device pauses itself)
+                    continue
+                try:
+                    got = self._read_one(False, who)
+                    if got.get("status") != "Playing" or not self._worth(got):
+                        continue
+                    if str(who).startswith(PLUGIN_WHO):
+                        PL.player_command(who, "PlayPause")
+                    else:
+                        self._pause(who)
+                    out.append(self._app_of(who))
+                except Exception:                           # noqa: BLE001
+                    continue                                # not running, or it will not be told
+            self._held = held
+        return out
+
+    def _pause(self, who) -> None:
+        """Pause this one player (never a toggle: it may have stopped since it was read)."""
+        raise NotImplementedError
+
     def _read_pinned(self, want_volume: bool) -> dict:
         """Only the pinned player, playing or paused; nobody else is looked at.
 
@@ -3638,6 +3683,10 @@ class MprisTransport(SessionTransport):
         return who == SPOTIFY_BUS or who.startswith(SPOTIFY_BUS + ".")
 
     _home_at = 0.0
+    _sent = (0.0, 0.0)          # our last seek: to where, when
+    _ran: tuple | None = None   # (track, position, when) of the reading before
+    _even = 5                   # readings seen to go on by just the time between them, up to EVEN; 0: in steps
+    _stood = (None, 0.0)        # (position, since when) as the reading before had it
 
     def read(self, want_volume: bool) -> dict:
         if not self.any_player and self.pinned is None and mono() - self._home_at > 2.0:
@@ -3650,7 +3699,51 @@ class MprisTransport(SessionTransport):
                 if self.who == self.HOME:
                     self.who = found
                 self.HOME = found                           # this one's own, not the class's
-        return super().read(want_volume)
+        got = self._dated(super().read(want_volume))
+        if self._hush is not None and got.get("volume") is not None:
+            got["volume"] = self._hush.shows(float(got["volume"]))
+        return got
+
+    def _dated(self, got: dict) -> dict:
+        """Spotify's reading with the moment it became what "status" says, by its signal
+        ("turned", Clock._at_rest), and whether its position stands still ("held")."""
+        who = str(got.get("who") or "")
+        heard = MW.of(who) if self._spotify(who) else None
+        if heard is None:
+            return got
+        at, status = float(got["at"]), str(got.get("status"))
+        got["turned"], got["pause_now"] = heard.turned(status, at), self.pause_now
+        if not self._hush_looked:
+            self._hush_looked = True
+            self._hush_left()
+        if self._stands(who, got, at, got["turned"]):
+            got["pos"], got["held"] = self._clocks[who]["raw"], True
+        return got
+
+    def _stands(self, who: str, got: dict, at: float, turned: float) -> bool:
+        """Spotify starting its sound over -- a seek, a song opened, repeat switched off: it says
+        Playing and its position stands still 0.02-0.18 s, then runs from there with the sound
+        (recorded 2026-12-15, 35 times). Not a player that answers in steps (_tick): that one has
+        caught up with the time it stood. It stands through most of a song's last second too, the
+        sound going on."""
+        last = self._clocks.get(who) or {}
+        raw, since, tid = last.get("raw"), last.get("at") or 0.0, got.get("tid")
+        was, self._ran = self._ran, (tid, raw, at)
+        (stood, began), self._stood = self._stood, (raw, since)
+        if got.get("status") != "Playing" or raw is None:
+            return False
+        if was is not None and was[0] == tid and 0.0 < at - was[2] < 0.3 \
+                and abs(raw - was[1] - (at - was[2])) < 0.005:
+            self._even = min(self._even + 1, EVEN)
+        length = float((got.get("meta") or {}).get("length") or 0.0)
+        if length and raw > length - 2.0:
+            return False
+        if was is not None and was[0] == tid and was[1] == stood and raw != stood \
+                and was[2] - began > 0.04 and abs(raw - stood - (at - began)) < 0.03:
+            self._even = 0
+        to, when = self._sent
+        return (when > 0.0 and abs(raw - to) < 0.002 and at - max(when, turned) < LANDS
+                or self._even >= EVEN and 0.012 < at - since < LANDS)
 
     @staticmethod
     def _rank(who: str) -> int:
@@ -3782,6 +3875,19 @@ class MprisTransport(SessionTransport):
             return card, track_id(meta)
         return card, (song_key(title, artist) if title else None)
 
+    def _grain(self, who) -> float | None:
+        """As the others', but None where it is not known yet (_step_floor):
+        any player can be on the bus, the ones that answer once a second too."""
+        return super()._grain(who) or None
+
+    def _moved(self, who) -> None:
+        """A seek was sent: its next answer is a fresh anchor, whatever it is.
+        How coarsely it answers is its habit and is kept: forgotten, every
+        resume after a seek read a step of it as a leap (2026-12-15)."""
+        was = self._clocks.get(who)
+        if was is not None:
+            was["raw"], was["at"] = math.inf, 0.0
+
     CAN = {"Next": "CanGoNext", "Previous": "CanGoPrevious",
            "PlayPause": "CanPause", "seek": "CanSeek"}
 
@@ -3837,17 +3943,71 @@ class MprisTransport(SessionTransport):
             who = self._able("seek")
             dbus, props, player = self._ifaces(who)
             trackid = props.Get(MPRIS, "Metadata")["mpris:trackid"]
+            self._sent = (max(0.0, float(seconds)), mono())
+            if self._hush is not None:
+                self._hush.where = None
             player.SetPosition(trackid, dbus.Int64(int(max(0.0, seconds) * 1e6)))
-            self._clocks.pop(who, None)
-            self._clocks.pop(self.who, None)
+            self._moved(who)
+            self._moved(self.who)
 
     def set_volume(self, v: float) -> None:
         with self._gate:
+            if self._hush is not None and self._hush.on:
+                self._hush.volume = float(v)            # goes there as the pause ends
+                return
             dbus, props, _ = self._ifaces()
             props.Set(MPRIS, "Volume", dbus.Double(v))
 
+    _hush: HU.Hush | None = None        # the last pause of pause_now
+    _hush_looked = False
+
+    @staticmethod
+    def _hush_file() -> pathlib.Path:
+        return LS.CACHE_DIR.parent / "spotify-hushed.json"
+
+    def _hush_left(self) -> None:
+        try:
+            if self._hush_file().exists():
+                dbus, props, _ = self._ifaces()
+                HU.left_over(self._hush_file(), float(props.Get(MPRIS, "Volume")),
+                             lambda v: props.Set(MPRIS, "Volume", dbus.Double(v)))
+        except Exception:                               # noqa: BLE001
+            pass
+
+    def pause_now(self, place_now) -> float | None:
+        """Spotify paused and silent at once, to go on from where it was, which is returned (asked
+        of `place_now` at that moment; mpris_hush). None: an ordinary pause is to be sent."""
+        heard = MW.of(self.who) if self._spotify(self.who) else None
+        if heard is None or not HU.sounds_here():
+            return None
+        with self._gate:
+            if self._hush is not None and self._hush.on:
+                return None
+            dbus, props, player = self._ifaces(self.who)
+            volume = float(props.Get(MPRIS, "Volume"))
+            if volume <= HU.SILENT:                     # muted already, or by this window for the editor
+                return None
+            track = props.Get(MPRIS, "Metadata")["mpris:trackid"]
+
+            def place(to: float) -> None:
+                if props.Get(MPRIS, "Metadata")["mpris:trackid"] == track:
+                    player.SetPosition(track, dbus.Int64(int(max(0.0, to) * 1e6)))
+
+            where = place_now()
+            self._hush = HU.Hush(lambda v: props.Set(MPRIS, "Volume", dbus.Double(v)), player.Pause,
+                                 place, where, volume, self._hush_file())
+            self._hush.follow(heard, self._gate)
+        return where
+
     def command(self, name: str) -> None:
         with self._gate:
+            if self._hush is not None and self._hush.on and name not in ("Shuffle", "Repeat"):
+                # Pressed again before Spotify had stopped: heard again, and from where it is now.
+                self._hush.where = None
+                self._hush.end()
+                if name == "PlayPause":
+                    self._ifaces(self.who)[2].Play()    # it still says Playing: PlayPause is a guess
+                    return
             if name in ("Shuffle", "Repeat"):
                 # Properties, not methods: flipped from what the player says now.
                 dbus, props, _ = self._ifaces()
@@ -3859,6 +4019,9 @@ class MprisTransport(SessionTransport):
                 return
             _, _, player = self._ifaces(self._able(name))
             getattr(player, name)()
+
+    def _pause(self, who) -> None:
+        self._ifaces(who)[2].Pause()
 
 
 ENGINE_WAIT_MS = 400
@@ -4156,6 +4319,14 @@ class CdpTransport:
         if js:
             self._conn().evaluate(f"Spicetify.Player.{js}()")
 
+    def quiet(self) -> list:
+        """SessionTransport.quiet, over the port; nothing where it is not connected."""
+        if self.cdp is None:
+            return []
+        got = self._conn().evaluate("(() => { if (!Spicetify.Player.isPlaying()) return false;"
+                                    " Spicetify.Player.pause(); return true; })()")
+        return ["spotify"] if got else []
+
 
 AUMID_NAMES = {
     "308046b0af4a39cb": "firefox",
@@ -4210,6 +4381,14 @@ class SmtcTransport(SessionTransport):
 
     def command(self, name: str) -> None:
         _WINRT.call(self._command_here, name)
+
+    def quiet(self) -> list:
+        return _WINRT.call(super().quiet, timeout=2 * WINRT_WAIT)
+
+    def _pause(self, who) -> None:
+        s = self._session(who)
+        if s is not None:
+            _run_async_call(s.try_pause_async)
 
     def drop(self) -> None:
         try:
@@ -4839,12 +5018,16 @@ class MacTransport(SessionTransport):
         self._art[tid] = url
         return url
 
-    def _tell(self, what: str) -> None:
-        app = MP.MUSIC_APPS.get(self.who) or ""
+    def _tell(self, what: str, who=None) -> None:
+        who = who or self.who
+        app = MP.MUSIC_APPS.get(who) or ""
         if not app or not what:
-            raise RuntimeError(f"{self.app} cannot be controlled from here")
+            raise RuntimeError(f"{self._app_of(who)} cannot be controlled from here")
         if MP.run_script(f'tell application "{app}" to {what}\n"ok"') != "ok":
-            raise RuntimeError(f"{self.app} would not take that")
+            raise RuntimeError(f"{self._app_of(who)} would not take that")
+
+    def _pause(self, who) -> None:
+        self._tell("pause", who)
 
     def seek(self, seconds: float) -> None:
         with self._gate:
@@ -5067,6 +5250,16 @@ class BackupTransport:
     def command(self, name: str) -> None:
         self._io("command", name)
 
+    def quiet(self) -> list:
+        """SessionTransport.quiet on both sides: whichever is not followed may be the one playing."""
+        out = []
+        for side in (self.primary, self.backup):
+            try:
+                out += side.quiet()
+            except Exception:                               # noqa: BLE001
+                pass
+        return out
+
 
 def first_line(exc) -> str:
     """An exception as one short line: its message's first, or its name."""
@@ -5148,7 +5341,10 @@ class Clock:
         self._bias_tid: str | None = None
         self._audio_held = False    # the player says its audio is not moving (Mild Lyrics' own)
         self._sought: tuple | None = None   # (to, when, tid) of the last hand seek, until a reading agrees
+        self._sought_from = 0.0             # ...and where Spotify said it was before it
         self._stop: tuple | None = None     # (pos, tid): where the words stood when Spotify paused
+        self._rest: tuple | None = None     # (tid, raw): Spotify's own word for it, over the bus
+        self.dated = False          # the reading says when the player turned (MprisTransport._dated)
         self._played_at = 0.0               # when the last Playing reading was taken
         self._measuring = False             # the resume step is still being read (until a seek)
         self._starting = False              # "Playing" but held since a pause: not moving yet
@@ -5157,7 +5353,13 @@ class Clock:
         self._stamp_said = -1e9             # when clock-stamp-rejected was last written (at most 1 / 10 s)
         self._settle_said = False           # clock-resume-settled still to write for this resume
         self._reseek: str | None = None  # tid paused inside that: send the seek again on play
+        # (tid) -> whether another clock keeps this song's place and sends that seek itself: Mild
+        # Lyrics', for the editor's. Sent by both, this one's is a jump the other never hears of.
+        self.kept_by = None
         self._port: bool | None = None      # the readings come over Spotify's port (None: none yet)
+        self.instant = True         # pauses Spotify silent at once where it can (the setting)
+        self._pause_now = None      # the way to, from the last reading (MprisTransport.pause_now)
+        self._quiet: tuple | None = None    # (where, tid, until, Paused seen) after such a pause
         self.rate = 1.0             # song seconds a second: Mild Lyrics' own player off 1x, else 1
         self.named: dict | None = None      # a song recognised by sound, for the reading in its "for"
         self.raw_key: tuple | None = None   # (who, id, title, artist, url) as the player itself said it
@@ -5217,6 +5419,9 @@ class Clock:
     def _apply(self, got: dict, want_vol: bool, pin_pause: bool) -> None:
         try:
             got = self._name(got)
+            self._pause_now = got.get("pause_now")
+            if self._quiet is not None and self._still_quiet(got):
+                return
             self.shuffle, self.repeat, self.liked = (got.get("shuffle"), got.get("repeat"),
                                                      got.get("liked"))
             was_playing = self.status == "Playing"
@@ -5241,8 +5446,11 @@ class Clock:
                 if tid != s_tid or at - when > SEEK_GRACE:
                     self._sought = None                 # another song, or the seek never took: as it says
                 elif (at < when or abs(pos - want) > SEEK_FAR
-                      or (got.get("since") is not None and at - float(got["since"]) < when)):
-                    # (the last: Spotify's engine stamped this position before the seek was sent)
+                      or (got.get("since") is not None and at - float(got["since"]) < when)
+                      or (port and status != "Playing"
+                          and abs(pos - self._sought_from) < REST_MOVED < abs(to - self._sought_from))):
+                    # (since: Spotify's engine stamped this position before the seek was sent; the
+                    # last: paused, and not moved yet by a seek too short for SEEK_FAR to tell)
                     self.tid, self.status, self.meta = tid, status, got["meta"]
                     if moving:
                         self._played_at = at
@@ -5272,6 +5480,10 @@ class Clock:
                     self._landing, self._reseek = None, tid
             if self._reseek is not None and self._reseek != tid:
                 self._reseek = None                     # another song: nothing of the jump is left
+            if (self._reseek is not None and status == "Playing"
+                    and self.kept_by is not None and self.kept_by(tid)):
+                self._reseek = None
+                follow_log("player", "clock-reseek-left", pos=round(pos, 3))
             if self._reseek is not None and status == "Playing":
                 self._reseek = None
                 stop = self._stop
@@ -5282,9 +5494,13 @@ class Clock:
                 # The sound stops at the last true reading and restarts there; Spotify's
                 # paused position and its resume step are not where the sound is.
                 self._stop = (self._pos + (self._played_at - self._at) * self.rate, tid)
+            self.dated = got.get("turned") is not None
+            dated = self.dated and not self.unpause_fixed
+            if dated and not moving:
+                self._at_rest(pos, tid, float(got["turned"]), was_moving)
             stop, self._stop = self._stop, None
             if stop is not None and tid == stop[1] and (
-                    moving or abs(pos - stop[0]) <= STOP_NEAR):
+                    moving or dated or abs(pos - stop[0]) <= STOP_NEAR):
                 held = stop[0]                          # farther while paused: a seek
                 if not moving:
                     pos, self._stop = held, stop
@@ -5303,9 +5519,11 @@ class Clock:
                       and abs(pos - (self._raw + (at - self._at) * was_rate)) > SLEW_MAX)
             if not resumed and (status != "Playing" or tid != self._bias_tid
                                 or jumped or seeked or (port and got.get("held"))):
-                self._bias = 0.0
+                self._bias, self._over_at = 0.0, at
                 self._measuring = False
                 self._settle_said = False
+            elif dated and not resumed and self._at and was_moving:
+                self._count(pos - (self._raw + (at - self._at) * was_rate), bool(got.get("held")), at)
             elif (not resumed and self._at and not self.unpause_fixed and self._measuring
                     and at - self._resumed_at <= RESUME_MEASURE):
                 free = self._resume_pos + (at - self._resumed_at)
@@ -5318,6 +5536,14 @@ class Clock:
                 self._resume_pos = pos
                 self._bias = self.unpause_delay
                 self._resumed_at = at
+            elif resumed and dated:
+                # The sound goes on from where it stopped, from the moment Spotify said so. Its
+                # position leaps on besides (0.276 s, 1.3.12) and stays there: none of that is
+                # sound. Moved while paused, it starts afresh and its position is right.
+                self._resume_lead = (0.0 if stop is None
+                                     else (pos - held) - max(0.0, at - float(got["turned"])))
+                self._resume_pos, self._resumed_at, self._rest = pos, at, None
+                self._bias = self._resume_lead + _stated_push(self.unpause_delay)
             elif resumed:
                 # The engine dates its own restart; otherwise the whole poll gap is play.
                 ran = got.get("since")
@@ -5331,13 +5557,14 @@ class Clock:
                 self._bias = read + _stated_push(self.unpause_delay)
                 self._resumed_at = at
             if resumed and str(got.get("source") or "") != "local":
+                floor = 0.0 if dated else _step_floor(got)
                 # Timing reports (Linux, 2026-12-10): what this resume was read as.
                 follow_log("player", "clock-resume", source=got.get("source"),
                            fixed=bool(self.unpause_fixed), since=got.get("since"),
                            stamp_age=got.get("stamp_age"), gap=round(at - self._at, 4),
                            step=round(pos - held, 4), lead=round(self._resume_lead, 4),
                            bias=round(self._bias, 4), start=RESUME_START,
-                           floor=_step_floor(got))
+                           dated=dated, floor=floor if math.isfinite(floor) else None)
                 self._settle_said = not self.unpause_fixed
             elif self._settle_said and at - self._resumed_at > RESUME_MEASURE:
                 self._settle_said = False
@@ -5387,6 +5614,45 @@ class Clock:
             self._drop()
             self.status = "Error"
             self.last_error = str(e) or e.__class__.__name__
+
+    _over_at = 0.0      # when the song last started over, as far as _count goes
+
+    def _count(self, leap: float, held: bool, at: float) -> None:
+        """Spotify playing, over the bus: its position went `leap` further than the time did. A
+        little forward is no sound (after a song starts, 0.10-0.25 s; a repeat switched, 0.13),
+        and back again is that undone: the words count on. Anything else is a seek, as it says,
+        and so is where it stands (`held`). Its first word after either can be a little early and
+        is put right by the next one: that is the sound's."""
+        if held:
+            self._bias, self._over_at = 0.0, at
+            return
+        if abs(leap) < 0.04 and at - self._over_at < 0.06:
+            return
+        if abs(leap) < LEAP_LEAST or (self._audio_held and -LEAP < leap < 0.0):
+            return                              # (the second: just off the place it stood at)
+        if 0.0 < leap < LEAP or (-LEAP < leap < 0.0 and self._bias + leap > -2 * LEAP_LEAST):
+            self._bias += leap
+        elif abs(leap) >= LEAP:
+            self._bias, self._over_at = 0.0, at
+
+    def _at_rest(self, pos: float, tid, turned: float, was_moving: bool) -> None:
+        """Spotify paused, over the bus (2026-12-15, recorded): it plays on for 0.26 s and says
+        Paused as the sound ends, which is where the words stop and go on from. The position it
+        gives meanwhile is only watched for a move."""
+        if was_moving and tid == self._pos_tid:
+            self._stop = (self.position(max(self._at, turned)), tid)
+            self._rest = (tid, pos)
+        elif self._rest is None or self._rest[0] != tid:
+            # Found paused: where it says. A song not begun yet is not one that stopped.
+            self._stop = (pos, tid) if pos > PIN_EDGE else None
+            self._rest = (tid, pos)
+        elif abs(pos - self._rest[1]) > REST_MOVED:
+            self._stop, self._rest = None, (tid, pos)
+
+    @property
+    def held(self) -> bool:
+        """Playing, but waiting at a seek's target for the sound (position())."""
+        return self._audio_held and self.status == "Playing"
 
     @property
     def resumed_at(self) -> float:
@@ -5449,19 +5715,78 @@ class Clock:
             self._drop()
             return
         with self.lock:
-            self._pos = self._raw = max(0.0, seconds)
-            self._at = began + (mono() - began) / 2
-            # Over Spotify's port the words wait at the jump until it is heard playing: its first
-            # readings sit at the target, and running ahead then stepping back restarts the word.
-            self._audio_held = bool(getattr(self.io, "holds_seeks", False)) or bool(self._port)
-            self._sought = (self._raw, began, self.tid)
-            self._stop = None
-            self._measuring = False
-            self._played_at = self._at
-            self._landing, self._reseek = self.tid, None
-            self._landing_to = (self._raw, began)
-            if not keep_hold:
-                self._bias = 0.0
+            self._moved_to(seconds, began, began + (mono() - began) / 2, keep_hold)
+
+    def _moved_to(self, seconds: float, began: float, at: float, keep_hold: bool = False) -> None:
+        """The clock put where a seek sent at `began` goes (under the lock)."""
+        self._sought_from, self._quiet = self._raw, None
+        self._pos = self._raw = max(0.0, seconds)
+        self._at = at
+        # Over Spotify's port the words wait at the jump until it is heard playing: its first
+        # readings sit at the target, and running ahead then stepping back restarts the word.
+        self._audio_held = (bool(getattr(self.io, "holds_seeks", False)) or bool(self._port)
+                            or self.dated)
+        self._sought = (self._raw, began, self.tid)
+        self._stop, self._rest = None, (self.tid, self._raw)
+        self._measuring = False
+        self._played_at = self._at
+        self._landing, self._reseek = self.tid, None
+        self._landing_to = (self._raw, began)
+        if not keep_hold:
+            self._bias = 0.0
+
+    def can_hush(self) -> bool:
+        """Whether a pause from here is silent at once (mpris_hush)."""
+        return self.instant and self._pause_now is not None
+
+    def _pause_quietly(self) -> bool:
+        """Spotify paused with nothing heard after the press; the words stop there at once. Not
+        while it waits for a seek's sound, nor at a song's end, where the next one may begin."""
+        fn, at, length = self._pause_now, mono(), float(self.meta.get("length") or 0.0)
+        if (not self.can_hush() or self.status != "Playing" or self._audio_held
+                or length and self.position(at) > length - 2.0):
+            return False
+        where = fn(self.position)
+        if where is None:
+            return False
+        took, at = mono() - at, mono()
+        with self.lock:
+            self._slew = self._bias = 0.0
+            self._pos = self._raw = where
+            self._at, self.status, self._pinned = at, "Paused", self.tid
+            self._stop, self._rest, self._measuring = None, (self.tid, where), False
+            self._quiet = (where, self.tid, at + HU.MOST + 0.3, False)
+        follow_log("player", "clock-hushed", pos=round(where, 3), took=round(took, 4))
+        return True
+
+    def _still_quiet(self, got: dict) -> bool:
+        """Whether this reading is still Spotify playing on unheard, or paused and not yet put back."""
+        where, tid, until, seen = self._quiet
+        at = float(got["at"])
+        if got.get("tid") == tid and at < until:
+            if got["status"] == "Playing":
+                if not seen:
+                    return True
+            else:
+                if not seen:
+                    self._quiet = (where, tid, min(until, at + 0.3), True)
+                if abs(float(got["pos"]) - where) > REST_MOVED:
+                    return True
+        self._quiet = None
+        return False
+
+    def sought(self, seconds: float, began: float, tid: str) -> bool:
+        """A seek the editor sent Spotify itself at `began` (mono), taken as one of this clock's.
+        Only over the port: left to the readings, one of under STOP_NEAR made while paused passed
+        for pause bookkeeping and the words stayed where they were."""
+        with self.lock:
+            if not (self._port and tid and tid == self.tid and 0.0 <= mono() - began < SEEK_GRACE):
+                return False
+            follow_log("player", "clock-sought", to=round(seconds, 3), was=round(self._raw, 3),
+                       status=self.status)
+            self._slew = 0.0
+            self._moved_to(seconds, began, began)
+            return True
 
     def _resend(self, to: float, at: float, got: dict) -> None:
         """The click's seek again, off the reading thread, with the clock put where a seek puts it."""
@@ -5524,6 +5849,10 @@ class Clock:
         """PlayPause / Next / Previous / Shuffle / Repeat; False where the
         player would not."""
         try:
+            if name == "PlayPause" and self._quiet is None and self._pause_quietly():
+                return True
+            if name not in ("Shuffle", "Repeat"):
+                self._quiet = None
             self.io.command(name)
             return True
         except Exception:
@@ -6264,12 +6593,6 @@ FONT_CSS = "https://fonts.googleapis.com/css"
 
 
 GH_FONTS = "https://api.github.com/repos/google/fonts/contents"
-WEIGHTS = {"thin": 100, "extralight": 200, "ultralight": 200, "light": 300,
-           "regular": 400, "normal": 400, "medium": 500, "semibold": 600,
-           "demibold": 600, "bold": 700, "extrabold": 800, "ultrabold": 800,
-           "black": 900, "heavy": 900}
-
-
 _FONTS_LOADED = [False]
 
 
@@ -6285,30 +6608,6 @@ def load_cached_fonts() -> None:
                 stale.unlink(missing_ok=True)
     except Exception:
         pass
-
-
-def split_font(spec: str) -> tuple[str, int | None]:
-    """"Outfit:900" or "Outfit Black" -> ("Outfit", 900).
-
-    A weight is worth naming because a family is not one font. Ask Google for
-    "Outfit" and what comes back depends entirely on which file it decides to
-    send, which is how a page designed around Black ended up drawn in Thin.
-    """
-    spec = (spec or "").strip()
-    if not spec:
-        return "", None
-    if ":" in spec:
-        fam, _, w = spec.rpartition(":")
-        w = w.strip().lower()
-        if w.isdigit():
-            return fam.strip(), max(100, min(900, int(w)))
-        if w in WEIGHTS:
-            return fam.strip(), WEIGHTS[w]
-        return spec, None
-    head, _, tail = spec.rpartition(" ")
-    if head and tail.lower() in WEIGHTS:
-        return head.strip(), WEIGHTS[tail.lower()]
-    return spec, None
 
 
 def _font_file(family: str, weight: int | None):
@@ -6390,13 +6689,6 @@ def _fontshare_url(family: str, weight: int | None):
             u = m.group(1)
             return u if u.startswith("https:") else "https:" + u
     return None
-
-
-def _font_key(family: str) -> str:
-    """A family name for loose matching: "Satoshi Variable" and "CommitMono"
-    as typed, "Satoshi" and "Commit Mono"."""
-    k = re.sub(r"[^a-z0-9]", "", family.lower())
-    return k[:-8] if k.endswith("variable") and len(k) > 8 else k
 
 
 def fetch_font(name: str, weight: int | None = None) -> pathlib.Path | None:
@@ -8160,6 +8452,7 @@ class Fetcher(QObject):
         """One track's lyric walk, start to finish; an overtaken walk still
         reports but does not set the screen's state."""
         self._here.no, self._here.meta, self._here.why = no, meta, why
+        self._here.spicy_again = 0.0
         with self._lock:
             self._here.rule = rule = self._people.fork()
         lines, body = [], None
@@ -8193,6 +8486,11 @@ class Fetcher(QObject):
                 self.done = tid
             if again:
                 self._wake.set()
+            elif current and self._here.spicy_again:
+                # Refused for the limit: whatever else was found stays up until Spicy can be asked.
+                t = threading.Timer(self._here.spicy_again, self._spicy_reask, (tid, no))
+                t.daemon = True
+                t.start()
         if self.stop:
             return
         if body and current:
@@ -8616,7 +8914,8 @@ class Fetcher(QObject):
                 found = LS.spicy_track_id(ask[0], ask[1], str(m.get("album") or ""),
                                           float(m.get("length") or 0),
                                           clean=m.get("explicit") is False) or None
-            except LS.SpicyError:
+            except LS.SpicyError as exc:
+                self._spicy_failed(exc)
                 return known                # not asked: not kept as "none" either
             if found:
                 break
@@ -8627,6 +8926,21 @@ class Fetcher(QObject):
             self._sid_cache.clear()
         self._sid_cache[tid] = found
         return found
+
+    def _spicy_failed(self, exc) -> None:
+        """Note why Spicy gave this walk no answer, and when its request limit clears."""
+        self._here.spicy_why = LS.spicy_why(exc)
+        if exc.limited:
+            self._here.spicy_again = max(exc.after, 1.0) + SPICY_AGAIN_SLACK
+
+    def _spicy_reask(self, tid: str, no: int) -> None:
+        """Walk a song again now that Spicy's limit has cleared, unless another walk has
+        begun since (it was skipped, or asked again anyway)."""
+        with self._lock:
+            if self.stop or no != self._walk_no or self._walk_live or self._want is not None:
+                return
+            self._want, self._why[tid] = tid, "spicy limit"
+        self._wake.set()
 
     def _spicy_body(self, tid: str, swap: bool = True):
         """Spicy Lyrics' copy of a track and whether the service answered: None
@@ -8641,6 +8955,7 @@ class Fetcher(QObject):
                 self._here.flawed = True        # a pressing went unasked: not kept as the pick (Hate CD)
             return (None if LS.wordless(body) else body), True
         except LS.SpicyError as exc:
+            self._spicy_failed(exc)
             if getattr(self._here, "quiet", False):
                 self._here.flawed = True
             elif not exc.temporary:
@@ -8695,6 +9010,7 @@ class Fetcher(QObject):
         if not spicy:
             return self._only_fallback(tid)
         sid, began = tid, DH.now()
+        self._here.spicy_why, self._here.spicy_again = "", 0.0
         if not SONG_KEY.fullmatch(tid or "") and not quiet:
             self._grab_spotify_token()
         if SONG_KEY.fullmatch(tid or ""):
@@ -8708,6 +9024,8 @@ class Fetcher(QObject):
                 sid = self._spotify_id(tid)         # Spicy's search: no account, whatever the lookup setting
             DH.TRACE.phase(tid, "id", began)
             if not sid:
+                if self._here.spicy_why:            # the search by name was refused: said as Spicy's own
+                    DH.TRACE.asked(tid, "spicy", DH.now() - began, None, self._here.spicy_why)
                 return self._only_fallback(tid)
         else:
             DH.TRACE.phase(tid, "id", began)
@@ -8715,7 +9033,7 @@ class Fetcher(QObject):
         # Live: the played id's own answer goes up first, the twin hunt after (2026-11-05 note)
         raw, reached = self._spicy_body(sid, swap=quiet)
         DH.TRACE.asked(tid, "spicy", DH.now() - began, raw,
-                       "" if reached else "unreachable")
+                       "" if reached else self._here.spicy_why or "unreachable")
         if not reached:
             return self._only_fallback(tid)
         body, have, ahead, shaped = self._spicy_up(tid, raw, rule, order)
@@ -9685,16 +10003,23 @@ class LiveLink(QObject):
         self._pulse.start(50)
         self._was = None
 
+    timed = False       # an editor is connected: our clock is what it times against
+
     def _maybe_announce(self) -> None:
         if self.server is None:
             return
-        socks = self._live_socks()
+        socks, v = self._live_socks(), self.view
+        if bool(socks) != self.timed:
+            self.timed = bool(socks)
+            v.pump.every = v.sample_every()
         if not socks:
             self._was = None
             return
-        v = self.view
-        now, pos = mono(), float(v.position())
-        state = (v.clock.tid, v.clock.status)
+        now = mono()
+        pos = float(v.position(now))        # "at" below: the one moment both are for
+        # (held: the editor stands still with it, so the moment it ends is said at once)
+        held = bool(getattr(v.clock, "held", False))
+        state = (v.clock.tid, v.clock.status, held)
         if self._was is not None:
             was_pos, was_at, was_state = self._was
             drift = pos - (was_pos + (now - was_at
@@ -9713,7 +10038,7 @@ class LiveLink(QObject):
                "pos": pos, "offset": float(v.track_offset()),
                "base": float(v.offset),
                "track": round(float(v.track_offset()) - float(v.offset), 4),
-               "at": now, "live": v.live_shown(),
+               "at": now, "held": held, "hush": v.hushes(), "live": v.live_shown(),
                "volume": v.spotify_volume(),
                # Same shape as cmd:state: a pulse without "mine" sent the editor to Spotify's clock (0s)
                **v.own_player_state()}
@@ -9752,16 +10077,22 @@ class LiveLink(QObject):
                           if k not in ("cmd", "ttml")},
                        ttml_len=len(str(msg.get("ttml") or "")) or None)
         if cmd == "state":
-            v = self.view
+            v, now = self.view, mono()
+            if msg.get("sought") is not None:       # the editor just sent Spotify there itself
+                try:
+                    v.clock.sought(float(msg["sought"]), float(msg.get("at") or 0.0),
+                                   str(msg.get("tid") or ""))
+                except (TypeError, ValueError):
+                    pass
             out.update(tid=v.clock.tid or "", status=v.clock.status,
                        title=str(v.clock.meta.get("title") or ""),
                        artist=str(v.clock.meta.get("artist") or ""),
                        length=float(v.clock.meta.get("length") or 0.0),
-                       pos=float(v.position()),
+                       pos=float(v.position(now)),
                        offset=float(v.track_offset()),
                        base=float(v.offset),
                        track=round(float(v.track_offset()) - float(v.offset), 4),
-                       at=mono(),
+                       at=now, held=bool(getattr(v.clock, "held", False)), hush=v.hushes(),
                        live=v.live_shown(),
                        volume=v.spotify_volume(),
                        **v.own_player_state())
@@ -10526,6 +10857,7 @@ class LyricsView(QWidget):
         self.clock.unpause_delay = float(args.unpause_delay)
         self.clock.unpause_fixed = (args.unpause_mode == UNPAUSE_MODES[1])
         self.out_delay = args.out_delay
+        self.instant_pause = args.instant_pause
         self.scroll = 0.0
         self.scroll_target = 0.0
         self.content_h = 0.0
@@ -11133,8 +11465,9 @@ class LyricsView(QWidget):
         return min(n, max(0, int(self.battery_ahead))) if self._saving else n
 
     def sample_every(self) -> float:
-        """Seconds between player reads: the tray's, power saving's, or the frames'."""
-        return (TRAY_SAMPLE_MS if self._in_tray
+        """Seconds between player reads: the tray's, power saving's, or the frames' -- always the
+        frames' while an editor times against it: Spotify stands still only ~0.1s (_stands)."""
+        return (SAMPLE_MS if self.link.timed else TRAY_SAMPLE_MS if self._in_tray
                 else POWER_SAMPLE_MS if self._saving else SAMPLE_MS) / 1000.0
 
     def check_power(self) -> None:
@@ -11806,6 +12139,10 @@ class LyricsView(QWidget):
         """Off-thread half of the startup font fetch. Only downloads here; the
         registering and the repaint have to happen where Qt lives."""
         fam, weight = split_font(self.font_name)
+        here = LFN.files_of(fam, deep=True)[1] if fam and not self._font_weights_due() else []
+        if here:                      # installed, listed under another name (Windows)
+            self.font_ready.emit(str(here[0]))
+            return
         path = fetch_font(fam, weight) if fam else None     # at once when already downloaded
         if path is not None:
             fetch_weights(path)       # its single weights, where wanted (Linux; static families)
@@ -11835,10 +12172,13 @@ class LyricsView(QWidget):
 
     def resolve_font(self, online: bool = False) -> bool:
         """Settle on a family: the one asked for, else the first stocked one;
-        returns whether found. `online` allows one Google Fonts fetch."""
+        returns whether found. `online` allows one Google Fonts fetch. An installed font is
+        loaded from its files where Qt misses it or draws it wrong (GC.register_local)."""
         want, self.font_weight = split_font(self.font_name)
+        if online:
+            LFN.refresh()                       # it may have been installed just now
 
-        def pick():
+        def pick(deep: bool = False):
             have = set(QFontDatabase.families())
             if not want:
                 return None
@@ -11846,14 +12186,20 @@ class LyricsView(QWidget):
             own = (want + GC.ALIAS).lower()     # our downloaded copy before one installed here
             if own in fold:
                 return fold[own]
+            here = GC.register_local(want, deep)
+            if here is not None:
+                return here
             if want in have:
                 return want
             if want.lower() in fold:
                 return fold[want.lower()]
-            loose = {_font_key(f): f for f in sorted(have, key=len, reverse=True)}
+            loose = {_font_key(f.replace(GC.ALIAS, "")): f for f in
+                     sorted(have, key=lambda f: (not f.endswith(GC.ALIAS), len(f)), reverse=True)}
             return loose.get(_font_key(want))
 
         got = pick()
+        if got is None and want and online:
+            got = pick(deep=True)
         if got is None and want and online:
             path = fetch_font(want, self.font_weight)
             if path is not None:
@@ -11994,6 +12340,14 @@ class LyricsView(QWidget):
             return self.editor_playing()
         return self.clock.status == "Playing"
 
+    def hushes(self) -> bool:
+        """Whether play and pause for Spotify go through here for the editor: silent at once."""
+        return self.clock.can_hush() and self.editor_position() is None
+
+    def shown_playing(self) -> bool:
+        """What the play button shows: what was just pressed, else song_playing()."""
+        return bool(self.held_ctl("play", self.song_playing()))
+
     def seek_song(self, to: float) -> None:
         """Go to `to` in the song, in the editor's audio when following it,
         else the player."""
@@ -12129,7 +12483,11 @@ class LyricsView(QWidget):
                 here = self.editor_position() - self.track_offset()
                 self._editor_clock = (max(0.0, here), not going, rate, mono())
                 return
+        want = not self.shown_playing()
         if self.clock.command(name):
+            if name == "PlayPause":     # Spotify says Paused only 0.26 s after it is told to
+                self._ctl_held["play"] = (want, mono() + self.CTL_HOLD, None)
+                self.update()
             return
         self.toast({"Next": "this player cannot skip",
                     "Previous": "this player cannot go back",
@@ -12148,6 +12506,7 @@ class LyricsView(QWidget):
                 part.subs_videos = self.yt_subs
         if getattr(self, "local_player", None) is None:
             self.local_player = LP.LocalPlayer()
+            self.local_player.starting = self.quiet_others
             self.local_player.ensure = self.homep
             self.local_player.log = lambda ev, **kw: follow_log("local", ev, **kw)
             if not self.args.no_persist and not getattr(self.args, "fixture", None):
@@ -12161,7 +12520,7 @@ class LyricsView(QWidget):
             if (MPR.available() and not self.args.no_persist and not getattr(self.args, "fixture", None)
                     and not os.environ.get("MILD_NO_MPRIS")):
                 # The desktop's media controls see Mild Lyrics' own player as "Mild Lyrics".
-                self.mpris = MPR.Mpris(self.local_player, self.raise_window)
+                self.mpris = MPR.Mpris(self.local_player, self.raise_window, shown=self.own_on_offer)
                 self.local_player.changed.connect(self.mpris.changed)
                 self._mpris_tick = QTimer(self, interval=1000, timeout=self.mpris.changed)
                 self._mpris_tick.start()
@@ -12170,7 +12529,8 @@ class LyricsView(QWidget):
                     and not os.environ.get("MILD_NO_MPRIS") and WSM.available(winrt_projection())):
                 # Windows' media flyout and Quick Settings see Mild Lyrics' own player.
                 self.mpris = WSM.WinSmtc(self.local_player, winrt_projection(), _WINRT.call,
-                                         _run_winrt_here, lambda ev, **kw: follow_log("smtc", ev, **kw))
+                                         _run_winrt_here, lambda ev, **kw: follow_log("smtc", ev, **kw),
+                                         shown=self.own_on_offer)
                 self.local_player.changed.connect(self.mpris.changed)
                 self._mpris_tick = QTimer(self, interval=1000, timeout=self.mpris.changed)
                 self._mpris_tick.start()
@@ -12180,6 +12540,7 @@ class LyricsView(QWidget):
             import mixer_volume as MXV
             self.radio = RDO.RadioPlayer(self, self.local_player.volume, MXV.gain, song_key,
                                          lambda ev, **kw: follow_log("radio", ev, **kw))
+            self.radio.starting = self.station_starts
             self.radio.changed.connect(self.update)
             self.radio.failed.connect(self.toast)
             # one sound at a time: the own player starting takes the station off air
@@ -12188,6 +12549,32 @@ class LyricsView(QWidget):
                 and self.radio.stop())
         ov.radio = self.radio
         return ov
+
+    def own_on_offer(self) -> bool:
+        """Whether the desktop's media controls get Mild Lyrics' own player: not a queue left paused
+        while the window is on Spotify, whose Play there started it over Spotify's song."""
+        return self.local_player.active or self.local_player.playing()
+
+    def quiet_others(self) -> None:
+        """Mild Lyrics is about to play: Spotify and the player the window was on are paused, so
+        two songs never play through each other. On a thread: a player can be slow to answer."""
+        io = self.clock.io
+
+        def work() -> None:
+            try:
+                names = io.quiet()
+            except Exception as exc:                        # noqa: BLE001
+                follow_log("local", "others-not-paused", err=repr(exc)[:200])
+                return
+            if names:
+                follow_log("local", "others-paused", names=names)
+        threading.Thread(target=work, name="quiet-others", daemon=True).start()
+
+    def station_starts(self) -> None:
+        """A station is about to play: the own player stands down, and the others are paused."""
+        if self.local_player.active:
+            self.local_player.stand_down()
+        self.quiet_others()
 
     def raise_window(self) -> None:
         if self._home is not None and self._home.mini:
@@ -14272,6 +14659,14 @@ class LyricsView(QWidget):
         self.clock.unpause_fixed = (v == UNPAUSE_MODES[1])
 
     @property
+    def instant_pause(self) -> bool:
+        return self.clock.instant
+
+    @instant_pause.setter
+    def instant_pause(self, v: bool) -> None:
+        self.clock.instant = bool(v)
+
+    @property
     def out_delay(self) -> str:
         return OD.mode
 
@@ -15587,7 +15982,8 @@ class LyricsView(QWidget):
             bad = [(n, w) for n, w in bad if n != "spicy"]
             lead = "Spicy Lyrics refused" if fault.status else "Spicy Lyrics"
             self.say_trouble(f"{lead}: {fault}", plain=True)
-        said = unreached(bad)
+        said = unreached([(n, w) for n, w in bad or ()
+                          if (LS.PROVIDER_SRC.get(n, n), w) not in TROUBLE_USUAL])
         if said:
             self.say_trouble(said)
 
@@ -15842,7 +16238,10 @@ class LyricsView(QWidget):
         f = max(0.0, 1.0 - t * t * (3 - 2 * t))
         return f + (0.62 - f) * self.browse if f < 0.62 else f
 
-    def position(self) -> float:
+    def position(self, at: float | None = None) -> float:
+        """Where the song is drawn, in this window's clock: at the time of the
+        frame being made, or at `at` (mono) for whoever is told that time with
+        it -- the frame's is up to a refresh or more away from now."""
         f = getattr(self.args, "freeze", None)
         if f is not None:
             return f
@@ -15850,12 +16249,14 @@ class LyricsView(QWidget):
             return self.drag_frac * self.clock.meta.get("length", 0.0)
         # Both clocks read for the frame's own time: the editor's was read
         # for "now", a frame earlier than it is seen.
-        ed = self.editor_position(self.frame_now())
+        if at is None:
+            at = self.frame_now()
+        ed = self.editor_position(at)
         if ed is not None:
             # The file's own time: drawn less the global offset, as the
             # finished file will be (docs/notes, 2026-10-26).
             return ed - self.track_offset()
-        return self.clock.position(self.frame_now())
+        return self.clock.position(at)
 
     def troll_aim(self, idx: int) -> int:
         """Which line the column scrolls to for the sung one (the off-by-one
@@ -16129,9 +16530,8 @@ class LyricsView(QWidget):
         return out
 
     def ruby_font(self, ln: dict) -> QFont:
-        f = GC.hinted(QFont(self.family, int(self.lyric_px() * (0.26 if ln["background"] else 0.34))))
-        f.setWeight(QFont.Weight.Bold)
-        return f
+        return self._weigh(QFont(self.family, int(self.lyric_px() * (0.26 if ln["background"] else 0.34))),
+                           QFont.Weight.Bold)
 
     @staticmethod
     def ruby_h(rufm) -> float:
@@ -16245,9 +16645,8 @@ class LyricsView(QWidget):
         return (out, rufm) if any(out) else ((), None)
 
     def roman_ruby_font(self, ln: dict) -> QFont:
-        f = GC.hinted(QFont(self.family, int(self.lyric_px() * (0.20 if ln["background"] else 0.26))))
-        f.setWeight(QFont.Weight.Bold)
-        return f
+        return self._weigh(QFont(self.family, int(self.lyric_px() * (0.20 if ln["background"] else 0.26))),
+                           QFont.Weight.Bold)
 
     def roman_band(self, rrows) -> tuple:
         """(band height, readings, their metrics) for romanisation rows."""
@@ -16255,9 +16654,8 @@ class LyricsView(QWidget):
         return self.ruby_h(rufm), getattr(rrows, "ruby", ()), rufm
 
     def roman_font(self, ln: dict) -> QFont:
-        f = GC.hinted(QFont(self.family, int(self.lyric_px() * (0.44 if ln["background"] else 0.60))))
-        f.setWeight(QFont.Weight.Bold)
-        return f
+        return self._weigh(QFont(self.family, int(self.lyric_px() * (0.44 if ln["background"] else 0.60))),
+                           QFont.Weight.Bold)
 
     def drift_of(self, key, x0: float, y0: float, w: float, h: float):
         """Physics state for one loose word, in absolute window position,
@@ -19164,7 +19562,7 @@ class LyricsView(QWidget):
     def transport_buttons(self, volume: bool = True) -> list:
         """The controls as they apply now, left to right: (kind, icon, lit),
         lit None where the button is not on or off."""
-        playing = self.song_playing()
+        playing = self.shown_playing()
         if self.editor_position() is not None:
             return [("play", "pause" if playing else "play", None)]
         radio = self._io_says("on_air")
@@ -19475,9 +19873,7 @@ class LyricsView(QWidget):
         self.toast("muted" if self.vol_want == 0.0 else f"volume {self.vol_want * 100:.0f}%")
 
     def credit_font(self) -> QFont:
-        f = GC.hinted(QFont(self.family, max(9, int(self.lyric_px() * 0.30))))
-        f.setWeight(QFont.Weight.DemiBold)
-        return f
+        return self._weigh(QFont(self.family, max(9, int(self.lyric_px() * 0.30))), QFont.Weight.DemiBold)
 
     def sung_colour(self, ln: dict | None = None) -> QColor:
         """The sung fill colour: white unless set; 'auto' lifts a tint from the
@@ -22634,8 +23030,8 @@ class LyricsView(QWidget):
                          QRectF(self.art_full.rect()))
             p.restore()
         tx, tw = 70 + art + 60, Wc - (70 + art + 60) - 70
-        fl = QFont(self.family, 34); fl.setWeight(QFont.Weight.Black)
-        fb = QFont(self.family, 21); fb.setWeight(QFont.Weight.DemiBold)
+        fl = self._weigh(QFont(self.family, 34), QFont.Weight.Black)
+        fb = self._weigh(QFont(self.family, 21), QFont.Weight.DemiBold)
         fml, fmb = QFontMetricsF(fl), QFontMetricsF(fb)
         blocks = [(fl, fml, wrap_rows(fml, t, tw, 4), TEXT, 0.0) for t in lead]
         blocks += [(fb, fmb, wrap_rows(fmb, f"({t})", tw - 24, 3),
@@ -22652,7 +23048,7 @@ class LyricsView(QWidget):
                 p.drawText(QRectF(tx + dx, y, tw - dx, m.height() * 1.16),
                            int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), r)
                 y += m.height() * 1.16
-        fs = QFont(self.ui_family, 15); fs.setWeight(QFont.Weight.Medium)
+        fs = self._weigh(QFont(self.ui_family, 15), QFont.Weight.Medium)
         p.setFont(fs); p.setPen(QColor(234, 234, 234, 165))
         m = self.clock.meta
         p.drawText(QRectF(tx, y + 14, tw, 30), int(Qt.AlignmentFlag.AlignLeft),
@@ -28748,6 +29144,7 @@ class LyricsView(QWidget):
                 "unpause_delay": round(self.clock.unpause_delay, 3),
                 "unpause_mode": self.unpause_mode,
                 "out_delay": self.out_delay,
+                "instant_pause": self.instant_pause,
                 "pop_min": round(self.pop_min, 2),
                 "pop_linger": round(self.pop_linger, 2),
                 "beat": round(self.beat_scale, 2),
@@ -29961,6 +30358,10 @@ def main() -> None:
                          "applied as it is read, where it is clear enough and "
                          "small enough to be a sync error at all -- see the "
                          "note where calibrate() was (default on)")
+    ap.add_argument("--instant-pause", action=argparse.BooleanOptionalAction, default=None,
+                    help="Linux, Spotify over the session bus: a pause from here is silent at once "
+                         "(default on). Spotify plays on for 0.26 s after it is told to pause; its "
+                         "volume is at 0 for just that long, and it goes on from where you pressed")
     ap.add_argument("--resync", action=argparse.BooleanOptionalAction, default=None,
                     help="let the app nudge the player to keep its clock on its "
                          "audio: a seek after Spotify rolls over to the next track "
@@ -30178,6 +30579,7 @@ def leave(code=0) -> None:
         atexit._run_exitfuncs()
     except Exception:                                    # noqa: BLE001
         pass
+    HU.finish()
     if isinstance(code, str):
         print(code, file=sys.stderr)
         code = 1

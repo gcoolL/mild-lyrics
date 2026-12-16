@@ -142,6 +142,8 @@ class LocalPlayer(Player):
             self.mp = GP.GaplessPlayer(self)
             self.out = GP.GaplessOut(self.mp)
             self.mp.gap.connect(self._gap)
+            self.mp.stuck.connect(self._stuck)
+            self.mp.no_output.connect(self._no_output)
             app = QCoreApplication.instance()
             if app is not None:             # its writer thread stopped before Qt goes
                 app.aboutToQuit.connect(self.close)
@@ -151,6 +153,7 @@ class LocalPlayer(Player):
         self.mp.setAudioOutput(self.out)
         # Qt keeps the device it opened, so the name is read once.
         self._out = self.out.device().description()
+        OD.playing_to(self.out.device())        # its delay read before the first play
         self.hand = True        # BY_HAND applies; the calibration turns it off
         self._vol = 0.9
         self._apply_volume()
@@ -183,6 +186,24 @@ class LocalPlayer(Player):
                          queue_was=was, queue_now=now, rate=self._rate)
         except Exception:                               # noqa: BLE001
             pass
+
+    def _stuck(self, why: str, at: float, tries: int) -> None:
+        """No sound could come any more: the engine opened its output again."""
+        try:                                            # TEMPORARY follow log
+            import lyrics_gui as L
+            L.follow_log("editor", "engine-stuck", why=why, at=at, tries=tries,
+                         out=self._out, rate=self._rate)
+        except Exception:                               # noqa: BLE001
+            pass
+
+    def _no_output(self, what: str, secs: float) -> None:
+        """No output opens (a headset gone): the engine goes on trying, then pauses."""
+        try:                                            # TEMPORARY follow log
+            import lyrics_gui as L
+            L.follow_log("editor", "engine-no-output", what=what, after=secs)
+        except Exception:                               # noqa: BLE001
+            pass
+        self.changed.emit()
 
     def open(self, path: str) -> bool:
         p = pathlib.Path(path).expanduser()
@@ -315,11 +336,12 @@ class LocalPlayer(Player):
             return max(0.0, p - self._lag) if x is None else x
         if self.engine == "ffmpeg":
             # Its clock is where its sound leaves Qt's output, whatever the
-            # file or the speed: only the output's own delay is left. The
+            # file or the speed: only the output's own delay is left, from the
+            # middle of the block the output took (`blocks`). The
             # floor within 2 ms: a seek reaches the engine in whole ms, so it
             # can start up to 1 ms short of it, and without the slack the
             # playhead waited the whole delay back, then skipped ahead.
-            d = (OD.delay() + self.by_hand()) * self._rate
+            d = (OD.delay(blocks=True) + self.by_hand()) * self._rate
             return (max(p - d, self._floor) if d and self._floor <= p + 0.002
                     else p - d)
         # Auto is taken as for a lossless file (what Calibrate's click track
@@ -354,6 +376,7 @@ class LocalPlayer(Player):
         """Play to this QAudioDevice."""
         self.out.setDevice(dev)
         self._out = self.out.device().description()
+        OD.playing_to(self.out.device())
 
     def _compensated(self) -> bool:
         """Qt keeps the pitch at other rates (its default), through the stretcher."""
@@ -503,10 +526,13 @@ class _Pump(QThread):
     read = pyqtSignal()
 
     EVERY = 0.25
+    EVERY_ALONE = 0.03      # while this clock is the one timed against, and runs or was just told to
+    EVERY_HELD = 0.02       # ...and the sound is about to start at a seek
 
     def __init__(self, clock, parent=None) -> None:
         super().__init__(parent)
         self.clock = clock
+        self.every = self.EVERY
         self._say: queue.Queue = queue.Queue()
         self._wake = threading.Event()
         self._going = True
@@ -563,7 +589,7 @@ class _Pump(QThread):
                 self.clock.apply(got, want_vol, pin_pause=False)
             if self._going:
                 self.read.emit()
-            self._wake.wait(self.EVERY)
+            self._wake.wait(self.every)
             self._wake.clear()
 
 
@@ -580,9 +606,13 @@ class SpotifyPlayer(Player):
         self._L = L
         self.link = link
         self.clock = L.Clock(L.make_transport(port))
+        self.clock.kept_by = self._player_keeps
         self.settings = L.load_settings()
+        self.clock.instant = bool(self.settings.get("instant_pause", True))
         self._last = None
-        self._assumed: tuple = (None, 0.0, False)
+        self._assumed: tuple = (None, 0.0, False, 0.0)     # pos, when, playing, wait: see _assumption
+        self._moved = False                 # sought while paused
+        self._shown: tuple | None = None    # (pos, at, track, running): see _steady
         self.pump = _Pump(self.clock)
         self.pump.read.connect(self._poll)
         self.pump.start()
@@ -596,7 +626,19 @@ class SpotifyPlayer(Player):
             return got
         return {}
 
+    def _player_keeps(self, tid) -> bool:
+        """Whether a running Mild Lyrics has this very song of Spotify's on its clock: then that
+        clock alone sends a seek again after a pause (Clock.kept_by). Asked on the pump's thread."""
+        link = self.link
+        got = (link.last_state if link is not None else {}) or {}
+        return bool(tid and got.get("tid") == tid and not got.get("mine")
+                    and time.monotonic() - link.last_at < self.LINK_STALE)
+
     def _poll(self) -> None:
+        alone = ((self.clock.status == "Playing" or self._assumed[0] is not None)
+                 and not self.following_player())
+        self.pump.every = (_Pump.EVERY if not alone else _Pump.EVERY_HELD if self.clock.held
+                           else _Pump.EVERY_ALONE)
         now = (self.track_id(), self.clock.status if not self._mild() else self._mild().get("status"),
                round(self.duration(), 2))
         if now != self._last:
@@ -620,6 +662,14 @@ class SpotifyPlayer(Player):
     LINK_STALE = 1.2
     CARRY = LINK_STALE
     ASSUME = 1.5
+    LOCK = 0.3              # s: the clock shown closes on the readings over this
+    SNAP = 0.5              # s: further off than this the song has moved: taken whole
+    # Spotify over the bus, recorded 2026-12-15 (1.3.12): what is queued plays on after a
+    # pause, a seek made while playing is heard this much later, and so is a play: more where
+    # the place was moved while paused.
+    DRAIN = 0.258
+    LAND = 0.13
+    START, START_MOVED = 0.015, 0.085
 
     def position(self) -> float:
         """Where the sound is, in lyric time: from the running player when
@@ -629,21 +679,58 @@ class SpotifyPlayer(Player):
         fresh = self.link is not None and (
             now - self.link.last_at) < self.LINK_STALE
         live = fresh and got.get("tid") and (got.get("tid") == self.clock.tid or got.get("mine"))
-        where = None
+        held = bool(got.get("held")) if live else self.clock.held
         if live:
             where = float(got.get("pos", 0.0)) - self.offset()
-            if str(got.get("status")) == "Playing":
+            if str(got.get("status")) == "Playing" and not held:
                 since = now - float(got.get("at", 0.0) or (now - 0.0))
                 if not 0.0 <= since <= self.CARRY:
                     since = max(0.0, min(self.CARRY, now - self.link.last_at))
                 where += since
         else:
             where = self.clock.position() - self.offset()
+            got = {"at": self.clock._at, "status": self.clock.status}
         mine = self._assumption(now, got)
-        return max(0.0, mine if mine is not None else where)
+        return max(0.0, self._steady(where, now, mine, held))
 
-    def _assume(self, pos: float, playing: bool) -> None:
-        self._assumed = (float(pos), time.monotonic(), bool(playing))
+    def _steady(self, where: float, now: float, mine: float | None, held: bool = False) -> float:
+        """The position as it is shown and stamped: one clock at 1x, pulled
+        toward the readings, as the player does with Spotify's own
+        (CdpTransport._smooth). Each reading is a few ms off in its own way and
+        about eight come a second: taken as they came, the playhead hopped with
+        every one. A pause, a new track, an action of ours (`mine`), a wait for
+        the sound (`held`) and a real seek (SNAP) are taken whole, and so is the
+        first reading after them."""
+        tid, was = self.track_id(), self._shown
+        runs = mine is None and not held and self.playing()
+        if mine is not None:
+            at = mine
+        elif not runs or was is None or was[2] != tid or not was[3]:
+            at = where
+        else:
+            run = max(0.0, now - was[1])
+            at = was[0] + run
+            off = where - at
+            at = (where if abs(off) > self.SNAP
+                  else at + off * (1.0 - math.exp(-run / self.LOCK)))
+        self._shown = (at, now, tid, runs)
+        return at
+
+    def _assume(self, pos: float, playing: bool, wait: float = 0.0) -> None:
+        """An action of ours, believed until the player answers it. `wait`: seconds the sound
+        takes to follow -- a pause plays on that long, anything else starts that much later."""
+        if not self.clock.dated or self._mild():
+            wait = 0.0
+        self._assumed = (float(pos), time.monotonic(), bool(playing), wait)
+
+    def gliding(self, ahead: float = 0.0) -> float | None:
+        """Just after a pause, where the playhead is `ahead` seconds from now on its way to
+        where the sound stops; else None. As LocalPlayer's."""
+        pos, at, playing, wait = self._assumed
+        run = time.monotonic() + ahead - at
+        if pos is None or playing or not wait or run > wait + 0.1:
+            return None
+        return pos + max(0.0, min(run, wait))
 
     def _assumption(self, now: float, got: dict):
         """Where this window believes the song is, or None to trust the player.
@@ -652,16 +739,17 @@ class SpotifyPlayer(Player):
         timestamp, not by comparing positions, because a seek that lands a
         little off is still a seek that happened.
         """
-        pos, at, playing = self._assumed
+        pos, at, playing, wait = self._assumed
         if pos is None:
             return None
         sampled = float(got.get("at", 0.0) or 0.0)
         settled = sampled > at + 0.02 and (
             (str(got.get("status")) == "Playing") == playing)
         if settled or now - at > self.ASSUME:
-            self._assumed = (None, 0.0, False)
+            self._assumed = (None, 0.0, False, 0.0)
             return None
-        return pos + (now - at if playing else 0.0)
+        run = now - at
+        return pos + (max(0.0, run - wait) if playing else min(run, wait))
 
     def following_player(self) -> bool:
         """Whether the clock above is the player's rather than ours."""
@@ -688,20 +776,30 @@ class SpotifyPlayer(Player):
     def seek(self, sec: float) -> None:
         sec = max(0.0, float(sec))
         was = self.playing()
-        self._assume(sec, was)
+        self._assume(sec, was, self.LAND if was else 0.0)
+        self._moved = not was
         mild = self._mild()
         if mild:            # the window adds its track offset back: send its clock less that
             self.link.seek(sec + self.offset() - float(mild.get("offset", 0.0) or 0.0))
-        else:
-            self.pump.tell("seek", sec + self.offset())
-        if self.link is not None:
             self.link.ask_state()
+            return
+        to, sent = max(0.0, sec + self.offset()), time.perf_counter()
+        self.pump.tell("seek", to)
+        if self.link is not None:
+            self.link.sought(to, self.clock.tid or "", sent)
 
     def toggle(self) -> None:
         at = self.position()
         going = not self.playing()
-        self._assume(at, going)
-        if self._mild():
+        mild = self._mild()
+        # Silent at once (mpris_hush), by the running player where it does that, so only one of
+        # the two has Spotify's volume in hand. Put back while paused: plays like one moved.
+        through = not mild and self.following_player() and bool(self.link.last_state.get("hush"))
+        quick = not going and not mild and (through or self.clock.can_hush())
+        self._assume(at, going, (0.0 if quick else self.DRAIN) if not going else
+                     self.START_MOVED if self._moved else self.START)
+        self._moved = quick
+        if mild or through:
             self.link.control("PlayPause")
         else:
             self.pump.tell("command", "PlayPause")

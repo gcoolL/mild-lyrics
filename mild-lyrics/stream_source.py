@@ -2128,23 +2128,41 @@ def _audio_ytdl(first: bool = False):
     return kept[1]
 
 
+def _drop_first() -> None:
+    """This thread's kept AUDIO_FIRST session let go: the next lookup starts a new one."""
+    kept = (getattr(_AUDIO_YDL, "y", None) or {}).pop(True, None)
+    if kept is not None:
+        try:
+            kept[1].close()
+        except Exception:                                # noqa: BLE001
+            pass
+
+
 def _audio_info(url: str) -> dict:
     """yt-dlp's info for `url`: AUDIO_FIRST's for a YouTube link, the default clients' when it
-    gave no link (`audio-first-missed` row). A bot check from it is raised as it is: the default
+    gave no link (`audio-first-missed` row). A link refused past its first 1 MB is asked for once
+    more in a new session: the refusal sticks to the session (2026-12-16, every link of the running
+    app's refused while new ones got 54 of 54), then the default clients are asked. A bot check from it is raised as it is: the default
     clients would be refused alike, and _audio takes it to MV._blocked."""
     if "youtube.com/" in url or "youtu.be/" in url:
+        import stream_relay as SR
         try:
-            info = _audio_ytdl(True).extract_info(url, download=False)
-            if info.get("url"):
-                return info
             why = "no link"
+            for _ in range(2):
+                info = _audio_ytdl(True).extract_info(url, download=False)
+                if not info.get("url"):
+                    break
+                if not SR.refused_past(info["url"]):
+                    return info
+                why = "refused past 1 MB"
+                SR._note("audio-first-refused", url=url[:120])
+                _drop_first()
         except ImportError:
             raise
         except Exception as e:                           # noqa: BLE001
             if "not a bot" in str(e):
                 raise
             why = str(e)[:160]
-        import stream_relay as SR
         SR._note("audio-first-missed", url=url[:120], why=why)     # the local player's follow.log
     return _audio_ytdl().extract_info(url, download=False)
 
@@ -2743,7 +2761,8 @@ class Resolver(QObject):
 
     ready = pyqtSignal(str, object)
     found_spotify = pyqtSignal(str)         # a song's Spotify id, found after it was already playable
-    SP_V = 6                                # 5: Spicy's search (misses asked again); 6: kept ids with no community sync too
+    SP_V = 7                                # 5: Spicy's search (misses asked again); 6: kept ids with no community sync too
+    #                                         7: misses again, now asked without a "ft. X" in the title
     SP_AGAIN, SP_RETRY = 86400.0, 600.0     # not on Spotify: ask tomorrow; could not ask: in ten minutes
     SP_GRACE = 1.5                          # once the audio is ready, how much longer the id is waited for
     PLUGIN_WAIT = (8.0, 15.0)               # seconds each plugin has to answer: the song asked to play, one coming up
@@ -2779,6 +2798,7 @@ class Resolver(QObject):
             now = time.time()
             self.live = {k: v for k, v in json.loads(self.urls.read_text(encoding="utf-8")).items()
                          if v.get("expires", 0) - now > 600
+                         and (v.get("whole") or "googlevideo.com/" not in v.get("url", ""))   # else maybe a capped link
                          and (self.ids.get(k) or {}).get("v", 0) >= PICK_V}   # an older pick's link: pick again
         except Exception:                                    # noqa: BLE001
             self.live = {}
@@ -3059,6 +3079,7 @@ class Resolver(QObject):
         if info is None:
             return                           # skipped past: nobody is waiting for it
         if info and info.get("url"):
+            info["whole"] = True             # _audio_info checked it past 1 MB (links kept before 2026-12-16 were not)
             self.live[k] = info
             with self._lock:
                 try:

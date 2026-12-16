@@ -174,15 +174,16 @@ def _sfnt_sum(data: bytes) -> int:
 
 def renamed(blob: bytes, family: str) -> bytes:
     """A TrueType/OpenType file with its family names (name IDs 1 and 16) set to `family`, its
-    full and PostScript names (4, 6) to match, styles kept, the checksums made again; `blob`
+    full and PostScript names (4, 6) to match, styles kept, the checksums made again (an
+    untouched table's is the file's own: adding one up costs ~30 ms a megabyte); `blob`
     unchanged where its tables are not the usual kind."""
     import re
     import struct
     try:
         num = struct.unpack(">H", blob[4:6])[0]
-        tables = {}
+        tables, sums = {}, {}
         for i in range(num):
-            tag, _sum, off, length = struct.unpack(">4sLLL", blob[12 + 16 * i:28 + 16 * i])
+            tag, sums[tag], off, length = struct.unpack(">4sLLL", blob[12 + 16 * i:28 + 16 * i])
             tables[tag] = blob[off:off + length]
         name = tables[b"name"]
         fmt, count, soff = struct.unpack(">HHH", name[:6])
@@ -211,33 +212,80 @@ def renamed(blob: bytes, family: str) -> bytes:
             store += s
         tables[b"name"] = struct.pack(">3H", 0, len(recs), 6 + 12 * len(recs)) + b"".join(heads) + store
         tables.pop(b"DSIG", None)
+        sums[b"name"] = _sfnt_sum(tables[b"name"])
         tags = sorted(tables)
         n = len(tags)
         es = n.bit_length() - 1
-        out_dir, body, head_at = b"", b"", 0
+        out_dir, body, head_at = b"", [], 0
         at = 12 + 16 * n
         for tag in tags:
             data = tables[tag]
             if tag == b"head":
                 data = data[:8] + b"\0\0\0\0" + data[12:]
-                head_at = at + len(body)
-            out_dir += struct.pack(">4sLLL", tag, _sfnt_sum(data), at + len(body), len(data))
-            body += data + b"\0" * (-len(data) % 4)
-        font = bytearray(blob[:4] + struct.pack(">4H", n, 16 << es, es, 16 * n - (16 << es))
-                         + out_dir + body)
-        font[head_at + 8:head_at + 12] = struct.pack(">L", (0xB1B0AFBA - _sfnt_sum(bytes(font))) & 0xFFFFFFFF)
+                sums[tag] = _sfnt_sum(data)
+                head_at = at
+            out_dir += struct.pack(">4sLLL", tag, sums[tag], at, len(data))
+            body.append(data + b"\0" * (-len(data) % 4))
+            at += len(body[-1])
+        top = blob[:4] + struct.pack(">4H", n, 16 << es, es, 16 * n - (16 << es)) + out_dir
+        font = bytearray(b"".join([top, *body]))
+        whole = _sfnt_sum(top) + sum(sums[tag] for tag in tags)
+        font[head_at + 8:head_at + 12] = struct.pack(">L", (0xB1B0AFBA - whole) & 0xFFFFFFFF)
         return bytes(font)
     except Exception:                                    # noqa: BLE001
         return blob
 
 
+# Fonts every Windows has: Qt finds and draws them right, so first_family leaves them to it.
+WINDOWS_OWN = ("Segoe UI Variable Display", "Segoe UI", "Arial")
+
+
 def first_family(names, have) -> str | None:
-    """The first of `names` here, our downloaded copy of each (its ALIAS) before the plain name."""
+    """The first of `names` here: of each, our downloaded copy (its ALIAS), then an installed one
+    loaded by us (register_local), then whatever Qt has under the plain name."""
     for n in names:
         if n + ALIAS in have:
             return n + ALIAS
+        if n not in WINDOWS_OWN and (got := register_local(n)):
+            return got
         if n in have:
             return n
+    return None
+
+
+_LOCAL: dict = {}           # font_key of a family -> what its installed files were registered as
+
+
+def register_local(family: str, deep: bool = False) -> str | None:
+    """An installed family, loaded from its own files under its ALIAS as a downloaded one is;
+    returns that name, None where it is not found or Qt has it right (local_fonts: what Qt gets
+    wrong, and `deep`)."""
+    import local_fonts as LFN
+    key = LFN.font_key(family)
+    if key in _LOCAL:
+        return _LOCAL[key]
+    try:
+        from PyQt6.QtCore import QByteArray
+        from PyQt6.QtGui import QFontDatabase
+        name, files = LFN.files_of(family, deep)
+        ids = []
+        for path in files:
+            try:
+                blob = renamed(path.read_bytes(), name + ALIAS)
+            except OSError:
+                continue
+            idx = QFontDatabase.addApplicationFontFromData(QByteArray(blob))
+            if idx < 0:
+                continue
+            if name + ALIAS in QFontDatabase.applicationFontFamilies(idx):
+                ids.append(idx)
+            else:                                        # its names would not change
+                QFontDatabase.removeApplicationFont(idx)
+        if ids:
+            _LOCAL[key] = name + ALIAS
+            return name + ALIAS
+    except Exception:                                    # noqa: BLE001
+        pass
     return None
 
 

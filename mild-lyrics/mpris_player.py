@@ -143,11 +143,12 @@ if dbus is not None:
 
 class Mpris:
     """Publishes the local player as "Mild Lyrics" while it has a queue (or, through an
-    adapter with the same few methods, the TTML Editor while it times a file)."""
+    adapter with the same few methods, the TTML Editor while it times a file).
+    `shown`: () -> bool, whether a queue is on offer at all; always without it."""
 
     def __init__(self, player, raise_window, name: str = NAME, identity: str = "Mild Lyrics",
-                 desktop: str = "mild-lyrics", skips: bool = True) -> None:
-        self.player = player
+                 desktop: str = "mild-lyrics", skips: bool = True, shown=None) -> None:
+        self.player, self.shown = player, shown
         self.raise_window = raise_window
         self.bus_name, self.identity, self.desktop, self.skips = name, identity, desktop, skips
         self._was = None                 # (position, monotonic, rate if playing else 0) at the last changed()
@@ -220,7 +221,7 @@ class Mpris:
         """The player changed: get on the bus or off it, and say what changed."""
         if self.bus is None:
             return
-        want = bool(self.player.queue)
+        want = bool(self.player.queue) and (self.shown is None or self.shown())
         if want and self.obj is None:
             try:
                 self.name = dbus.service.BusName(self.bus_name, self.bus, do_not_queue=True)

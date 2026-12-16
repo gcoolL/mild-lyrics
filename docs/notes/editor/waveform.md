@@ -803,3 +803,7 @@ place, and that the song could be started during a scrub.
   was playing. Spotify still plays during a scrub, since its seeks are how
   a scrub is heard there.
 Scratchpad: test_app_scrub.py.
+
+### 2026-12-15: scrubbing can be turned off
+
+"Scrub on the waveform" (`wave_scrub`, Settings > Audio, default on) sets `Wave.scrubs`. Off, a press off the words is one plain `seeked`: the song is not paused, a drag does nothing, and the song is not decoded for the scrub sound when it is opened. Dragging words is `wave_drag`, as before.

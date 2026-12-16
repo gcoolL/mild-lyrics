@@ -296,6 +296,7 @@ class RadioPlayer(QObject):
     changed = pyqtSignal()
     failed = pyqtSignal(str)
     _titled = pyqtSignal(str, object, str)
+    starting = None                 # () -> None: about to play; the window pauses whoever else plays
 
     def __init__(self, parent=None, volume: float = 1.0, gain=None, key=None, log=None) -> None:
         super().__init__(parent)
@@ -337,6 +338,8 @@ class RadioPlayer(QObject):
         """Tune in. A live stream is always joined at now: a pause is a stop, play joins again."""
         if not st or not st.get("url") or not self._make():
             return False
+        if self.starting is not None:
+            self.starting()
         pl, out = self.pair
         self.station, self.active, self.playing = dict(st), True, True
         self.title, self.song, self.paused_at = "", ("", ""), None

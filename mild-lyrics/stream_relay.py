@@ -94,9 +94,41 @@ def age(url: str) -> float | None:
     return time.time() - (int(m.group(1)) - LIFE) if m and "googlevideo.com/" in url else None
 
 
+# Some c=VISIONOS links serve their first 1 MB and answer 403 past it, so to a whole-file ask
+# too, and never get better (2026-12-16): no use waiting on one.
+FREE = 1 << 20
+
+
+def _status(url: str, a: int) -> int:
+    """The HTTP status of a two-byte ask at `a`; 0 when there was no answer."""
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Range": f"bytes={a}-{a + 1}"})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status
+    except urllib.error.HTTPError as e:
+        return e.code
+    except Exception:                                    # noqa: BLE001
+        return 0
+
+
+def refused_past(url: str) -> bool:
+    """Whether a fresh googlevideo link is refused past its first 1 MB (~0.06 s to ask), by its
+    last bytes: a small ask at 1 MB itself is still served on a capped link. False for a shorter
+    file, another host, or no clear answer."""
+    m = re.search(r"[?&]clen=(\d+)", url)
+    if "googlevideo.com/" not in url or not m or int(m.group(1)) <= FREE + 2:
+        return False
+    return _status(url, int(m.group(1)) - 2) == 403
+
+
+def _capped(url: str) -> bool:
+    """Whether a link that just answered 403 is a VISIONOS one that still serves its start."""
+    return bool(re.search(r"[?&]c=VISIONOS\b", url)) and _status(url, 0) in (200, 206)
+
+
 def open_new(url: str, headers: dict, timeout: float = 20, gone=None):
     """urlopen, waiting out the 403 a just-made link answers until it is YOUNG old; `gone()`
-    True (the player hung up) ends the wait. A 403 raised carries `age` (when first asked)
+    True (the player hung up) ends the wait, and a capped link (_capped) has none. A 403 raised carries `age` (when first asked)
     and `tries`. Notes: docs/notes/mild-lyrics/stream_source.md 2026-11-03, 2026-12-10."""
     a, t0, tries = age(url), time.monotonic(), 0
     while True:
@@ -107,7 +139,7 @@ def open_new(url: str, headers: dict, timeout: float = 20, gone=None):
             waited = time.monotonic() - t0
             step = YOUNG_STEP[0] if waited < YOUNG_SLOW else YOUNG_STEP[1]
             if (e.code != 403 or a is None or a + waited + step > YOUNG
-                    or (gone is not None and gone())):
+                    or (gone is not None and gone()) or (tries == 1 and _capped(url))):
                 e.age, e.tries = a, tries
                 raise
             time.sleep(step)
@@ -449,6 +481,8 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                 st.need(first)                  # the first ask: the size comes with its answer
                 until = time.monotonic() + READ_WAIT
                 while st.size is None and st.err is None and st.ranged and not st.dead:
+                    if not st.running:
+                        st.need(first)          # refused, and another reader took the answer: asked again
                     st.cv.wait(0.25)
                     if time.monotonic() > until or self._gone():
                         break

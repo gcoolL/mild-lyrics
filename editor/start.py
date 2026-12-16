@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pathlib
 
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import QSize, Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QFont
 from PyQt6.QtWidgets import (
     QComboBox, QDialog, QDialogButtonBox, QFileDialog, QGridLayout, QHBoxLayout,
@@ -143,22 +143,27 @@ def _clock(sec: float) -> str:
 class AudioPick(QDialog):
     """Which recording to time against, out of everything the search found.
 
-    Each row gives the length next to the one being matched -- Spotify's,
-    where the song is playing there -- because the length is what tells a
-    radio edit, a live take or a video cut from the record.
+    Each row gives the length next to the one being matched (`against` says
+    whose: see sources.song_length), because the length is what tells a radio
+    edit, a live take or a video cut from the record.
     """
 
     def __init__(self, hits: list[dict], length: float = 0.0,
                  against: str = "Spotify", kept: str = "",
-                 parent=None, gated: int = 0) -> None:
+                 parent=None, gated: int = 0, ends: float = 0.0) -> None:
         super().__init__(parent)
         self.setWindowTitle("Which recording?")
         self.resize(760, 420)
         box = QVBoxLayout(self)
         if length:
             head = QLabel(f"{against}: {_clock(length)}")
-            head.setProperty("hint", "1")
-            box.addWidget(head)
+        else:
+            head = QLabel("This song's length isn't known, so check these "
+                          "yourself." + (f" The lyric's last word ends at "
+                                         f"{_clock(ends)}." if ends else ""))
+            head.setWordWrap(True)
+        head.setProperty("hint", "1")
+        box.addWidget(head)
         if gated:
             left = QLabel(f"Left out: {gated} SoundCloud "
                           f"upload{'' if gated == 1 else 's'} that "
@@ -205,6 +210,43 @@ class AudioPick(QDialog):
     def chosen(self) -> dict | None:
         it = self.list.currentItem()
         return it.data(Qt.ItemDataRole.UserRole) if it else None
+
+
+class _Name(QLabel):
+    """One line that gives way to what is beside it: cut short with an ellipsis where the room
+    is less than its text, which is then its tooltip."""
+
+    def __init__(self, text: str = "") -> None:
+        super().__init__()
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setIndent(0)           # a framed label's own indent is not in contentsRect
+        self._whole = ""
+        self.setText(text)
+
+    def setText(self, text: str) -> None:
+        self._whole = str(text)
+        self._fit()
+        self.updateGeometry()
+
+    def _fit(self) -> None:
+        shown = self.fontMetrics().elidedText(self._whole, Qt.TextElideMode.ElideRight,
+                                              self.contentsRect().width())
+        if shown != self.text():
+            super().setText(shown)
+        self.setToolTip(self._whole if shown != self._whole else "")
+
+    def sizeHint(self) -> QSize:
+        fm, got = self.fontMetrics(), super().sizeHint()
+        return QSize(got.width() + fm.horizontalAdvance(self._whole)
+                     - fm.horizontalAdvance(self.text()) + 1, got.height())
+
+    def minimumSizeHint(self) -> QSize:
+        got = self.sizeHint()
+        return QSize(min(T.px(70), got.width()), got.height())
+
+    def resizeEvent(self, ev) -> None:
+        super().resizeEvent(ev)
+        self._fit()
 
 
 class StartPage(QWidget):
@@ -254,6 +296,7 @@ class StartPage(QWidget):
         return inner
 
     def _build(self) -> None:
+        self.source_seg = None          # the new look's only; a relook deletes the old one
         if T.LOOK == "new":
             self._build_new()
             return
@@ -368,15 +411,20 @@ class StartPage(QWidget):
         from . import glass as G
         outer = QHBoxLayout(self._scrolled())
         outer.setContentsMargins(T.px(24), T.px(24), T.px(24), T.px(24))
-        outer.addStretch(1)
         card = G.glass()
         card.setMaximumWidth(T.px(980))
-        card.setMinimumWidth(min(T.px(720), T.px(980)))
-        outer.addWidget(card, 8)
-        outer.addStretch(1)
+        if self.standalone:
+            outer.addWidget(card)       # the import window: its whole width
+        else:
+            outer.addStretch(1)
+            outer.addWidget(card, 8)
+            outer.addStretch(1)
         box = QVBoxLayout(card)
         box.setContentsMargins(T.px(36), T.px(30), T.px(36), T.px(28))
         box.setSpacing(T.px(12))
+        # 720 wide at least. Not the card's setMinimumWidth: that stands in place of what its rows
+        # need, and in a narrow window cut the buttons' words ("ocal fil").
+        box.addStrut(T.px(720) - 2 * T.px(36))
 
         def caps(text):
             lab = QLabel(text.upper())
@@ -438,7 +486,7 @@ class StartPage(QWidget):
         self.fetch_btn.clicked.connect(self.fetch_audio)
         row.addWidget(self.fetch_btn)
         row.addStretch(1)
-        self.track = QLabel("—")
+        self.track = _Name("—")
         self.track.setStyleSheet(
             f"padding:{T.px(5)}px {T.px(12)}px; border-radius:{T.px(13)}px;"
             " border:1px solid rgba(234,234,234,41);"
@@ -577,17 +625,26 @@ class StartPage(QWidget):
         name = " — ".join(x for x in (self.owner.player.artist(),
                                       self.owner.player.title()) if x)
         self.track.setText(name or "nothing playing")
+        now = "Local file" if self.owner.player.kind == "local" else "Spotify"
         with QSignalBlocker(self.source_box):
-            self.source_box.setCurrentText(
-                "Local file" if self.owner.player.kind == "local" else "Spotify")
+            self.source_box.setCurrentText(now)
+        # The new look's buttons listen to the combo, blocked just now: told here.
+        if self.source_seg is not None:
+            self.source_seg.set_value(now)
         self.fetch_btn.setEnabled(True)
         if self.owner.player.title() and self._follows_player():
             self.from_player()
 
     def meta(self) -> dict:
-        return {"title": self.f_title.text().strip() or self.owner.player.title(),
-                "artist": self.f_artist.text().strip() or self.owner.player.artist(),
-                "length": self.owner.player.duration()}
+        """The song the boxes name, else the player's. Its length and Spotify
+        id are the player's, and only while the player is on that very song."""
+        player = self.owner.player
+        title = self.f_title.text().strip() or player.title()
+        artist = self.f_artist.text().strip() or player.artist()
+        here = self.owner.plays(title, artist)
+        return {"title": title, "artist": artist,
+                "length": player.duration() if here else 0.0,
+                "tid": player.track_id() if here else ""}
 
     # --------------------------------------------------------------- sources
     def take_text(self, append: bool) -> None:
@@ -759,13 +816,15 @@ class StartPage(QWidget):
             self.fetch_from_player(fall_back=True)
             return
         meta = self.meta()
-        tid = self.owner.player.track_id()
+        tid = meta.pop("tid")
 
         trouble = []
 
         def job(say):
             say(f"asking {only}…" if only
                 else "asking the sources the player is set to…")
+            if not meta["length"]:
+                meta["length"] = sources.song_length(meta["title"], meta["artist"])[0]
             return sources.chain_doc(tid, meta, only=only, note=trouble.extend)
 
         def got(res, err):
