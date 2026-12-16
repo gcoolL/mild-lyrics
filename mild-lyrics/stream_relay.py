@@ -488,6 +488,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             if rng:
                 self.send_header("Content-Range", f"bytes {a}-{b}/{size}")
             self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Connection", "close")
             self.end_headers()
         except OSError:
             self.close_connection = True
@@ -555,6 +556,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
                     if r.headers.get(h):
                         self.send_header(h, r.headers[h])
                 self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Connection", "close")
                 self.end_headers()
             except OSError:                              # hung up while its link was waited for
                 _note("relay-left", range=rng, err="before the answer")

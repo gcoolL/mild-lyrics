@@ -3307,7 +3307,7 @@ class Resolver(QObject):
         asked = self.plugin_sources()
         track = {"title": t.get("title", ""), "artist": t.get("artist", ""), "album": t.get("album", ""),
                  "length": want_len, "isrc": str(t.get("isrc") or ""), "spotify": t.get("spotify", ""),
-                 "now": urgent}
+                 "uri": t.get("uri", ""), "now": urgent}
         try:
             got, slow = PL.find_audio(track, self.PLUGIN_WAIT[0 if urgent else 1], lambda: self._passed(k, urgent))
         except Exception:                                    # noqa: BLE001
