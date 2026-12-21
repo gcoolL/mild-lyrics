@@ -11197,6 +11197,7 @@ class LyricsView(QWidget):
         self.mv.now_fn = lambda: (self.clock.position(), self.clock.status == "Playing")
         self.mv.gpu = lambda: self.gl_canvas is not None and VGL.usable()
         MV.LOG[0] = lambda ev, **kw: follow_log("video", ev, **kw)
+        VGL.LOG[0] = MV.LOG[0]
         self.mv_finder = MV.Finder(app_dir("cache") / "home" / "videos.json")
         self.mv_store = MV.Store(app_dir("cache") / "videos")
         self.mv_store.ready.connect(self.on_mv_stored)
