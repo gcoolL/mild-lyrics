@@ -8,15 +8,19 @@ import json
 import os
 import pathlib
 import queue
+import re
 import socket
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 from PyQt6.QtCore import QObject, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices
+
+from releases import SUFFIX
 
 # Mild Lyrics' own API account; desktop scrobblers ship both, the session
 # key each listener allows is what speaks for them.
@@ -45,6 +49,14 @@ OFFLINE_RETRY = 30        # seconds: no connection, asked again this soon (the q
 TRANSIENT = {8, 11, 16, 29}   # try again later; anything else is final
 NOT_YET = 14              # auth.getSession: the token isn't allowed yet
 BAD_SESSION = 9
+
+PAGE = "https://www.last.fm/music/{artist}/_/{track}"
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+      "Chrome/131.0.0.0 Safari/537.36")
+COUNTS = re.compile(r'js-abbreviated-counter"\s+title="([\d,]+)"')
+FEAT_NOTE = re.compile(r"\s*[\(\[]\s*(?:feat|ft|featuring|with)\.?\s[^)\]]*[\)\]]", re.I)
+NAMES_TTL = 30 * 86400      # seconds: a track's chosen names are asked again after this
+PAGE_TIMEOUT = 8.0
 
 
 def clean(values: dict) -> dict:
@@ -103,11 +115,108 @@ def track_of(cur: dict, meta: dict) -> dict:
     """The fields Last.fm takes, from a tracker play and the player's metadata."""
     names = [str(a).strip() for a in (meta or {}).get("artists") or [] if str(a).strip()]
     t = {"artist": names[0] if names else cur.get("artist", ""), "track": cur.get("title", "")}
-    if cur.get("album"):
-        t["album"] = cur["album"]
+    album = cur.get("album") or ""
+    if (cur.get("player") or "").replace(" ", "").casefold() in ("applemusic", "app"):
+        album = SUFFIX.sub("", album).strip()
+    if album:
+        t["album"] = album
     if cur.get("len"):
         t["duration"] = int(cur["len"])
     return t
+
+
+def _artist_list(artist: str) -> list[str]:
+    """The credited artists as one line credits them: "A & B", "A, B & C", "A feat. B"."""
+    parts = re.split(r"\s*,\s*|\s+&\s+|\s+(?:feat\.?|ft\.?|featuring|with|x)\s+",
+                     artist or "", flags=re.I)
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _no_feat(title: str) -> str:
+    """A title without its featured-artist note: "Overclocked (feat. Kasane Teto)"."""
+    return " ".join(FEAT_NOTE.sub("", title or "").split())
+
+
+def name_candidates(base: dict, native: tuple[str, str] | None = None) -> list[dict]:
+    """The ways this recording is written on Last.fm track pages, the player's
+    own first: the lead artist alone, the artists with commas (Spotify's way),
+    the title without its featured-artist note, and the same in the native
+    names (title, artist) where those differ (Apple writes "Monster" for 怪物)."""
+    out, seen = [], set()
+
+    def add(artist: str, track: str) -> None:
+        artist, track = (artist or "").strip(), (track or "").strip()
+        mark = (artist.casefold(), track.casefold())
+        if artist and track and mark not in seen:
+            seen.add(mark)
+            out.append({"artist": artist, "track": track})
+
+    def forms(artist: str, track: str) -> None:
+        names, plain = _artist_list(artist), _no_feat(track)
+        for who in dict.fromkeys((artist, ", ".join(names), names[0] if names else "")):
+            add(who, track)
+            add(who, plain)
+    forms(str(base.get("artist") or ""), str(base.get("track") or ""))
+    if native and native[1]:
+        forms(str(native[1]), str(native[0] or ""))
+    return out
+
+
+def scrobbles_in(page: str) -> int | None:
+    """The scrobble count a Last.fm track page shows, or None where the page is
+    not a track page (no such track, or a check page in its place)."""
+    got = COUNTS.findall(page or "")
+    if len(got) < 2:
+        return None
+    try:
+        return int(got[1].replace(",", ""))
+    except ValueError:
+        return None
+
+
+def page_scrobbles(artist: str, track: str, timeout: float = PAGE_TIMEOUT) -> int | None:
+    """How many scrobbles the Last.fm track page for this artist and title has,
+    or None where there is no such page or Last.fm did not answer. The public
+    page only: the API's read methods want a Pro key since 1 December."""
+    url = PAGE.format(artist=urllib.parse.quote_plus(artist), track=urllib.parse.quote_plus(track))
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "text/html,application/xhtml+xml",
+                                               "Accept-Language": "en-US,en;q=0.9"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            page = r.read(600000).decode("utf-8", "replace")
+    except Exception:                                    # noqa: BLE001
+        return None
+    return scrobbles_in(page)
+
+
+def best_names(base: dict, meta: dict | None = None) -> dict | None:
+    """The artist and track names of the Last.fm page with the most scrobbles
+    among this recording's spellings, so the scrobble shows on the page other
+    people's plays are on; None where Last.fm's pages could not be read."""
+    native = None
+    try:
+        import lyric_sources as LS
+        if meta and meta.get("title"):
+            native = LS.native_names(meta)
+    except Exception:                                    # noqa: BLE001
+        native = None
+    cands = name_candidates(base, native)
+    if not cands:
+        return None
+    counts: dict[int, int | None] = {}
+    with ThreadPoolExecutor(max_workers=min(8, len(cands))) as pool:
+        jobs = [(pool.submit(page_scrobbles, c["artist"], c["track"]), n) for n, c in enumerate(cands)]
+        for job, n in jobs:
+            try:
+                counts[n] = job.result()
+            except Exception:                            # noqa: BLE001
+                counts[n] = None
+    best = None
+    for n, c in enumerate(cands):
+        count = counts.get(n)
+        if count is not None and (best is None or count > best[0]):
+            best = (count, c)
+    return dict(best[1]) if best else None
 
 
 class Scrobbler(QObject):
@@ -121,6 +230,7 @@ class Scrobbler(QObject):
         super().__init__()
         self.path = pathlib.Path(folder) / "lastfm.json"
         self.qpath = pathlib.Path(folder) / "lastfm-queue.json"
+        self.npath = pathlib.Path(folder) / "lastfm-names.json"
         self.ua, self.live = ua, live
         self.user = self.sk = ""
         self.waiting: list[dict] = []
@@ -130,6 +240,9 @@ class Scrobbler(QObject):
         self._worker: threading.Thread | None = None
         self._play = None                    # (start, title) of the play being followed
         self._np = self._done = False
+        self._names_cache: dict = {}         # "artist\ntrack" -> the names chosen for it
+        self._names = None                   # {artist, track} chosen for the play now
+        self._looked = None                  # the play whose names were asked
         self._sending = False
         self._retry_at = 0.0
         self._tries = 0
@@ -155,6 +268,11 @@ class Scrobbler(QObject):
             self.waiting = [s for s in got if isinstance(s, dict)] if isinstance(got, list) else []
         except (OSError, ValueError):
             self.waiting = []
+        try:
+            got = json.loads(self.npath.read_text(encoding="utf-8"))
+            self._names_cache = got if isinstance(got, dict) else {}
+        except (OSError, ValueError):
+            self._names_cache = {}
 
     def _save_session(self) -> None:
         if not self.sk:
@@ -180,6 +298,18 @@ class Scrobbler(QObject):
                 tmp = self.qpath.with_suffix(".tmp")
                 tmp.write_text(json.dumps(rows, ensure_ascii=False), encoding="utf-8")
                 tmp.replace(self.qpath)
+            except OSError:
+                pass
+
+    def _save_names(self) -> None:
+        if not self.live:
+            return
+        with self._lock:
+            try:
+                self.npath.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.npath.with_suffix(".tmp")
+                tmp.write_text(json.dumps(dict(self._names_cache), ensure_ascii=False), encoding="utf-8")
+                tmp.replace(self.npath)
             except OSError:
                 pass
 
@@ -267,6 +397,7 @@ class Scrobbler(QObject):
 
     def sign_out(self) -> None:
         self.user = self.sk = self._token = ""
+        self._names, self._looked = None, None
         with self._lock:
             self.waiting = []
         if self.live:
@@ -278,6 +409,7 @@ class Scrobbler(QObject):
     def forget(self) -> None:
         """lastfm.json went (Forget credentials): drop the session held in memory too."""
         self.user = self.sk = ""
+        self._names, self._looked = None, None
         self.changed.emit()
 
     # ------------------------------------------------------------ playing
@@ -292,19 +424,22 @@ class Scrobbler(QObject):
         key = (cur.get("t"), cur.get("title"))
         if key != self._play:
             self._play, self._np, self._done = key, False, False
+            self._names = None
         if not spotify_too and "spotify" in (cur.get("player") or "").lower():
             return
         heard = cur.get("s", 0.0)
         length = cur.get("len") or 0
         if length and length <= SHORTEST:
             return
+        if self._looked != key:
+            self._looked = key
+            self._run(lambda: self._resolve_names(key, track_of(cur, meta), dict(meta or {})))
         if not self._np and playing and heard >= NP_AFTER:
             self._np = True
-            t = track_of(cur, meta)
-            self._run(lambda: self._send_np(t))
+            self._run(lambda: self._send_np(self._np_track(cur, meta, key)))
         if not self._done and heard >= (min(SCROBBLE_MAX, length / 2) if length else SCROBBLE_MAX):
             self._done = True
-            row = {**track_of(cur, meta), "timestamp": int(cur.get("t") or time.time())}
+            row = {**self._np_track(cur, meta, key), "timestamp": int(cur.get("t") or time.time())}
             if cur.get("auto"):
                 row["chosenByUser"] = 0
             with self._lock:
@@ -312,6 +447,40 @@ class Scrobbler(QObject):
             self._save_queue()
             self._retry_at = 0.0
             self._flush_due()
+
+    def _np_track(self, cur: dict, meta: dict, key) -> dict:
+        """The fields Last.fm takes for this play: under the names chosen for it
+        (`_resolve_names`) where they are back, else the player's own."""
+        t = track_of(cur, meta)
+        got = self._names if self._play == key else None
+        if got:
+            t.update(got)
+        return t
+
+    def _resolve_names(self, key, base: dict, meta: dict) -> None:
+        """Choose the names the scrobble and "now playing" go under (worker):
+        the Last.fm track page with the most scrobbles among this recording's
+        spellings, so the play shows on the page other listeners' plays are on.
+        Kept on disk, asked once a song."""
+        if not base.get("artist") or not base.get("track"):
+            return
+        mark = f"{base['artist']}\n{base['track']}".casefold()
+        got = self._names_cache.get(mark)
+        if isinstance(got, dict) and time.time() - float(got.get("at") or 0) < NAMES_TTL:
+            picked = {"artist": str(got.get("artist") or base["artist"]),
+                      "track": str(got.get("track") or base["track"])}
+        else:
+            picked = best_names(base, meta)
+            if picked is None:
+                return                      # pages not read: keep the player's names
+            if len(self._names_cache) > 1000:
+                old = sorted(self._names_cache.items(),
+                             key=lambda kv: float((kv[1] or {}).get("at") or 0) if isinstance(kv[1], dict) else 0)
+                self._names_cache = dict(old[-500:])
+            self._names_cache[mark] = {**picked, "at": time.time()}
+            self._save_names()
+        if self._play == key:
+            self._names = picked
 
     def _send_np(self, t: dict) -> None:
         try:
