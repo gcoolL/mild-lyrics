@@ -507,3 +507,13 @@ Categories looked up live: the three fan films are Film & Animation, Gaming and 
 Fly Away → none now (the chosen Background shows). Believer, Palette (IU) and The Other Side (Memphis May Fire) came out unchanged in a live run. Known limit: a ✓ fan channel filing its film under Music, with none of the `FAN` words in the title, still passes. PICK_V 13→14. New tests/test_mv_fan_videos.py (8, offline, real search rows); the old finder fails it with `GQa-ESnI9ZI`. The older test_music_video / test_mv_* are not in the Linux tree, so they were not run.
 
 Backups: `music_video.py.before-1215fanvideo` and this note's. Not OS-gated: send to Windows. Not yet seen by the user in the real app.
+
+## 2026-12-21: video at ~9 fps on an RTX 4060 desktop (Linux, Video sharpness 1080p)
+
+The GPU path of 12-14 never ran on this machine. Its window's context is **OpenGL ES 3.2** (NVIDIA 620.85, Wayland), and `QOpenGLVersionFunctionsFactory` with a desktop 2.0 profile returns None there. The first `video_gl.draw` raised "no OpenGL 2.0 functions", `_BROKEN` latched for the run without a word, and every frame went back to the numpy conversion at full 1920 wide.
+
+Measured in the running app (`sys.remote_exec` counting for 10 s): 24.0 frames a second decoded, 9.2 reaching the window.
+
+Fixed: `video_gl` asks the context for its ten GL calls by name (`getProcAddress` + ctypes, as `direct_canvas._Gl` does), which works on ES and desktop GL. A failure now logs `video gl-broken`. Checked offscreen on both kinds of context: NV12 and I420, padded strides, 1080p, against `_rgb` (mean difference under 0.4 of 255), with Qt's own grayscale upload afterwards unsheared. In the real window after a restart: a 30 fps video, 313 of 313 frames on screen in 10 s, every GPU draw ok.
+
+`gpu_canvas._funcs()` uses the same factory, so the classic canvas would hit the same on ES. Not changed.

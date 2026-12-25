@@ -8,13 +8,15 @@ Notes: docs/notes/mild-lyrics/music_video.md (2026-12-14).
 """
 from __future__ import annotations
 
+import ctypes
+import sys
+
 from PyQt6.QtCore import QRectF
 from PyQt6.QtGui import QPainter, QPaintEngine, QVector2D
 
 try:
     from PyQt6.QtGui import QOpenGLContext
-    from PyQt6.QtOpenGL import (QOpenGLShader, QOpenGLShaderProgram, QOpenGLVersionFunctionsFactory,
-                                QOpenGLVersionProfile)
+    from PyQt6.QtOpenGL import QOpenGLShader, QOpenGLShaderProgram
 except ImportError:                                      # no QtOpenGL built
     QOpenGLContext = None
 
@@ -58,25 +60,42 @@ def gl_painter(p: QPainter) -> bool:
     return eng is not None and eng.type() == QPaintEngine.Type.OpenGL2
 
 
+_FN = getattr(ctypes, "WINFUNCTYPE", ctypes.CFUNCTYPE)    # APIENTRY: stdcall on 32-bit Windows
+_u, _i, _p = ctypes.c_uint, ctypes.c_int, ctypes.c_void_p
+_CALLS = {"glActiveTexture": (_u,), "glBindTexture": (_u, _u), "glBlendFunc": (_u, _u),
+          "glDrawArrays": (_u, _i, _i), "glEnable": (_u,), "glGenTextures": (_i, ctypes.POINTER(_u)),
+          "glPixelStorei": (_u, _i), "glTexParameteri": (_u, _u, _i),
+          "glTexImage2D": (_u, _i, _i, _i, _i, _i, _u, _u, _p),
+          "glTexSubImage2D": (_u, _i, _i, _i, _i, _i, _u, _u, _p)}
+
+
+class _Gl:
+    """The GL calls used here, asked of the context by name. Qt's versioned function objects are
+    desktop GL only, and a Wayland window can be given OpenGL ES (NVIDIA was), where the factory
+    returns None and every frame went to the CPU (2026-12-21)."""
+
+    def __init__(self, ctx) -> None:
+        for name, args in _CALLS.items():
+            ptr = ctx.getProcAddress(name.encode())
+            if not ptr:
+                raise RuntimeError(f"no {name}")
+            setattr(self, name, _FN(None, *args)(int(ptr)))
+
+
 class _Ctx:
     """One GL context's program, textures and functions (a context's own: never shared on)."""
 
     def __init__(self, ctx) -> None:
-        prof = QOpenGLVersionProfile()
-        prof.setVersion(2, 0)
-        self.gl = QOpenGLVersionFunctionsFactory.get(prof, ctx)
-        if self.gl is None:
-            raise RuntimeError("no OpenGL 2.0 functions")
+        self.gl = _Gl(ctx)
         prog = QOpenGLShaderProgram()
         if not (prog.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Vertex, _VERT)
                 and prog.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Fragment, _FRAG)
                 and prog.link()):
             raise RuntimeError("video shader: " + prog.log())
         self.prog = prog
-        t = self.gl.glGenTextures(3)
-        self.tex = list(t) if isinstance(t, (tuple, list)) else [t]
-        while len(self.tex) < 3:
-            self.tex.append(self.gl.glGenTextures(1))
+        names = (_u * 3)()
+        self.gl.glGenTextures(3, names)
+        self.tex = list(names)
         for tid in self.tex:
             self.gl.glBindTexture(GL_TEXTURE_2D, tid)
             for k, v in ((GL_TEXTURE_MIN_FILTER, GL_LINEAR), (GL_TEXTURE_MAG_FILTER, GL_LINEAR),
@@ -90,7 +109,6 @@ class _Ctx:
         if self.frame is f:
             return
         gl = self.gl
-        gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
         hc = (f.h + 1) // 2
         if f.kind == "nv12":
             parts = [(f.planes[0], f.planes[0][1], f.h, GL_LUMINANCE),
@@ -99,25 +117,30 @@ class _Ctx:
             parts = [(f.planes[0], f.planes[0][1], f.h, GL_LUMINANCE),
                      (f.planes[1], f.planes[1][1], hc, GL_LUMINANCE),
                      (f.planes[2], f.planes[2][1], hc, GL_LUMINANCE)]
-        for i, ((buf, _stride), w, h, fmt) in enumerate(parts):
-            gl.glActiveTexture(GL_TEXTURE0 + i)
-            gl.glBindTexture(GL_TEXTURE_2D, self.tex[i])
-            need = w * h * (2 if fmt == GL_LUMINANCE_ALPHA else 1)
-            data = buf if len(buf) == need else memoryview(buf)[:need]
-            if self.sizes[i] != (w, h, fmt):
-                gl.glTexImage2D(GL_TEXTURE_2D, 0, fmt, w, h, 0, fmt, GL_UNSIGNED_BYTE, data)
-                self.sizes[i] = (w, h, fmt)
-            else:
-                gl.glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, fmt, GL_UNSIGNED_BYTE, data)
-        gl.glActiveTexture(GL_TEXTURE0)
-        # Back to GL's default: Qt's glyph cache uploads its rows assuming 4, and left at 1
-        # new glyphs came out sheared into stripes (2026-12-14).
-        gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 4)
+        gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 1)
+        try:
+            for i, ((buf, _stride), w, h, fmt) in enumerate(parts):
+                gl.glActiveTexture(GL_TEXTURE0 + i)
+                gl.glBindTexture(GL_TEXTURE_2D, self.tex[i])
+                need = w * h * (2 if fmt == GL_LUMINANCE_ALPHA else 1)
+                if len(buf) < need:                  # GL reads off the pointer: a short plane segfaults
+                    raise RuntimeError(f"plane {i} short: {len(buf)} < {need}")
+                if self.sizes[i] != (w, h, fmt):
+                    gl.glTexImage2D(GL_TEXTURE_2D, 0, fmt, w, h, 0, fmt, GL_UNSIGNED_BYTE, buf)
+                    self.sizes[i] = (w, h, fmt)
+                else:
+                    gl.glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, fmt, GL_UNSIGNED_BYTE, buf)
+        finally:
+            gl.glActiveTexture(GL_TEXTURE0)
+            # Back to GL's default: Qt's glyph cache uploads its rows assuming 4, and left at 1
+            # new glyphs came out sheared into stripes (2026-12-14).
+            gl.glPixelStorei(GL_UNPACK_ALIGNMENT, 4)
         self.frame = f
 
 
 _CTX: dict = {}        # id(context) -> (context, _Ctx); a context gone is dropped on its own signal
 _BROKEN: list = []     # why drawing here failed once: not tried again this run
+LOG = [None]           # (ev, **fields): set by the window, so that failure is in follow.log
 
 
 def usable() -> bool:
@@ -187,4 +210,8 @@ def draw(p: QPainter, f, dst: QRectF, src: QRectF, opacity: float = 1.0, plus: b
         return True
     except Exception as e:                               # noqa: BLE001
         _BROKEN.append(repr(e))
+        if LOG[0] is not None:
+            LOG[0]("gl-broken", why=repr(e))
+        else:
+            print(f"video_gl: {e!r}", file=sys.stderr)
         return False
