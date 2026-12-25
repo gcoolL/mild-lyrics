@@ -265,6 +265,11 @@ REST_MOVED = 0.02       # Spotify's position over the bus stands still while pau
 # How long after the restart Spotify's engine stamps the sound really starts again (Linux:
 # 32-41ms over 7 unpauses, 2026-12-03); unmeasured elsewhere.
 RESUME_START = 0.035 if sys.platform.startswith("linux") else 0.0
+# Windows' debug port freezes the engine clock at the pause command while the sound plays
+# on for ~0.26 s and restarts from where it stopped (loopback, 2026-12-16). The jump its
+# clock makes at play is the sound's own move, not a lead over it: holding the words back
+# for it puts them ~0.25 s behind the sound after every unpause.
+PORT_PAUSE_FREEZES = sys.platform.startswith("win")
 RESUME_STEP_FLOOR = 0.06
 
 
@@ -4135,6 +4140,7 @@ class CdpTransport:
         self._eng_show: float | None = None
         self._eng_show_at = 0.0
         self._eng_tid: str | None = None
+        self._eng_paused = False
 
     def usable(self) -> bool:
         try:
@@ -4188,8 +4194,13 @@ class CdpTransport:
     def _smooth(self, raw: float, at: float, tid: str | None,
                 playing: bool) -> float:
         """The engine's position smoothed: a 1x clock pulled toward each
-        reading (see ENGINE_TAU), re-anchored on a new song or while paused."""
-        if self._eng_show is None or tid != self._eng_tid or not playing:
+        reading (see ENGINE_TAU), re-anchored on a new song, while paused,
+        and at the first reading after it (its step there is the sound's own)."""
+        if self._eng_paused or not playing:
+            self._eng_paused = not playing
+            self._eng_show, self._eng_show_at, self._eng_tid = raw, at, tid
+            return raw
+        if self._eng_show is None or tid != self._eng_tid:
             self._eng_show, self._eng_show_at, self._eng_tid = raw, at, tid
             return raw
         elapsed = max(0.0, at - self._eng_show_at)
@@ -5460,8 +5471,12 @@ class Clock:
             if self._port is None and port and status != "Playing":
                 self._reseek = tid                      # found paused: a jump before we came may be stuck
             self._port = port
-            if port and moving and got.get("held") and self._landing is None:
-                self._landing = tid                     # a jump made in Spotify itself, buffering
+            if (port and moving and got.get("held") and self._landing is None
+                    and (not self._at
+                         or abs(pos - (self._raw + (at - self._at) * self.rate)) > STOP_NEAR)):
+                # A jump made in Spotify itself, buffering. A pause stalls the engine too,
+                # at the place it was already at: that is an ordinary pause, not a jump.
+                self._landing = tid
                 self._landing_to = None
             if self._landing is not None:           # after the guard: a reading from before the jump is not it
                 if tid != self._landing:
@@ -5545,17 +5560,24 @@ class Clock:
                 self._resume_pos, self._resumed_at, self._rest = pos, at, None
                 self._bias = self._resume_lead + _stated_push(self.unpause_delay)
             elif resumed:
-                # The engine dates its own restart; otherwise the whole poll gap is play.
-                ran = got.get("since")
-                self._resume_lead = ((pos - held) - ran + RESUME_START if ran is not None
-                                     else (pos - held) - max(0.0, at - self._at))
-                self._measuring = True
-                self._resume_pos = pos
-                read = (_within(self._resume_lead,
-                                 _measured_cap(self.unpause_delay))
-                        if abs(self._resume_lead) > _step_floor(got) else 0.0)
-                self._bias = read + _stated_push(self.unpause_delay)
-                self._resumed_at = at
+                if port and PORT_PAUSE_FREEZES:
+                    self._resume_lead = 0.0
+                    self._bias = _stated_push(self.unpause_delay)
+                    self._resume_pos = pos
+                    self._resumed_at = at
+                    self._measuring = False
+                else:
+                    # The engine dates its own restart; otherwise the whole poll gap is play.
+                    ran = got.get("since")
+                    self._resume_lead = ((pos - held) - ran + RESUME_START if ran is not None
+                                         else (pos - held) - max(0.0, at - self._at))
+                    self._measuring = True
+                    self._resume_pos = pos
+                    read = (_within(self._resume_lead,
+                                     _measured_cap(self.unpause_delay))
+                            if abs(self._resume_lead) > _step_floor(got) else 0.0)
+                    self._bias = read + _stated_push(self.unpause_delay)
+                    self._resumed_at = at
             if resumed and str(got.get("source") or "") != "local":
                 floor = 0.0 if dated else _step_floor(got)
                 # Timing reports (Linux, 2026-12-10): what this resume was read as.
