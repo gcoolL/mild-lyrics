@@ -337,7 +337,8 @@ def from_body(body) -> Doc:
                 if isinstance(src.get("EndTime"), (int, float)):
                     ln.end = float(src["EndTime"])
         for g in ln.groups():
-            if g.roman and _squash(g.roman) == _squash(g.roman_text_of_syls()):
+            # A line can supply word boundaries missing from timed syllables.
+            if g.roman and g.roman == g.roman_text_of_syls():
                 g.roman = ""
         if ln.lead.syls or ln.bg:
             lines.append(ln)
@@ -352,12 +353,6 @@ def from_body(body) -> Doc:
 
 ZWSP = SL.ZWSP
 
-
-def _squash(text) -> str:
-    """A reading as it compares: without spaces, which are only how it was
-    written down -- a file from another tool spaces a line differently and
-    it is still the same reading of it."""
-    return "".join(str(text or "").split()).casefold()
 
 TAIL_MARKS = "?!:;»"
 HEAD_MARKS = "«"
