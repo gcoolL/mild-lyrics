@@ -3,7 +3,10 @@
 *Last changed: 25 December 2026*
 
 Mild Lyrics has no accounts, no ads and no analytics, and nothing about you is
-sold. Your library, listening history and settings stay on your computer.
+sold. Your library, listening history and settings stay on your computer or phone.
+
+This page is for Mild Lyrics on the computer and for the Android app. Where they
+differ, it says so.
 
 Some features need a small server. This page says what that server sees, what it
 keeps and for how long.
@@ -12,6 +15,10 @@ keeps and for how long.
 the lyric sources, this server, Shazam and Discord without the questions described
 here, have no switch for the server, and can use a source that is switched off when
 they combine lyrics. Later versions do as this page says.
+
+**The Android app does not ask first either, up to version 1.0.01.** Those versions
+contact the lyric sources, this server and Shazam without the questions, and have no
+switch for the server.
 
 **Who runs it:** gc, the author of Mild Lyrics. Contact: **gcoolltm@gmail.com**
 
@@ -32,7 +39,9 @@ what was sent. Cloudflare keeps it for
 The author looks at it only to find faults or abuse.
 
 Mild Lyrics asks before it uses this server. **Settings ▸ Updates ▸ Mild Lyrics'
-server** switches it off again, for the TTML Editor too.
+server** switches it off again, for the TTML Editor too. The switch is in the same
+place on Android, where only Listen along and Mild Connect away from home use the
+server.
 
 | Feature | What the server handles | Kept |
 | --- | --- | --- |
@@ -76,14 +85,14 @@ own policy.
 ## Other services the app talks to
 
 To find lyrics, covers and music, the app contacts other services directly from
-your computer. They see your IP address and what was asked for, such as a song's
+your computer or phone. They see your IP address and what was asked for, such as a song's
 name, and their own policies apply.
 
 Before the first lookup, Mild Lyrics lists the lyric sources and asks if you agree
 to what they get. Nothing is looked up until you do, and **Stay offline** is an
-answer as well. **Settings ▸ Sources** changes it later. A source that is switched
-off is not used unless you ask for it yourself, for example by comparing sources on
-a song's page.
+answer as well. **Settings ▸ Sources** (on Android, **Settings ▸ Lyrics ▸ Sources**)
+changes it later. A source that is switched off is not used unless you ask for it
+yourself, for example by comparing sources on a song's page.
 
 Each source that is on can tell from this what you listen to and when. They are run
 by others, some of them in China (NetEase, QQ Music, Kugou and Kuwo), and the author
@@ -98,13 +107,34 @@ Depending on your settings, these services include:
   SoundCloud, MusicBrainz and others. The phone remote also loads covers straight
   from these
 - **Recognise by sound:** Shazam, which gets a fingerprint of the sound, not a
-  recording. You are asked before its first use
+  recording. You are asked before its first use. The Android app listens with the
+  phone's microphone
 - **if you turn them on:** Discord (what you play, on your profile; you are asked
-  first) and Last.fm
+  first; not on Android) and Last.fm (what you play, on your profile).
+  Last.fm is also asked for the song's page, to find the spelling most people use.
+  **Settings ▸ Last.fm** (on Android, **Settings ▸ Accounts**) turns that off
 - **fonts, updates and extra parts:** Google Fonts, Fontsource, Fontshare, GitHub
   and PyPI
 
 Plugins are made by other people and can contact services of their own.
+
+## Only on Android
+
+- **Microphone:** used for Recognise by sound, after you agree to it. The recording
+  is not saved and stays on the phone. Android asks for the same permission when the
+  visualiser reacts to another app's music. That sound is only used to draw, and is
+  not saved or sent.
+- **Notification access:** Android requires it to see which song another app is
+  playing, and to control that app. Mild Lyrics does not read your notifications.
+- **Spotify login:** optional, and not needed for lyrics. You log in on Spotify's own
+  page, so the app never sees your password. The key it gets stays on the phone and is
+  sent only to Spotify, until you log out in Settings. Backups saved in the app leave
+  it out, but those from versions up to 1.0.01 have it in them: do not share those.
+- **Android's own backup:** if it is on, Android can copy the app's data, including
+  settings, history and logins, to your Google account or to a new phone. You can turn
+  this off in Android's settings. The author does not receive it.
+- **Google Play services:** scans the QR code when you pair a device, and finds
+  Chromecasts. Google's own policy applies to it.
 
 ## Getting something deleted
 

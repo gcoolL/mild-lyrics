@@ -1,5 +1,83 @@
 # `mild-lyrics/local_player.py`
 
+## 2026-12-26 — Songs shared by a paired device had no cover and no sound quality
+
+A song handed over from the phone's own files plays here off a link. The phone's row for it has no `art` (its cover is a
+`content://` picture, no use to another device) and no `q`. Until 2026-12-24 such a song got its cover from Identify songs
+when it was next in the queue; links are not identified any more, so nothing filled either in.
+
+`shared_files.py` reads both off the link itself: the same tags a file here is read by (`picture_of`, `SQ.of`), over byte
+ranges. An MP3 with a 68 KB cover took 0.3 s over Wi-Fi. The song playing first, then the rest of the queue, one at a time
+on a thread. The cover is kept in `local-art` under the picture's own hash, since a link is new every time the phone's app
+starts. What the sender gave stays; a device that did not answer is asked again after 30 s, at the next song; streams
+passed on (`src: "s"`) are left alone. No file ever goes past `MOST` (24 MB) read.
+
+Any phone build and other computers' links work with it, so the phone does not have to send more for this. Not covered: a
+cover that is only a picture beside the file, and a song that plays on the phone and is only shown here (there is no link
+then; docs/notes/android-remaining.md). Test: `test_shared_files.py`.
+
+## 2026-12-26 — The speed slider dragged
+
+Bug: the sound stood still for 1.9 s while the slider was dragged (`local-stall`, 51 `local-rate` rows in 1.3 s). Off 1x the
+gapless player decodes the song again at each change and holds its place until that is heard, so a drag restarted it before it
+was. `PlayerControl._speed_soon` (viewer/window/player_control.py) sends the first step on at once and, for steps that follow
+within 160 ms, only the one the slider rests at; the song plays on at the old speed meanwhile. `play_speed`, what the row and
+the shortcuts read, is the slider's at every step. Measured on the real gapless player with a stand-in output, the same drag:
+the longest stand 1379 ms before, 171 ms after. `set_rate` itself is as it was. Tests: `test_speed_drag.py`.
+
+The key's slider (`set_play_key`) decodes at every step too, in fewer and larger steps; left as it is.
+
+## 2026-12-24 — A row whose path is a link
+
+A song handed over by Connect plays from a link, marked `lan`. `reading()` gave that link as the song's
+`path`, the play log kept it, and playing it again from Recents made a row without the mark: opened as a
+file, "Could not open file". `_is_link` goes by the path itself now, and `reading()` no longer gives a link
+as a path. A link that will not play goes on as a stream (`_stream_instead`): the one it was sent with, else
+found by title and artist, in the same row.
+
+A crossfade to a song that would not load was started again at every look, 94 to 167 times in a row. One
+retry after 1.5 s now, then that source is left alone for 60 s (`_next_lost`, `_next_held`), the song changes
+the ordinary way, and `no_fade_why` says so. Test: `test_link_rows.py`. Not tried: a link that hangs instead of
+being refused.
+
+## 2026-12-24 — To the other song of a crossfade, with no gap
+
+`song_at(t, at)` (fade_to.py): the queue's row `t` from `at`, for a click on its line in the joined column, the
+song before or the one after. (`back_to` is an earlier queue.) What plays sounds on at its level
+until the new song is heard, then the two change over in `TURN_S` (0.25 s), equal in power, in steps of
+`TURN_STEP`. Not over the Background fade as the picture does: the sound answers a click at once. While paused, or
+where two songs may not sound (`can_blend`): a jump and a seek, as before.
+
+- The new song is the current one from the click; its clock stands at `at` until it is heard there. The fade's
+  clock waits for that too (`_turn_waits`, 3 s at most), or a slow start would leave a gap.
+- `fading()` does not count it, so the Crossfade pill does not flash.
+- During a crossfade the player that song is already on is used again, and both go on from the levels they have,
+  so clicking back and forth never jumps.
+- A line of the *playing* song clicked during a crossfade: the other one now goes out from its level instead of
+  being cut (`_turn_stays`).
+- It is not a skip: autoplay learns nothing from it.
+
+One output (`gapless_player`): `turn_to`, and `Joins._turn` in the writer. What sounds goes on until the new place
+is decoded, then `fading["outs"]` holds every song on its way out with its level. A song sought in the crossfade
+swaps its old place for the new one in 30 ms, one down as the other comes up: at full level at once they were
+double for those 30 ms. At most `MOST_OUT` go out slowly; clicked faster than that, the faintest go in 30 ms.
+
+Recorded in a private null output, two noise songs in bands of their own, both engines: before the crossfade, in
+it, past its middle, back, and three clicks in a row. In 10 ms looks the power never fell under 0.48 of one song's
+(0.70 in a plain crossfade), and both were heard for 0.1 to 0.2 s. On the two players the change begins 0.14 to
+0.2 s after the click, on the one output 0.35 s (it decodes the place first); the old song plays until then. A
+line of the *playing* song still has Qt's own seek in it: 15 ms under a third. Not tried: Sing's two players, a
+stream over a slow link, casting, Windows. Test: `test_fade_to.py`.
+
+## 2026-12-24 — How far apart a crossfade's two songs are
+
+`crossing()` (the fade coming, with `left`) and `crossed()` (the one under way, or that brought this song
+on) give `by`: the first song's clock less the second's, for `lyric_join`. Worked out from the lengths
+until both sound. Two players: `_blend_by` compares where each said it was, as it said it (`_marks`, from
+`positionChanged`; `position()` stands still up to 50 ms in between), and takes the median of the last 15.
+One engine: `Feed.fade_by`, exact, set by the writer at the fade's first frame. Against a recording: 0.7 ms
+and 0. A song handed over to is no longer read as "paused at 0:00" for its first moment (`_load(already)`).
+
 ## 2026-11-15 — Crossfade and gapless
 
 Home ▸ Playing ▸ Crossfade (off, 2 to 12 s) and Gapless (off). Both off by
@@ -90,7 +168,7 @@ paths). Not heard on real songs yet.
 `stop_after`: when the song ends by itself, `step` stops and leaves the next
 song cued, as a restored queue is, so Play carries on with it. Next by hand
 does not trip it. `set_fade` is the timer's fade-out, multiplied over the
-volume and the cut. See [sleep_timer.md](sleep_timer.md).
+volume and the cut. See [sleep_timer.md](system/sleep_timer.md).
 
 ## 2026-10-27 — songs listed twice on Windows
 
@@ -361,3 +439,65 @@ See gapless_player.md, same date, for the output itself. What made it last, in `
 - `_heard` stays at `_resume_at` while a new source loads. It took that source's 0:00, so the place was lost at the second failure.
 - Play on a song given up on (`_dead`: InvalidMedia) loads it again from its place (`_again`, `local-again`), tries counted afresh; a line clicked before that is the place. Played as it stood, the dead source ended at once and the queue moved on.
 - `_unasked_stop` leaves InvalidMedia alone: the error had been told, and it told it again.
+
+## 2026-12-17: the same headset, other channels
+
+`_outputs_changed` left early when the default output equalled the one in use. A Bluetooth headset going into or out of a call is equal to Qt, so a song opened in mono during the call would have stayed mono after it. `_out_ch` keeps the channels last seen; a change opens the output again. Why mono: gapless_player.md, same date.
+
+## 2026-12-21: hidden folders, and lyrics that come with a file
+
+- A scan skips hidden folders inside a chosen one, the app's own cache and the folders left out. With the home folder
+  chosen, 1,463 of 8,668 rows were from hidden folders, and the kept songs were listed as `yt_<id>_a`.
+- `file_words`: a .ttml, else a .lrc, of the song's name beside it, then the lyrics in its tags (SYLT, USLT, LYRICS,
+  ©lyr). `Fetcher._words` shows word-timed ones at once and asks nobody; line-timed or plain ones show while the
+  sources are asked, and give way only to better timing. A source picked for the song wins. (Changed
+  2026-12-24, below: a word-timed file asks too, and gives way at a tie.)
+- The lyric file's title, artist and album fill in what the song's tags lack, over a name read off the file name, never
+  over a tag. The names the row had are kept in `own`, so they return when the lyric file goes.
+- `TAGS_VERSION` 5: rows say which names are tags (`_said`), so files are read once more.
+
+## 2026-12-21: sound quality, not the format
+
+`sound_quality` says what a file is, not what its name ends in: FLAC 24-bit / 96 kHz, MP3 320 kbps, AAC or ALAC for an
+M4A. Shown on On this computer (QUALITY, sorted lossless first), a song's page, This song, and in the lyrics view
+(`show_quality`): on a small line of its own under the artist, so a long name never squeezes it out; after the name in
+the backdrop layout. Under the bar or between its times it read as adrift.
+- Read with the tags (`q`, `TAGS_VERSION` 6). The bitrate is worked out from size and length, less the tags and cover,
+  where the header has none (fragmented M4A) or only the rate aimed at (Vorbis).
+- Kept copies: from the index's size and length, as opening one takes 5 ms and hundreds are listed.
+- A stream: from its link's own `clen` and `dur`. Spotify and other players do not say; nothing is shown.
+- A lossy file saved again as FLAC says FLAC: its header cannot tell.
+
+## 2026-12-24: the song before, played under the next one's name
+
+Empire State Of Mind was on screen and Only, two songs back, was heard; the reported length (312.026 s) was Only's.
+YouTube had refused a lookup a minute earlier, so the songs skipped to had no link. `_load` stopped the player for
+them but left the last source in it, and a blocked lookup stays on its song, so Play started what was still loaded.
+Play pressed while a lookup was still running did the same.
+
+- `_load` with no link yet empties the player (`setSource(QUrl())`) as well as stopping it. The song then also has its
+  own length, on screen and in player.json.
+- `_dead` counts an empty player as given up on: Play looks for the song again (`_again`), a line clicked before that is
+  held as the place, and going offline moves on to the next song here.
+
+Tests: test_no_link_no_old_song.py (a fake player); also the real QMediaPlayer and GaplessPlayer on silent files.
+Not tried: the Sing player and casting, whose empty sources were only read.
+
+## 2026-12-24: a file's own lyrics, after the sources
+
+A word-timed file ended the search before any source was asked. Download saves such a file beside every song it can, and
+never a Spicy Lyrics sync (`words_for_file` puts another source's in its place), so a downloaded song showed a
+stand-in for good. Of 89 downloaded songs, 52 have something as good or better already kept here, 29 of them from Spicy Lyrics.
+
+- `Fetcher._words`: the sources are always asked. Theirs is used when its timing is as good as the file's or better;
+  the file's stays when theirs is worse or there is none. At a tie nothing in the file says which is better, and the
+  sources' own order has already chosen among theirs.
+- The file's lyrics show while the sources are asked, unless something as good is at hand (`_at_hand`): then they would
+  flash by and be swapped. Every source is asked on the first walk: with words found, no retry follows.
+- To use the file anyway: Use on "Your file" in the song page's Sources, for that song (`picks.json`, name `file`), or
+  Settings ▸ Sources ▸ "Always use a file's own lyrics" (`file_first`, off) for every song that has them, whatever
+  their timing. Both are in `_pick_key`.
+- `pick_ids`: a source picked on the page of a song that is not playing was kept under the Spotify id its page had
+  looked up, and a file plays under its own id, so the pick was lost. It is now kept under both.
+- `preview_body` follows the same rule, so a song's page agrees with playing it. `file_words.KNOWN` is what was last
+  read of each file, for the page's rows.

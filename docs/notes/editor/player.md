@@ -503,3 +503,69 @@ Over the port, a seek of under STOP_NEAR (0.5 s) made in the editor while Spotif
 `SpotifyPlayer.seek` now says where it sent Spotify, and when (`Link.sought`, extra fields on the `state` request it made anyway, so a Mild Lyrics from before this just answers). `Clock.sought` puts that clock where a seek of its own would. The time is the editor's own (perf_counter, mono()'s clock), taken before the seek is sent: dated on arrival, Spotify's true readings could be older than it and were refused for SEEK_GRACE.
 
 Not done: telling a move from bookkeeping by the paused position moving later, as `_at_rest` does over the bus. Whether it stays put over the port is unmeasured. So a short move made in Spotify's own window while paused is still missed.
+
+## 2026-12-26: the song Mild Lyrics is on is the song
+
+`SpotifyPlayer` took Mild Lyrics' word only where its own player was on (`mine`), or where both read the same track id. A
+browser, a phone over Mild Connect, a plugin's player, or Spotify under another id (Windows' media controls give a hash of
+the names, the port gives Spotify's id) was never followed: the editor stayed on Spotify's last song, and its edits were
+refused as "a different song is playing". Now:
+
+- `_said`: the state while it is fresh, has a song and is not an Error. It leads, whatever this clock reads.
+- `_mild`: the same, while the link is the only way to that song. Seek and play/pause go over it then. Where both are on
+  the same Spotify track they still go straight to Spotify.
+- `where`: what the player is called. From `who`, new in the state row; a Mild Lyrics from before it is told by the ids.
+
+`_poll` also runs at every state row. It ran only after a reading of Spotify, so a song change in Mild Lyrics waited for
+Spotify to answer: 3.65 s with a Spotify that took 4 s, 0.05 s now. It also compares where the song plays and its file, or
+the same song going from Spotify to Mild Lyrics' own player went unnoticed when length and status were equal.
+
+The window: `_say_link` sets the dot at every state row. It was set at the connect, before any state had come, so it never
+said "Mild Lyrics' clock" and its tooltip always claimed the editor's own. The start page's first source is named after
+where the song plays. A song with no file here empties the strip (`drop_envelope`): it kept the last song's waveform, and
+Vocal view worked on that song's file. The first song after a change of source leaves the strip alone, since a local file
+just closed is often that song.
+
+Test: test_link_switch.py.
+
+## 2026-12-26: Mild Lyrics' own song plays here
+
+Followed, a song in Mild Lyrics' own player had no sound here: nothing under a scrub, no other speed, and gone with that window.
+`Sound._take_sound`, at each of its state rows (setting "take_sound", on):
+
+- only a song of its own player (`mine`), with a length (a station has none), and only with the editor's page up, not the start page.
+- a file it plays is opened as it is. A stream is saved whole first (`sources.take_stream`, from the link it plays, no lookup) and
+  followed meanwhile. The last 20 of those stay, in fetched/from-mild-lyrics.
+- `_took_file`: that player is paused if it plays, the file opened, put where the sound was and played on. The place is the
+  position with the global offset put back: that is for the words, not the sound.
+- as loud as it was there: its slider is a cube, this one is Qt's logarithmic one. Not kept as the volume for local files.
+- `_took` keeps the track's id, so the words still go up for that track. Another song put on in Mild Lyrics' player is
+  followed, then taken; one in Spotify leaves this one here.
+- one that cannot be saved is followed as before, and not tried again until its sound is another link (`_not_taken`).
+- with somebody's own file open nothing is taken.
+
+On a private PipeWire, noise as the song: the sound here began 12 and 23 ms before the place it stopped at there, 0.1 to 0.3 s
+after the stop was asked, and at 0.0715 where 0.415 on that slider is 0.0715.
+
+Mild Lyrics' player is still walked along, muted, while the words show there: its video and visualiser go by its clock. Its
+crossfade and trimmed silence start the next song up to 22 s before the end, and that threw the editor's document away, so for its
+own player the walk stops 25 s before the end (FOLLOW_END_OWN), 3 s for others.
+
+Test: test_take_sound.py, and test_livelink.py for the walk's end.
+
+### The time there stood still
+
+With nothing timed yet nothing is pushed, so Mild Lyrics showed its own words, and a follow message was only heeded while it
+showed the editor's: every one was `follow-IGNORED`, and its time stood where the song was taken. Before the take-over its own
+player played, so its time moved. The message now says which track the file is (`tid`, `_took`), and that window keeps time with
+it when that is the song it is on (`_editor_times`): its own words, with their own offset, by the editor's clock; its player
+walked along muted; a seek or a pause made there goes to the editor. A file opened by hand has no track, and is still followed
+only while its words are up. Both programs have to be the new ones. Tests: test_livelink.py, and test_follow_window.py with the
+real window, editor and link.
+
+## 2026-12-26: `place(ahead)`
+
+Where the song is `ahead` seconds from now, for the frame being drawn. `position()` plus that lead was wrong while the song
+stands with the player "playing": held after a seek, or its sound not yet through the output (`_floor`). See waveform.md,
+"a seek zapped left and right". Spotify's does the sum itself rather than ask `position()` for a later moment: `_steady`
+remembers when it was asked.

@@ -17,7 +17,7 @@ their own licenses.
 Copyright (C) Steve-xmh and the AMLL contributors.
 Licensed under the GNU Affero General Public License, version 3 only.
 
-In `mild-lyrics/renderers.py`, the per-letter emphasis and float of the `amll`
+In `mild-lyrics/renderers/amll.py` and `easing.py`, the per-letter emphasis and float of the `amll`
 renderer (from `packages/core/src/lyric-player/dom/animation/{emphasize,float}/index.ts`)
 and the solved spring `Spring` (from `packages/core/src/utils/spring.ts`,
 `packages/core/src/lyric-player/base/spring.ts` and `derivative.ts`).
@@ -28,7 +28,7 @@ and the solved spring `Spring` (from `packages/core/src/utils/spring.ts`,
 Copyright (c) Konsl and the spicetify-visualizer contributors.
 Licensed under the MIT License (see the repository's `LICENSE`).
 
-In `mild-lyrics/ncs_viz.py`, the `ncs` visualiser: the dot sheet displaced by
+In `mild-lyrics/drawing/ncs_viz.py`, the `ncs` visualiser: the dot sheet displaced by
 fractal noise and held in a feathered sphere sized by loudness, its constants,
 and the glow taken as the max of the blurred and sharp dots (from
 `src/components/renderer/NCSVisualizer.tsx` and
@@ -41,7 +41,7 @@ numpy rather than WebGL.
 Copyright (C) Spikerko and the Spicy Lyrics contributors.
 Licensed under the GNU Affero General Public License, version 3.
 
-In `mild-lyrics/renderers.py`, the `Spicy` renderer: a port of
+In `mild-lyrics/renderers/spicy.py` and `spicy_curves.py`, the `Spicy` renderer: a port of
 `src/utils/Lyrics/Animator/Lyrics/LyricsAnimator.ts`, its DOM applyer,
 `Emphasize.ts`, `IsLetterCapable.ts`, `Shared.ts`, `ScrollToActiveLine.ts`,
 `LyricsVirtualizer.ts` and the CSS in `src/css/Lyrics/Mixed.css`.
@@ -57,7 +57,7 @@ does not cover.
 Copyright (c) 2023 Fractality.
 Licensed under the MIT License (text below).
 
-In `mild-lyrics/renderers.py`, the stepped spring `_Spr`, as Spicy Lyrics
+In `mild-lyrics/renderers/spicy_curves.py`, the stepped spring `_Spr`, as Spicy Lyrics
 ships it.
 
 ### QQMusicDES
@@ -66,7 +66,7 @@ ships it.
 Copyright (c) 2019 wangqr.
 Licensed under the MIT License (text below).
 
-In `mild-lyrics/lyric_sources.py`, the DES that decrypts QQ Music's QRC
+In `mild-lyrics/sources/qrc.py`, the DES that decrypts QQ Music's QRC
 files.
 
 ### Kawarp
@@ -75,7 +75,7 @@ files.
 Copyright (c) 2026 Better Lyrics.
 Licensed under the MIT License (text below).
 
-In `mild-lyrics/kawarp.py`, the Kawarp background: its tint, Kawase blur,
+In `mild-lyrics/drawing/kawarp.py`, the Kawarp background: its tint, Kawase blur,
 simplex domain warp and output shaders from `packages/core/src/index.ts`,
 ported from WebGL to numpy.
 
@@ -94,17 +94,27 @@ at the author's request.
 By marin-m and contributors. Licensed under the GNU General Public License,
 version 3.
 
-In `mild-lyrics/recognise.py`, the Shazam signature (`peaks`, `pack`):
+In `mild-lyrics/music/recognise.py`, the Shazam signature (`peaks`, `pack`):
 written in numpy after SongRec's implementation of the format. The request
 that carries it is shaped as the one shazamio
 (<https://github.com/shazamio/ShazamIO>, MIT) makes.
 
 
+### Bibby
+
+<https://github.com/runner-66/bibby>
+Copyright (c) 2026 runner-66.
+Licensed under the MIT License (`mild-lyrics/bibby/LICENSE.txt`).
+
+In `mild-lyrics/bibby/`, the time-stretch and pitch engine: the libraries of
+release v0.2.1 for Linux, macOS and Windows, unchanged but for their names,
+called from `mild-lyrics/sound/bibby.py`.
+
 ### UVR MDX-Net vocal model
 
 <https://github.com/TRvlvr/model_repo>
 
-Sing (`mild-lyrics/sing.py`) separates vocals with `UVR_MDXNET_9482.onnx`
+Sing (`mild-lyrics/sound/sing.py`) separates vocals with `UVR_MDXNET_9482.onnx`
 from the Ultimate Vocal Remover project's public model release. The model is
 not part of this repository or its releases: it is downloaded from that
 release the first time Sing is used, and checked against a fixed SHA-256. It
@@ -118,7 +128,7 @@ Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part
 of Feather (MIT). All other copyright (c) for Lucide are held by Lucide
 Contributors 2022. Licensed under the ISC License (text below).
 
-In `mild-lyrics/home_icons.py`, the icon outlines the home page draws.
+In `mild-lyrics/drawing/home_icons.py`, the icon outlines the home page draws.
 
 
 ## Data
@@ -135,7 +145,16 @@ use, provided the authors are cited.
 pinna" head-related impulse responses (azimuth 30 degrees at 0 elevation, near
 and far ear): the far ear's response relative to the near one's (interaural
 delay and head shadow), at half strength, equalized and resampled to 48 kHz, for
-the "spatial" headphone sound in `gapless_player.py`.
+the "spatial" headphone sound in `mild-lyrics/gapless_player/effects.py`.
+
+### The CMU Pronouncing Dictionary
+
+<https://github.com/cmusphinx/cmudict>
+Copyright (C) 1993-2015 Carnegie Mellon University. All rights reserved.
+Licensed under the BSD License (below).
+
+In `editor/splits/split_model.json`, the words under `counted`: how many syllables the
+dictionary gives them decided how the editor splits them.
 
 
 ## MIT License
@@ -159,6 +178,43 @@ Applies to spr, QQMusicDES and Kawarp, each under its own copyright line above.
     LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
+
+
+## BSD License
+
+Applies to the CMU Pronouncing Dictionary.
+
+    Redistribution and use in source and binary forms, with or without
+    modification, are permitted provided that the following conditions
+    are met:
+
+    1. Redistributions of source code must retain the above copyright
+       notice, this list of conditions and the following disclaimer.
+       The contents of this file are deemed to be source code.
+
+    2. Redistributions in binary form must reproduce the above copyright
+       notice, this list of conditions and the following disclaimer in
+       the documentation and/or other materials provided with the
+       distribution.
+
+    This work was supported in part by funding from the Defense Advanced
+    Research Projects Agency, the Office of Naval Research and the National
+    Science Foundation of the United States of America, and by member
+    companies of the Carnegie Mellon Sphinx Speech Consortium. We acknowledge
+    the contributions of many volunteers to the expansion and improvement of
+    this dictionary.
+
+    THIS SOFTWARE IS PROVIDED BY CARNEGIE MELLON UNIVERSITY ``AS IS'' AND
+    ANY EXPRESSED OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO,
+    THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+    PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL CARNEGIE MELLON UNIVERSITY
+    NOR ITS EMPLOYEES BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+    SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+    LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+    DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+    THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+    (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+    OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
 ## ISC License

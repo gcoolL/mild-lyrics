@@ -230,3 +230,8 @@ Comments lifted out of `editor/keys.py` on 2026-08-23, before the work that foll
 > the ribbon are all children of the window and a tap has to work
 > wherever the focus happens to be sitting -- except in a text
 > box, which swallows it first because it has focus.
+
+## 2026-12-24
+
+`config()` answered `{}` when the file could not be read, and the next `remember`
+wrote that down: every setting lost to one bad read. It keeps the last good values.

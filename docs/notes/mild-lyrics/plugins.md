@@ -23,7 +23,7 @@
 ## 2026-10-12 — marketplace (plugin_store.py)
 
 - The listing and zips live in the Worker's ART namespace under `plugins/`,
-  written only by `docs/discord-cover-worker/publish.py` (wrangler); the
+  written only by `tools/publish_plugin.py` (wrangler); the
   Worker serves them read-only. An entry is accepted only if its `zip` is
   exactly `plugins/<id>/<version>.zip`, and a download only if its size and
   sha256 are the entry's -- this guards the transfer, not a compromised
@@ -39,14 +39,14 @@
 
 - `POST /plugins/submit` stores a zip under `submissions/<id>.zip` in ART
   (not under `plugins/`, so the read route can never serve one), with
-  `{id, version, size, at}` as KV metadata for `publish.py --pending`. Limits:
+  `{id, version, size, at}` as KV metadata for `tools/publish_plugin.py --pending`. Limits:
   5 MB, 50 waiting, 3 an hour per address (a sha256 of it, kept an hour, two
   KV writes a submission); unreviewed ones expire after 30 days. KV's counts
   are eventually consistent, so the queue cap is the hard limit.
-- `publish.py --fetch` unpacks into `~/.cache/mild-lyrics-review/<id>/`
+- `tools/publish_plugin.py --fetch` unpacks into `~/.cache/mild-lyrics-review/<id>/`
   through `plugins._unpacked` (traversal check) after a 50 MB unpacked-size
   check, and never imports it; `--approve` refuses until that folder exists.
-- `plugins.pack()` is the one zip maker (app submit and publish.py), so a
+- `plugins.pack()` is the one zip maker (app submit and tools/publish_plugin.py), so a
   folder always packs to the same bytes.
 - The guide for authors is `docs/plugins/README.md`; the Browse window links
   to it on GitHub's main branch.
@@ -336,3 +336,52 @@ Docstrings shortened in `mild-lyrics/plugins.py` on 2026-10-25. The full text of
 > its own data folder, reaches only the sites it lists through plugin_proxy,
 > and gets what else it asks for in "permissions" once it has been allowed.
 > Messages both ways are JSON lines; nothing here waits on a plugin.
+
+## 2026-12-24: what a plugin could do beside its permissions
+
+- `api.set` and `api.reset` leave a setting alone that a folder permission names (`permissions.folders[].setting`):
+  a plugin could name another folder there and be let into it at its next start.
+- `config:/etc` passed the check, and joining an absolute path drops the base. Folder paths and `within`
+  are refused when absolute, with a drive, a backslash, `..` or characters that do not print. The
+  question before a plugin runs also says the folder such a setting starts with.
+- Its lines are read with a limit, not whole and then measured; `INBOX_MAX` messages wait for the window,
+  and past that the plugin waits. The window handles at most what was there when the tick began.
+- An audio effect restarted with an answer outstanding waited for the old process's answer on the new
+  socket, for ever. The stage starts over with each new socket.
+- The runner woke 20 times a second with nothing to do. It sleeps until the next `every()`, status or
+  message, `WAKE_AT_LEAST` at most.
+- The proxy counts 100.64/10 and IPv4 inside IPv6 as not public, and its refusals name no bare address.
+
+## 2026-12-24 — addresses counted under a day's key
+
+- A bare SHA-256 of an IPv4 address can be undone by trying them all, and old
+  rows went only when the next download came. `dayWho` in `worker.js` hashes
+  (HMAC) under a random key kept in the object, and an alarm deletes key and
+  rows at 00:00 UTC. No secret to set by hand, and yesterday's hashes cannot be
+  made again.
+- Submissions are counted the same way, in a `Counts` object of their own
+  ("submissions"), three per clock hour; they were a KV entry before.
+- A day's key missing at start empties `seen`: that clears the bare hashes left
+  from before.
+- SQLite objects can be restored to a point up to 30 days back, so "deleted" has
+  that limit. PRIVACY.md says so.
+
+## 2026-12-25 — an old OK still stands; a queue that is not told
+
+- `granted()` compared the stored OK with `permissions(manifest)` whole. Each permission added since
+  (`audio`, `home_servers`, `audio_effect`, all out in 1.2.5) made every OK given before it unequal, so
+  those plugins stopped starting with "needs your OK" on their tab and nothing else said. Keys missing from
+  the stored OK now read as not given: only a plugin that asks for the new permission needs a new OK. A
+  key this version does not know still refuses.
+- A followed plugin player whose reading has no `queue` (the MusicBee plugin before 1.2.0) left Spotify's
+  queue on screen. It now shows an empty one, and Home's Queue page says the plugin does not tell what
+  plays next. This replaces "Missing means unknown, and the window keeps Spotify's" of 2026-11-03.
+
+## 2026-12-25 — a paused plugin player keeps the window
+
+`HOME_AFTER` (5 s) gives the window back to a paused Spotify, so that a paused video tab does not own it for
+good. A music player followed through its plugin was treated the same: pausing MusicBee put Spotify's song up.
+`session.keeps_paused` holds both hand-backs (`SessionTransport._home`, `BackupTransport._follow`) while such a
+player is still listed. Something else playing takes the window as before, and so does the player closing: its
+last reading is repeated as "Paused" after it is gone, so the check is `PL.players()`, not the reading alone.
+Mild Connect's device (`PL.VIRTUAL`) is left out; it is pinned by its own rules.

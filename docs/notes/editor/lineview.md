@@ -2,6 +2,12 @@
 
 Comments lifted out of `editor/lineview.py`. Docstrings stayed in the code, and so did tool directives (`noqa`, `pragma`, the shebang).
 
+## 2026-12-23: selecting nothing
+
+There was always a selected line, and in a session a selected line is held, so nobody could stop holding one short of leaving. `let_go()` (Esc, a click below the last line, or Ctrl+click on the only selected line) empties the selection and sets `loose`: the cursor is drawn as an outline, marking where the keys would carry on, and holds nothing. Any click or move ends it. Delete does nothing while loose; it used to fall back on the cursor's line. The page got one chip's height more at the bottom, so there is always somewhere to click.
+
+`theirs`, set only in a session, tells `next_to_time` which lines somebody else holds, so "Where I left off" and drag sync skip them.
+
 ## 2026-10-14 — splitting one piece of a Japanese line
 
 An unspaced Japanese line is one word, so "Split this word…" glued the whole line into one piece (its splits and times gone) before asking where to cut, and "Cut this word into syllables" only showed for a word of one piece. On a CJK piece of a longer run (`_cjk_piece`) the menu now offers "Cut this piece into syllables" (`ops.cut_syllable`, with the split settings via `split_args`) and "Split this piece…", which works on that piece only, guesses with Japanese/the settings, and starts with "apply to every copy" off. "Delete this word" still means the whole run.
@@ -779,3 +785,31 @@ It repaints everything when any of these hold:
 - the last full repaint was more than a second ago (a safety net).
 
 `select`, `set_cursor` and the app's `refresh(relayout=False)` call it; a structural refresh still repaints in full. Each row draws only from its own line (run bars come from the layout, not the times), which is what makes this exact. In an offscreen check, the real editor tapped through 120 syllables with `fire()` and painted only what it asked for, compared pixel by pixel against a full paint. Across 7 runs (840 taps) there was one unexplained mismatch in the first run, not seen again, hence the one-second net. Partial repaints took 0.9-1.5ms, against 4-7ms for full ones offscreen. The full repaints left (~38 per 120 taps) are scrolls onto the next line. Backup: `lineview.py.before-1213tappaint`.
+
+## 2026-12-18: Split a piece for every copy; taking every cut away keeps the word whole
+
+- **Split this piece…** (one piece of an unspaced Japanese/Chinese line) now offers "apply to every … in this song", ticked by the "Split every copy of a word" setting like words are. Ticked, it calls `ops.split_piece_everywhere`, which cuts every syllable spelled like that piece (ignoring surrounding punctuation), wherever it stands in its line. Before, the box was always off for pieces, because the word-level `split_everywhere` matches whole words, and in Japanese a whole word is the whole line.
+- In the Split window, removing every cut from a split word used to put the old split back: `split_at` with no cuts returns None, and that was read as "undo". Now the word stays merged ("X is one piece again"). With every copy ticked, the copies are merged too (`split_everywhere` with one piece). `remember_word` then forgets the remembered split, as it already did for a one-piece word.
+- Test: `tests/test_editor_split.py`. Backup: `lineview.py.before-1218split`.
+
+## 2026-12-24 — only what is in sight
+
+`rows` is in order and never overlaps, so a row is found by bisection
+(`rows_in(top, bottom)`) and by name in a dict (`row_of(line, voice)`). Paint,
+hits, drops and the typing boxes used to walk every row.
+
+- `_row_playing(t)` keeps the spans of all rows and the two nearest edges around
+  the playhead; the rows are gone through again only when it crosses an edge, the
+  times change, or the rows are laid out anew.
+- `_layout` keeps a `Row` whose shape, line and height are what they were. After
+  an edit that is nearly all of them.
+- Menus and the dialogs they open are freed after use (`_pop`): the list is their
+  parent and kept every one, with the words its items hold.
+- `_inks` must stay reachable as `editor.lineview._inks`: the window calls it by
+  name when the accent changes.
+
+Measured offscreen, 5,166 lines of 3 to 6 syllables, before → after: playhead moved
+in the preview 0.8 → 0.1 ms a frame, a paint 1.8 → 1.4 ms, a hit 0.08 → 0.006 ms, a
+text edit laid out 35 → 16 ms, and 120 → 49 ms with a group in the song. 2,636
+random steps (clicks, keys, menus, scrolling, readings, held rows) gave the same
+pixels, menus, cursor and selection as before.

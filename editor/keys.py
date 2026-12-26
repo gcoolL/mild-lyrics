@@ -1,12 +1,12 @@
 """The editor's keys and editor.json: rebindable start (F), commit (G, plus an
 optional second key) and end (H) for tapping, plus drag-sync keys. Settings
 sit beside gui.json."""
+
 from __future__ import annotations
 
 import atexit
 import json
 import pathlib
-import sys
 from html import escape
 
 from PyQt6.QtCore import QObject, QTimer, Qt, pyqtSignal
@@ -16,11 +16,8 @@ from PyQt6.QtWidgets import (
     QPushButton, QScrollArea, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from . import theme as T
-
-_HERE = pathlib.Path(__file__).resolve().parent
-sys.path[:0] = [str(p) for p in (_HERE.parent / "mild-lyrics", _HERE.parent)
-                if str(p) not in sys.path]
+from .saving import files
+from .widgets import theme as T
 
 ACTIONS = [
     ("sync_start", "Start this word here", "F", "Timing"),
@@ -48,14 +45,20 @@ ACTIONS = [
     ("merge_lines", "Merge the selected lines", "Ctrl+M", "Editing"),
     ("duplicate", "Duplicate the selected lines", "Ctrl+D", "Editing"),
     ("flip_agent", "Main voice / duet voice", "Ctrl+T", "Editing"),
+    ("song_part", "Name the song part from this line", "", "Editing"),
+    ("mp_claim", "Claim the selected lines", "", "Multiplayer"),
+    ("mp_release", "Let go of the selected lines", "", "Multiplayer"),
+    ("mp_follow", "Follow the next person, then nobody", "", "Multiplayer"),
 ]
 DEFAULTS = {name: key for name, _label, key, _group in ACTIONS}
 LABELS = {name: label for name, label, _key, _group in ACTIONS}
 GROUPS = {name: group for name, _label, _key, group in ACTIONS}
 ORDER = {name: i for i, (name, _l, _k, _g) in enumerate(ACTIONS)}
-# Extra keys for an action: shown beside its own key, never nagged about.
+# Extra keys for an action: shown beside its own key.
 ALSO = {"sync_next": ("sync_next_alt",)}
-OPTIONAL = {extra for extras in ALSO.values() for extra in extras}
+# Never nagged about for having no key: those, and what starts without one.
+OPTIONAL = {extra for extras in ALSO.values() for extra in extras} | {
+    "song_part", "mp_claim", "mp_release", "mp_follow"}
 
 FIXED = [
     ("Ctrl+=", "Bigger text"),
@@ -84,27 +87,34 @@ def canon(key) -> str:
         seq = QKeySequence(str(key or ""))
     except Exception:                                    # noqa: BLE001
         return ""
+
     if seq.isEmpty():
         return ""
+
     for i in range(seq.count()):
         if seq[i].key() == Qt.Key.Key_unknown:
             return ""
+
     return seq.toString()
 
 
 def fixed() -> dict:
     """The keys the window keeps for itself: spelling -> what it does."""
     got = {}
+
     for key, what in FIXED:
         seq = canon(key)
+
         if seq:
             got.setdefault(seq, what)
+
     return got
 
 
 def _path() -> pathlib.Path:
-    import lyrics_gui as L
-    return L.app_dir("config") / "editor.json"
+    from viewer.config import app_dir
+
+    return app_dir("config") / "editor.json"
 
 
 _HELD: dict = {"stamp": None, "got": {}}
@@ -122,6 +132,7 @@ def stamp():
         st = _path().stat()
     except OSError:
         return None
+
     return (st.st_mtime_ns, st.st_size, st.st_ino)
 
 
@@ -129,16 +140,23 @@ def config() -> dict:
     """Every setting kept, as a copy that can be changed freely; re-read only
     when the file changed."""
     at = stamp()
+
     if at is None:
         _HELD.update(stamp=None, got={})
         return dict(_PENDING)
+
     if at != _HELD["stamp"]:
         try:
             got = json.loads(_path().read_text(encoding="utf-8"))
         except Exception:
-            got = {}
+            # Unreadable just now (another program is writing it): what was
+            # last read stands, or the next `remember` would write the loss down.
+            got = _HELD["got"]
+
         _HELD.update(stamp=at, got=got if isinstance(got, dict) else {})
+
     got = dict(_HELD["got"])
+
     got.update(_PENDING)
     return got
 
@@ -146,14 +164,18 @@ def config() -> dict:
 def remember(**values) -> None:
     """Keep a setting, leaving everything else in the file alone."""
     got = config()
+
     got.update(values)
     try:
         p = _path()
+
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(got, indent=1), encoding="utf-8")
+        files.write_text(p, json.dumps(got, indent=1))
     except Exception:
         pass
+
     _PENDING.clear()
+
     _HELD["stamp"] = None
 
 
@@ -162,20 +184,26 @@ def remember_soon(**values) -> None:
     once by `config`, written LATER_MS after the hand stops. `flush` writes
     early."""
     _PENDING.update(values)
+
     timer = _LATER["timer"]
+
     if timer is None:
         timer = _LATER["timer"] = QTimer()
+
         timer.setSingleShot(True)
         timer.setInterval(LATER_MS)
         timer.timeout.connect(flush)
+
     timer.start()
 
 
 def flush() -> None:
     """Write down whatever `remember_soon` is still holding."""
     timer = _LATER["timer"]
+
     if timer is not None:
         timer.stop()
+
     if _PENDING:
         remember()
 
@@ -185,9 +213,11 @@ atexit.register(flush)
 
 def bindings() -> dict:
     got = dict(DEFAULTS)
+
     for name, key in (config().get("keys") or {}).items():
         if name in got and isinstance(key, str):
             got[name] = key
+
     return got
 
 
@@ -199,12 +229,14 @@ class Keys(QObject):
 
     def __init__(self, widget: QWidget, handlers: dict, can=None) -> None:
         super().__init__(widget)
+
         self.widget = widget
         self.handlers = handlers
         self.can = can or (lambda _name: (True, ""))
         self.map = bindings()
         self.clashes: dict = {}
         self._live: list = []
+
         self.install()
 
     def possible(self, name: str) -> tuple:
@@ -212,6 +244,7 @@ class Keys(QObject):
             got = self.can(name)
         except Exception:                                # noqa: BLE001
             return True, ""
+
         return (bool(got[0]), str(got[1])) if isinstance(got, tuple) else (bool(got), "")
 
     def _order(self) -> list:
@@ -229,24 +262,32 @@ class Keys(QObject):
         for sc in self._live:
             sc.setParent(None)
             sc.deleteLater()
+
         self._live = []
         self.clashes = {}
         taken = fixed()
+
         for name in self._order():
             fn = self.handlers[name]
             key = canon(self.map.get(name))
+
             if not key:
                 continue
+
             if key in taken:
                 self.clashes[name] = taken[key]
+
                 continue
+
             taken[key] = LABELS.get(name, name)
             sc = QShortcut(QKeySequence(key), self.widget)
+
             sc.setContext(Qt.ShortcutContext.WindowShortcut)
             sc.activated.connect(lambda name=name, fn=fn: self._fire(name, fn))
             sc.activatedAmbiguously.connect(
                 lambda name=name: self._ambiguous(name))
             self._live.append(sc)
+
         self._complain()
 
     def _say(self, text: str) -> None:
@@ -256,8 +297,10 @@ class Keys(QObject):
         before there is a status line to say anything into.
         """
         say = getattr(self.widget, "say", None)
+
         if not callable(say):
             return
+
         try:
             say(text)
         except Exception:                                # noqa: BLE001
@@ -267,10 +310,12 @@ class Keys(QObject):
         """Name a key that was asked for twice, rather than losing it."""
         if not self.clashes:
             return
+
         name, holder = min(self.clashes.items(),
                            key=lambda kv: ORDER.get(kv[0], len(ORDER)))
         rest = len(self.clashes) - 1
         more = f", and {rest} more" if rest else ""
+
         self._say(f"“{LABELS.get(name, name)}” has no key: "
                   f"{canon(self.map.get(name))} is “{holder}”{more} — "
                   f"File ▸ Keys… to give it one")
@@ -288,11 +333,15 @@ class Keys(QObject):
         grey, so it says it out loud instead -- once, on the press.
         """
         ok, why = self.possible(name)
+
         if not ok:
             say = getattr(self.widget, "say", None)
+
             if callable(say) and why:
                 say(why)
+
             return
+
         fn()
 
     def set(self, mapping: dict) -> dict:
@@ -300,12 +349,16 @@ class Keys(QObject):
         twice goes to the action being changed; keys the window keeps cannot
         be taken."""
         want = dict(DEFAULTS)
+
         want.update({k: v for k, v in mapping.items() if k in DEFAULTS})
+
         same = {n: canon(want[n]) == canon(self.map.get(n)) for n in want}
         order = sorted(want, key=lambda n: (same[n], ORDER.get(n, len(ORDER))))
         taken, lost = fixed(), {}
+
         for name in order:
             key = canon(want[name])
+
             if not key:
                 want[name] = ""
             elif key in taken:
@@ -314,7 +367,9 @@ class Keys(QObject):
             else:
                 taken[key] = LABELS.get(name, name)
                 want[name] = key
+
         self.map = want
+
         remember(keys={k: v for k, v in want.items()
                        if v != canon(DEFAULTS.get(k))})
         self.install()
@@ -324,6 +379,7 @@ class Keys(QObject):
     def label(self, name: str) -> str:
         """The action's key, and its extra keys after it: `G / J`."""
         got = [self.map.get(n, "") for n in (name, *ALSO.get(name, ()))]
+
         return " / ".join(k for k in got if k)
 
 
@@ -336,6 +392,7 @@ class KeyDialogue(QDialog):
     def __init__(self, keys: Keys, parent=None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Keys")
+
         self.keys = keys
         self.edits: dict = {}
         self.notes: dict = {}
@@ -346,62 +403,86 @@ class KeyDialogue(QDialog):
         tabs = QTabWidget()
         groups: list = []
         where: dict = {}
+
         for name, label, _default, group in ACTIONS:
             if group not in where:
                 where[group] = len(groups)
+
                 groups.append((group, []))
+
             groups[where[group]][1].append((name, label))
+
         for group, rows in groups:
             page = QWidget()
             grid = QGridLayout(page)
+
             grid.setColumnStretch(0, 1)
             for r, (name, label) in enumerate(rows):
                 ok, why = keys.possible(name)
                 cap = QLabel(label)
+
                 cap.setTextFormat(Qt.TextFormat.PlainText)
                 cap.setWordWrap(True)
                 cap.setEnabled(ok)
                 grid.addWidget(cap, r * 2, 0)
+
                 note = QLabel("")
+
                 note.setTextFormat(Qt.TextFormat.RichText)
                 note.setWordWrap(True)
                 note.setVisible(False)
                 note.setContentsMargins(0, 0, 0, 4)
                 grid.addWidget(note, r * 2 + 1, 0, 1, 3)
+
                 ed = QKeySequenceEdit(QKeySequence(canon(keys.map.get(name))))
+
                 ed.setMaximumSequenceLength(1)
                 if not ok and why:
                     ed.setToolTip(why)
+
                 ed.keySequenceChanged.connect(
                     lambda _s, n=name: self._typed(n))
                 grid.addWidget(ed, r * 2, 1)
+
                 off = QPushButton("✕")
+
                 off.setProperty("ghost", "1")
                 off.setFixedWidth(T.px(28))
                 off.setToolTip("No key for this")
                 off.clicked.connect(lambda _c=False, n=name: self._off(n))
                 grid.addWidget(off, r * 2, 2)
+
                 self.edits[name] = ed
                 self.notes[name] = note
                 self.why[name] = why if not ok else ""
                 self._seen[name] = canon(keys.map.get(name))
+
             grid.setRowStretch(len(rows) * 2, 1)
+
             scroll = QScrollArea()
+
             scroll.setWidgetResizable(True)
             scroll.setFrameShape(QScrollArea.Shape.NoFrame)
             scroll.setWidget(page)
             tabs.addTab(scroll, group)
+
         box.addWidget(tabs)
+
         self.told = QLabel("")
+
         self.told.setTextFormat(Qt.TextFormat.RichText)
         self.told.setWordWrap(True)
         self.told.setContentsMargins(2, 2, 2, 2)
         box.addWidget(self.told)
+
         back = QPushButton("Back to the defaults")
+
         back.clicked.connect(self._defaults)
         box.addWidget(back)
+
         btn = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
                                | QDialogButtonBox.StandardButton.Cancel)
+
         btn.accepted.connect(self._save)
         btn.rejected.connect(self.reject)
         box.addWidget(btn)
@@ -414,11 +495,15 @@ class KeyDialogue(QDialog):
         up at once. `_seen` filters Qt's repeat reports of an unchanged box."""
         if self._quiet:
             return
+
         key = canon(self.edits[name].keySequence().toString())
+
         if self._seen.get(name) == key:
             return
+
         self._seen[name] = key
         held = fixed().get(key, "")
+
         if key and held:
             self._put(name, self.keys.map.get(name))
             self._note(name, f"{key} is “{held}” — the window keeps that one",
@@ -426,16 +511,20 @@ class KeyDialogue(QDialog):
             self._announce(f"{key} is “{held}” — the window keeps that one",
                            T.WARN)
             return
+
         took = set()
+
         for other, ed in self.edits.items():
             if other != name and key and canon(ed.keySequence().toString()) == key:
                 self._put(other, "")
                 self._note(other, f"{key} has gone to “{LABELS[name]}”")
                 took.add(other)
+
         self._retell(skip={name} | took)
         if took:
             first = min(took, key=lambda n: ORDER.get(n, len(ORDER)))
             rest = len(took) - 1
+
             self._announce(
                 f"{key} taken off “{LABELS[first]}”"
                 + (f" and {rest} more" if rest else "")
@@ -461,14 +550,17 @@ class KeyDialogue(QDialog):
     def _put(self, name: str, key) -> None:
         """Set a box without it reading as something somebody typed."""
         was, self._quiet = self._quiet, True
+
         try:
             self._seen[name] = canon(key)
+
             self.edits[name].setKeySequence(QKeySequence(self._seen[name]))
         finally:
             self._quiet = was
 
     def _note(self, name: str, text: str, colour: str = T.BACK) -> None:
         note = self.notes[name]
+
         note.setText(self.NOTE % (colour, escape(text)))
         note.setVisible(bool(text))
 
@@ -478,6 +570,7 @@ class KeyDialogue(QDialog):
         for name, ed in self.edits.items():
             if name in skip:
                 continue
+
             if not canon(ed.keySequence().toString()):
                 self._note(name, "optional" if name in OPTIONAL else "no key",
                            T.MUTE)
@@ -490,6 +583,7 @@ class KeyDialogue(QDialog):
     def _defaults(self) -> None:
         for name in self.edits:
             self._put(name, DEFAULTS[name])
+
         self._retell()
         self._announce("every key back where it started")
 
@@ -502,15 +596,20 @@ class KeyDialogue(QDialog):
         """
         want = {name: ed.keySequence().toString()
                 for name, ed in self.edits.items()}
+
         self.keys.set(want)
+
         bare = [n for n in self.keys.map
                 if not canon(self.keys.map[n]) and n not in OPTIONAL]
+
         if bare:
             first = min(bare, key=lambda n: ORDER.get(n, len(ORDER)))
             rest = len(bare) - 1
+
             self.keys._say(f"“{LABELS[first]}” has no key"
                            + (f", and {rest} more" if rest else "")
                            + " — File ▸ Keys… to give it one")
+
         self.accept()
 
 
@@ -526,24 +625,38 @@ class SyncPad(QWidget):
 
     def __init__(self, keys: Keys, parent=None) -> None:
         super().__init__(parent)
+
         self.keys = keys
         self.buttons: dict = {}
+        self.slim = False           # one low row, beside a folded waveform
         grid = QGridLayout(self)
+
         grid.setContentsMargins(0, 0, 0, 0)
+
         rows = [(0, [("prev_word", "◀  previous word", 3),
                      ("next_word", "next word  ▶", 3)]),
                 (1, [("sync_start", "start", 2),
                      ("sync_next", "commit", 2),
                      ("sync_end", "end", 2)])]
+
+        self._cells = {}            # name -> its (row, column, rows, columns)
+
         for r, items in rows:
             col = 0
+
             for name, label, span in items:
                 b = QPushButton(label)
+
                 b.setMinimumHeight(T.px(34) if r else T.px(26))
                 b.clicked.connect(lambda _c=False, n=name: self.fired.emit(n))
-                grid.addWidget(b, r, col, 1, span)
+
+                self._cells[name] = (r, col, 1, span)
                 self.buttons[name] = (b, label)
+
+                grid.addWidget(b, *self._cells[name])
+
                 col += span
+
         keys.changed.connect(self.relabel)
         self.relabel()
 
@@ -556,25 +669,47 @@ class SyncPad(QWidget):
         three timing keys tall, commit filled white because it is the one
         the hand is on, and each key named under what it does."""
         self.new = bool(new)
+
         for name, (b, _label) in self.buttons.items():
             row = name in ("prev_word", "next_word")
-            b.setProperty("pad", ("row" if row else "1") if new else "")
+
+            b.setProperty("pad", ("slim" if self.slim else
+                                  "row" if row else "1") if new else "")
             b.setProperty("primary", "1" if new and name == "sync_next" else "")
-            b.setMinimumHeight(T.px(44 if row else 64) if new
-                               else (T.px(26) if row else T.px(34)))
+            b.setMinimumHeight(T.px(38 if self.slim else 44 if row else 64)
+                               if new else
+                               T.px(26 if row or self.slim else 34))
             b.style().unpolish(b)
             b.style().polish(b)
+
         lay = self.layout()
+
         lay.setSpacing(T.px(8) if new else 6)
         self.relabel()
 
+    def set_slim(self, slim: bool) -> None:
+        """All five side by side in one low row, or the two rows."""
+        if slim == self.slim:
+            return
+
+        self.slim = slim
+        grid = self.layout()
+
+        for n, (name, (b, _label)) in enumerate(self.buttons.items()):
+            grid.removeWidget(b)
+            grid.addWidget(b, *((0, n, 1, 1) if slim else self._cells[name]))
+
+        self.set_look(getattr(self, "new", False))
+
     def relabel(self) -> None:
         new = getattr(self, "new", False)
+
         for name, (b, label) in self.buttons.items():
             key = self.keys.label(name)
+
             if not new:
                 b.setText(f"{label}   ({key})" if key else label)
-            elif name in ("prev_word", "next_word"):
+            elif self.slim or name in ("prev_word", "next_word"):
                 b.setText(f"{self.NEW_LABELS[name]}    {key}".rstrip())
             else:
                 b.setText(f"{self.NEW_LABELS[name]}\n{key}" if key

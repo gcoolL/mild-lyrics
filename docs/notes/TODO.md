@@ -114,6 +114,18 @@ against 0.78us). Wanted: whether it still happens on 1.2.1, and if so
 `stalls.log` and the Background and Backdrop settings.
 
 
+## Windows: fullscreen on a shared screen, unconfirmed in Discord
+
+Fixed 2026-12-26 and measured on the Intel laptop with GDI and Desktop
+Duplication reads (gpu_canvas.md, `screen_row`). Not seen in Discord, and not
+on NVIDIA or AMD.
+
+  * Wanted, from somebody whose stream stood still: whether it moves after the
+    update. If not: the GPU and driver, whether Always on top is on, and
+    `follow.log`, where `direct-short` or `screen-row` with `on: true` means
+    the row was left.
+
+
 ## Windows: frames on the vertical blank, 240Hz unconfirmed
 
 Built 2026-11-03 for the Windows 1.2.2 report: animations "correcting
@@ -133,9 +145,20 @@ rate > Frame timing (auto/off) as a safety switch.
     VBLANK_MODES, `--vblank`); it is meant for this one update only.
 
 
+## Key and takes: what is not known yet
+
+Built 2026-12-22 (`docs/notes/mild-lyrics/sound/key_shift.md`, `take.md`):
+
+  * a take has only been recorded from made-up sound: how well a real
+    microphone, and a Bluetooth headset's lag, land on the song is open;
+  * the song key has been checked by measurement, not by ear; Windows and
+    macOS untried, and there ffmpeg may lack rubberband (the fallback is
+    looser in time).
+
+
 ## Sing: what is not known yet
 
-Built 2026-11-15 (`docs/notes/mild-lyrics/sing.md`); in use on Linux and
+Built 2026-11-15 (`docs/notes/mild-lyrics/sound/sing.md`); in use on Linux and
 Windows. Open:
 
   * macOS untried: QAudioSink from a QThread, the mapped file still open when
@@ -147,3 +170,60 @@ Windows. Open:
   * crossfade and gapless between sung songs (built 2026-11-28, a second Sing
     player for the incoming song) checked with fake players only, not heard;
   * the home page's own now-playing bar has no Sing control.
+
+
+## Left open by the 2026-12-24 read-through
+
+Every module was read that day; what was fixed is in each module's note under that date, and what only a
+person can try is in [to-test.md](to-test.md). Seen and not done:
+
+To decide
+
+  * `connect/playing.py` `_serve`: the server for songs handed to a paired device runs until Forget, also with
+    Connect off (a song playing there would stop).
+  * `editor/app/sound.py`: the scrubber decodes the whole song at every load, 5.8 MB a minute. At the first
+    scrub instead, that scrub would be silent until it is decoded (heard from then on since 2026-12-26).
+  * `viewer/window/offsets.py` `audio_sink` starts `pactl` every 2 s while playing; `pactl subscribe` is one
+    process that stays.
+
+Understood, not done
+
+  * `sources/asides.py` `_peel_bracket` and the donor pool in `sources/blends.py`: a whole donor line never
+    matches a bracket, because its words are read as if it were a group. The fix lifts more brackets out of
+    lines, so the blends have to be measured before and after.
+  * `enhancer_pw.py`: when the system-wide sink's process dies by itself (PipeWire restarted), nothing starts
+    it again and the page says "starting…" for good.
+  * `editor/collab`: the host's own edits are not held to the limits a joiner is (a 201-letter syllable makes
+    joiners leave), and a joiner's refused edit gets no answer, so it stays on their screen.
+  * `viewer/window/line_building.py` `sounding` and `active_indices` walk every line each tick, about 1 ms at
+    5,000 lines. Lines are changed in place (`romaji_fit.py`), so a kept list has to be dropped there.
+  * Mild Connect, the other device's volume by the wheel: four notches 1.2 s apart come out as three about one run in
+    three (test_connect_volume.py, before 2026-12-24 as well), the device's answer to the notch before arriving late.
+  * `file_care.py` `tidy` compares names and reads fingerprints on the window's thread before its dialog.
+  * `caches.py`: the packed kanwa table (16 MB) and the plugins' `player-art` folder have no row in Storage.
+  * `offload.call`: one job that raises retires the worker pool for the session (test_offload.py asks for it).
+
+
+## `mild-lyrics/lyrics_gui.py`: when it can go
+
+Nothing in the program needs it since 2026-12-24: `mild-lyrics.pyw` starts the window, and the updater and both
+installers know a release by that file. But every updater from 1.0.4 to 1.2.5.1 refuses a release whose archive has no
+`mild-lyrics/lyrics_gui.py` ("that archive is not a Mild Lyrics release"), and an updater always takes the newest
+release. So it has to be in the next one, and a copy that skips that one stays where it is, for good, once a release
+comes without it. It costs 36 lines.
+
+To take it away: delete the file. `~/mild-lyrics-archive/tests/whole.py` answers for the name in the tests, as does
+`android/tools/desk.py` in the Android repository; both were tried with the file gone. A status bar set up with `lyrics_gui.py --pipe` has to be pointed at
+`mild-lyrics.pyw --pipe`; say so in the release notes.
+
+## "1 on 1" read by Genius as "One on one"
+
+`1 on 1 対峙すりゃわかる`: the file reads 1 as "ichi", Genius writes the English. "One" goes on 1 and "on", and the
+second "one" gets no time (`retime_roman`). A digit has no reading in letters to line up with; it could stand for
+either. `test_roman_audit` is red for this line when the song is cached.
+
+## A song without any cover keeps the last one on screen
+
+`_cover_follows` (viewer/window/polling.py) passes over an empty address, since a cover often comes a moment after its
+song. A song that never gets one (a file with no picture in it, here or on the phone) therefore stands under the cover of
+the song before. It wants a wait, and then the picture for "no cover"; every player goes through it.

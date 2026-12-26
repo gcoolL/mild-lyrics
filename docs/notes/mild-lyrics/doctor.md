@@ -285,3 +285,9 @@ Comments lifted out of `mild-lyrics/doctor.py` on 2026-08-23, before the work th
 > this failed before. The Desktop path is asked of Windows rather than
 > assumed, because OneDrive moves it and %USERPROFILE%\Desktop is then
 > a folder that does not exist.
+
+## 2026-12-24
+
+- The shortcut .ps1 is written with a byte-order mark (PowerShell 5 reads one without as ANSI, so a folder
+  with an accent went wrong) and `'` in a path is doubled. A .desktop Exec word is quoted only where it
+  has to be (`_exec_word`), `%` doubled.

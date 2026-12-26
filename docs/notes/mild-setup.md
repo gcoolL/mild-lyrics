@@ -1,5 +1,12 @@
 # mild-setup.py
 
+## 2026-12-18 — onnxruntime with no build for this Python
+
+`install()` asks `pip index versions` about onnxruntime(-directml) first; on
+"No matching distribution" it builds Sing's own Python (`.sing-python`, via
+uv) instead of running a pip that cannot succeed. Details and the wheel table
+are in `mild-lyrics/sing.md` (2026-12-18).
+
 ## 2026-10-27 — `--no-doctor`
 
 The one-line installers (`install.ps1`, `install.sh`; see `install.md`) run
@@ -342,3 +349,14 @@ Docstrings shortened in `mild-setup.py` on 2026-10-25. The full text of each is 
 > one version-bound thing pip puts beside them (cffi's backend) is shadowed
 > by the distribution's own, which the app's path puts first. Sudachi too:
 > sudachipy is an abi3 wheel and its dictionary is data.
+
+## 2026-12-17: "yaml" row
+
+PyYAML, "wanted", Mild Lyrics only: LRCLIB's Lyricsfile word syncs. Without
+it LRCLIB still gives its line syncs (lyric_sources._yaml_loader returns None).
+
+## 2026-12-24
+
+- `uninstall` is a `Removal` object with a method per thing offered back; what one step removes changes what
+  the next may (`gone`, `pythons`), so their order in `uninstall` matters. `main` is steps too: `_arguments`,
+  `_asked_by_the_app`, `_lists`, `_set_up` for each group, `_last_words`. Still one file.

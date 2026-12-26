@@ -11,7 +11,7 @@ Docstrings shortened in `editor/collab_ws.py` on 2026-10-25. The full text of ea
 > The way through Mild Lyrics' relay: one WebSocket to a room on the Worker.
 >
 > Nobody in a session learns anybody else's IP address this way. Every editor
-> connects to the room (docs/discord-cover-worker/worker.js, class Room) and
+> connects to the room (server/worker/worker.js, class Room) and
 > the room passes datagrams between the host and each joiner; all anyone sees
 > of the others is a member number. What travels is the editors' own QUIC,
 > encrypted end to end under the certificate the invite pins: the room, and
@@ -39,3 +39,7 @@ Docstrings shortened in `editor/collab_ws.py` on 2026-10-25. The full text of ea
 > keeps its room, a joiner gets a new number, which QUIC follows); `gone
 > (addr)` when the room says somebody else's socket closed -- a joiner's to
 > the host, the host's to its joiners.
+
+## 2026-12-24
+
+While the line is down at most QUEUE_MAX datagrams wait for one peer; QUIC sends the rest again. Voice is not kept at all (`Streams.send_voice`): sent late it is noise, and each batch is a counted message.

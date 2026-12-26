@@ -6,6 +6,17 @@ the part still open. Each is copied here word for word as it stood when it
 came off, so a suspect that was cleared is not chased again. File names and
 line numbers in them are as they were on that day.
 
+## Taken off 2026-12-26
+
+### Deleting a cache on the window's thread (as it stood)
+
+Done: `caches.clear_later`, caches.md of that date. The two missing Storage rows are still on TODO.md.
+
+#### The entry
+
+  * `caches.py`: deleting a cache is still on the window's thread, and the packed kanwa table (16 MB) and the
+    plugins' `player-art` folder have no row in Storage.
+
 ## Taken off 2026-11-28
 
 ### Sing: what is not known yet (as it stood)
@@ -15,7 +26,7 @@ were built the same day (sing.md). What is still open is on TODO.md.
 
 #### The entry
 
-Built 2026-11-15 (`docs/notes/mild-lyrics/sing.md`). Open:
+Built 2026-11-15 (`docs/notes/mild-lyrics/sound/sing.md`). Open:
 
   * not heard in the real player: whether the window's work ever starves
     the feed thread into a gap (120 ms queued), and how the model's band
@@ -98,7 +109,7 @@ confirmed on the Windows laptop 2026-10-25 (closed.md has the entry as it stood)
   * Non-Latin layouts (Cyrillic, Greek) report their own letters, so the
     letter keys do not fire while one is active. Untried.
 
-Non-Latin layouts done 2026-10-30 (`keymap._latin_letter`, docs/notes/mild-lyrics/keymap.md): a letter key fires as the Latin letter of the layout's own Latin group, else the US key there; checked on synthetic presses for Linux (us and be,ru), Windows and macOS codes. Trimmed to macOS.
+Non-Latin layouts done 2026-10-30 (`keymap._latin_letter`, docs/notes/mild-lyrics/system/keymap.md): a letter key fires as the Latin letter of the layout's own Latin group, else the US key there; checked on synthetic presses for Linux (us and be,ru), Windows and macOS codes. Trimmed to macOS.
 
 ## Taken off 2026-10-25
 
@@ -144,7 +155,7 @@ Keyboard layouts, the Windows part: confirmed 2026-10-25 on the Windows laptop i
 ### Keyboard layouts other than QWERTY
 
 **Reported 2026-10-15, by somebody on AZERTY.** The labels and defaults are
-done (2026-10-16, docs/notes/mild-lyrics/keymap.md): `[` `]` and `0` sit by
+done (2026-10-16, docs/notes/mild-lyrics/system/keymap.md): `[` `]` and `0` sit by
 position and are printed as the layout prints them, read from the
 compositor's xkb keymap on Linux and measured on AZERTY here.
 
@@ -195,7 +206,7 @@ with N growing means the fix should have held, and something else is wrong.
 **Crash when another player starts, found 2026-10-25.** With the visualiser
 on, the mixer loopback started and soundcard overran its PROPVARIANT (16
 bytes declared, 24 written): heap corruption about a second later. Fixed in
-live_audio (`soundcard()`, `SC_HOME`); docs/notes/mild-lyrics/live_audio.md
+live_audio (`soundcard()`, `SC_HOME`); docs/notes/mild-lyrics/sound/live_audio.md
 has the measurement; the fixed module ran clean under page heap on their
 laptop, and the laptop's app has it. **Left:** Firefox played with the app
 running, to see it stay followed.
@@ -212,7 +223,7 @@ GPU drawing on Windows: closed unconfirmed. The report came from somebody else's
 **Reported 2026-10-16** from somebody else's PC: GPU "on" is slow or crashes,
 and freezes while recording until they tab out. Shipped blind: swap interval
 0 on Windows, and a canvas whose swap blocks over 1s falls back to the CPU
-with a toast (docs/notes/mild-lyrics/gpu_canvas.md).
+with a toast (docs/notes/mild-lyrics/drawing/gpu_canvas.md).
 
 **To ask them:** the fps row of the debug overlay with GPU on, before and after
 this build; whether recording still freezes, and for how long; which
@@ -2413,7 +2424,7 @@ says what to look at next.
 
 ## Taken off 2026-10-16
 
-*A shared splitting dictionary* -- built 2026-10-16 (docs/notes/editor/shared_splits.md); the Worker part needs deploying; *A word that can be split more than one way* -- built 2026-10-16: asked before Syllabify cuts it, once per word per song; *Bring your own separated vocal* -- built 2026-10-16 (docs/notes/editor/vocalmap.md).
+*A shared splitting dictionary* -- built 2026-10-16 (docs/notes/editor/splits/shared_splits.md); the Worker part needs deploying; *A word that can be split more than one way* -- built 2026-10-16: asked before Syllabify cuts it, once per word per song; *Bring your own separated vocal* -- built 2026-10-16 (docs/notes/editor/vocalmap.md).
 
 
 ### A shared splitting dictionary
@@ -2554,7 +2565,7 @@ on a demucs one, and the song's next open reads it back.
 words with several ways and the Worker's `Splits` object are done and tested
 against `wrangler dev`. Until the Worker is deployed the tab answers
 "HTTP 404" and every split comes from your own corrections and the rule.
-From `docs/discord-cover-worker`: `npx wrangler deploy` (adds migration v4),
+From `server/worker`: `npx wrangler deploy` (adds migration v4),
 then `npx wrangler secret put SPLITS_OWNER` and type the same secret into the
 Splits tab to lock entries.
 
@@ -2587,7 +2598,7 @@ code in the active layout: it needs xkbcommon on Linux and
 Also untried: Windows reports AltGr as Ctrl+Alt, so AltGr keys arrive there
 as `Ctrl+Alt+[` and fire nothing.
 
-Labels and defaults done 2026-10-16 (docs/notes/mild-lyrics/keymap.md); what is still open stays on TODO.md.
+Labels and defaults done 2026-10-16 (docs/notes/mild-lyrics/system/keymap.md); what is still open stays on TODO.md.
 
 ### Loose ends
 
@@ -2743,4 +2754,79 @@ pypinyin's phrase dictionary is ~45MB (600k objects). In minimal it now loads on
 - a per-song job that reads every line at once and exits (still ~55MB more while it runs);
 - character readings only in minimal (pypinyin without its phrase dict, ~6MB; polyphones such as 行 and 了 take their first reading).
 
-Measured 2026-10-17: docs/notes/mild-lyrics/memory_mode.md, "the ceiling hit over and over".
+Measured 2026-10-17: docs/notes/mild-lyrics/system/memory_mode.md, "the ceiling hit over and over".
+
+## Taken off 2026-12-24
+
+  * `sources/spicy_api.py` `_spicy_relay_decided`: a 429 on the relay's solved challenge is waited out (30 s
+    at most) and asked again, up to four rounds, holding the relay's lock. Lyric requests are never repeated
+    like that; whether the pass may be is open.
+
+Left as it is: the relay's own author built it so (PR #14, `test_a_rate_limited_answer_is_sent_again`). The limit
+answers before the server sees the solved answer, so the answer is unspent and the same one goes again; it waits what
+the relay asks, 30 s at most. Lyric requests are still never repeated.
+
+  * `editor/collab_ui`: a person removed from a room can come back with the ordinary invite while it has
+    places. Stopping it means a new token at every removal.
+
+Left as it is for now.
+
+  * `spicy_bridge.py` with `server/spicy-bridge/` is used by nothing and imports a name that is gone.
+
+Removed, with the error codes only it could raise. It was the browser-SDK route tried on 2026-12-11, two days before
+the relay (PR #14) took its place.
+
+  * Android's `android/tools/dump_amll.py` (`renderers.blit`) and `dump_links.py` (`stream_source._embed`,
+    `_get`) patch names on what are folders now; they have to patch the file that uses them
+    (`renderers.common`, `stream_source.web`).
+
+Done in the Android repository: `android/tools/desk.py` `put` sets a name in every desktop file that holds it.
+
+## Taken off 2026-12-25
+
+  * `listen_along.py`: the sharer names the cover's address, so a sharer who hosts it can see listeners'
+    addresses. Only known cover hosts, or the cover through the Worker, would end that.
+
+Known cover hosts only, for the sharer and the listener (`online/cover_hosts.py`; online/listen_along.md, 2026-12-25).
+
+  * `viewer/fetch_spotify.py`: names for the library index are asked of Spotify's public page with Offline on.
+
+Not asked in Offline any more, nor before the sources are agreed to (lyrics_gui.md, 2026-12-25).
+
+### Last.fm: one song on several pages
+
+To decide. Last.fm has a page per spelling, so "A & B", "A, B", "Title (feat. C)" or a translated title puts a scrobble
+beside most people's plays of the song. PR #18 (slxxpy) reads the play counts on last.fm's track pages and scrobbles
+under the most played spelling. Checked 2026-12-25:
+
+  * it tells them apart: YOASOBI, 怪物 5.5M and Monster 428k; Tyler, The Creator 40.6M and "Tyler" 9k;
+  * the API cannot be asked instead: `track.getInfo` answers error 33, "Pro Required";
+  * the pages are behind a bot check. A request naming itself Mild Lyrics met it 6 times in 8; the PR gets through by
+    saying it is Chrome on Windows.
+
+If it is taken, to put right first: a page that did not answer counts as one that is not there, and the choice made
+without it is kept for 30 days; an artist the player named by itself ("Tyler, The Creator") is still cut at the comma;
+the pages, up to 12 a song, are asked for at a song's first second, so for skipped songs as well; PRIVACY.md.
+
+Taken, with those put right (`online/lastfm_names.py`; online/lastfm.md, 2026-12-25).
+
+### The phone app does not ask before it looks lyrics up
+
+The desktop does since 2026-12-25, for people who had it already too (mild-lyrics/home_page.md). On the phone the loop that follows the player runs
+under the setup, so the sources get the song before anybody chose them. What to build, with places in the Android code,
+is in `~/android-privacy.txt`. PRIVACY.md needs the phone's own part (microphone, notification access) before that app
+links to it.
+
+Built in the Android repository on 2026-12-25; version 1.0.01 still does not ask.
+
+## Taken off 2026-12-26
+
+### Android: autoplay, Spotify's radio and songs played lately (from android-remaining.md)
+- `SPOT_W` 0.1: Spotify's radio weighs a tenth of the anchor's YouTube radio, times the seed's own weight (`AutoLists`, the `sp:` list).
+- `REST_DAYS` 30, `LIKED_DAYS` 7, `REST_PLAYS` 300, `PLAYED_STEP` 1.0: the desktop's `resting`, `history` and `pick(past=)`, and songs coming
+  back when too few are left (docs/notes/mild-lyrics/home_page.md, 2026-12-26). `Station.heardRecent` gives names only: it needs when each
+  was played, and far enough back.
+- `AutoSources.dzArtist` asks for the comma pieces first ("Earth" of Earth, Wind & Fire) and takes a collaboration's name with no albums;
+  the desktop asks for the uncut line first and passes such a name over (`band_names`, `dz_artist_of`).
+
+Done in the Android repository the same day.

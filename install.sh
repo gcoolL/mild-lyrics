@@ -109,7 +109,7 @@ if [ -n "$MAC" ]; then DEFAULT_DIR="$HOME/Library/Application Support/Mild Lyric
 else DEFAULT_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/mild-lyrics"; fi
 LOG="${XDG_CACHE_HOME:-$HOME/.cache}/mild-lyrics-install.log"
 
-ours() { [ -f "$1/mild-lyrics/lyrics_gui.py" ]; }
+ours() { [ -f "$1/mild-lyrics.pyw" ] && [ -d "$1/mild-lyrics" ]; }
 
 installed_dir() {  # where a menu entry says an install is, else the default folder; never a git checkout
     for stem in mild-lyrics ttml-editor; do
@@ -250,7 +250,7 @@ blob, dest = sys.argv[1], pathlib.Path(sys.argv[2])
 with zipfile.ZipFile(blob) as z:
     names = [n for n in z.namelist() if not n.endswith("/")]
     top = names[0].split("/", 1)[0] + "/" if names else ""
-    if top + "mild-lyrics/lyrics_gui.py" not in names:
+    if top + "mild-lyrics.pyw" not in names:
         sys.exit("the download is not a Mild Lyrics release")
     for n in names:
         rel = pathlib.PurePosixPath(n[len(top):])

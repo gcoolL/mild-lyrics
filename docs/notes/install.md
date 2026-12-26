@@ -245,3 +245,15 @@ take that path out of people's hands:
 - Tested 2026-10-27 on Arch, in a throwaway `HOME`, against a fake `curl`
   serving this tree as the release: a fresh install, a re-run and
   `--uninstall`. macOS was not run.
+
+## 2026-12-24
+
+- Uninstalling on Windows looks for the running app under its own names too ("Mild Lyrics Sing.exe",
+  procname.py), not only python*.exe, and stops the watchdogs first. The filter is called `$like`: names
+  ignore case in PowerShell and callees see them, so `$names` would hide `$Names` in Remove-Links.
+- setup.sh also tries python3.14 by name.
+
+## 2026-12-26
+
+- The uninstall question on Windows named no folder: PowerShell takes `?` as part of a variable's name, so
+  `"$dir?"` asks for a variable called `dir?`. It is `${dir}?` now.

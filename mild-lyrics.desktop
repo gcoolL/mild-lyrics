@@ -9,8 +9,8 @@ Comment=Word-synced lyrics for whatever Spotify is playing
 # relative to itself, and the session's PATH is not the shell's, so a bare
 # "python3" can resolve to a pyenv shim that the menu has never heard of.
 # Both halves have to be absolute: the interpreter and the script.
-Exec=/usr/bin/python3 /home/gc/mild-lyrics/mild-lyrics.pyw
-Path=/home/gc/mild-lyrics
+Exec=python3 mild-lyrics.pyw
+Path=.
 Icon=multimedia-player
 Terminal=false
 Categories=AudioVideo;Audio;Player;

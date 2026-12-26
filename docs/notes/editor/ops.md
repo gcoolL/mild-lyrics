@@ -2,6 +2,31 @@
 
 Comments lifted out of `editor/ops.py`. Docstrings stayed in the code, and so did tool directives (`noqa`, `pragma`, the shebang).
 
+## 2026-12-26 — a reading's spaces are its own
+
+A space between two syllables' readings was taken from the words, and Japanese has hardly any: 愚かさ|とは came
+out "orokasato wa". It was lost in five places:
+
+- The file's timed copy (`_roman_spans`): 54 of 54 lines of one finished song. It follows the line's own reading
+  now, letter by letter (`reading_gaps`); where the two do not read the same, the romaniser's words.
+- `correct_reading` cut Genius' line with its spaces out, so それが何か became "soregananika". They are put
+  back inside a piece (`_respaced`). As many words as the line has are no longer taken one for one unless they are
+  the same words (`_lined_up`): 君が 好き だ is not "Kimi | ga | sukida".
+- Opening a file dropped the line's reading when only its spaces differed from the romaniser's. It is kept.
+- Merging syllables, cutting one and filling from a repeat joined readings by the words' spaces (`Group.roman_gaps`).
+- Splitting a line cut its reading by counting words; it is cut where the syllables' own readings are.
+
+With the line's reading kept, a syllable typed over is typed into it too (`set_roman`). The player's row under the
+words follows the same spaces (`_roman_of`). Checks: `test_roman_spaces`.
+
+## 2026-12-23 — a line's reading emptied in the per-line view (`set_line_roman`)
+
+The per-line box shows `Group.roman_text()`: the line's own reading, or its syllables' joined. Emptying it
+only cleared `Group.roman`, so with the readings on the syllables (what "Fill in as you type" makes, per
+syllable) nothing changed and nothing was said. The editor now passes `whole` when Detail is "per line", and
+an empty reading takes the syllables' off as well. In the per-syllable view the line's reading is drawn
+beside the syllables' own, so there only the line's goes. Test: tests/test_reading_emptied.py.
+
 ## 2026-10-19 — Genius readings no longer pile onto one kana (`correct_reading`)
 
 Reported with screenshots: 愛あらわに結局は only you, じゃん gave じゃん "Aiarawanikekkyokuwajan"; うんー、POP IN gave "Unpop"/"Untwo"; どこそこ? Loco Moco? gave こ? "koLokomoko". Two causes:
@@ -1269,3 +1294,44 @@ Comments lifted out of `editor/ops.py` on 2026-08-23, before the work that follo
 **line 766** — before `doc.lines.insert(line if g.lead_in else line + 1, made)`
 
 > Before the line if it opens it, after if it answers it.
+
+## 2026-12-18: `split_piece_everywhere`
+
+`split_everywhere` for one piece of a CJK line. Every syllable whose text, without punctuation, matches the piece is cut by `split_at` at the same lengths, with the head punctuation counted in. Returns how many. Called from `LineList._split_prompt` when the split is on a piece. Backup: `ops.py.before-1218split`.
+
+## 2026-12-17: stuttered words under Auto split (`.before-1217stutter`)
+
+"n-n-nothing" and "bu-bu-bu-buffering" were never split into syllables: Split after hyphens
+(on by default) had already cut them to `n-|n-|nothing`, and `syllabify` took any word in more
+than one piece as cut by hand and left it alone, so "nothing" stayed whole (only Re-split
+reached it). Now `_past_hyphens`: a word whose only cuts are its hyphen cuts (`hyphen_cut`) is
+still whole to Auto split; it is split by the rule as a whole word (a kept correction wins), and
+used only when every hyphen cut is still a cut, then `_recut` keeps the old cuts' times.
+Any other cut is still left alone. Test: tests/test_stutter_and_home_album.py.
+
+## 2026-12-24 — asked once per edit, and rows that are only an ad-lib
+
+What a line reads as (`_line_keys`), how many syllables it is sung in (`_counts`)
+and whether the song is Japanese (`japanese`) are kept for the document as it
+stands, by `model.SHAPE`. They were worked out for every line, for every line
+asked about: cutting 1,500 lines one by one took 2.3 s, now 0.09 s.
+
+`_split_memo` holds the correction dicts it was made with and compares them,
+where it used `id()`: a freed dict's address is given out again. At most
+`_MOST_SPLITS` words.
+
+A row that is only an ad-lib (empty lead) stays one when a word is deleted from it
+or dragged away, and goes with its last word. Before, a word deleted by picking
+turned it into an ordinary line, and one deleted by the cursor left an empty line.
+
+A reading typed for a whole line is kept when lines are merged, and when a line is
+split where the reading has a word for each word. `split_backing_on` keeps the
+readings of the syllables.
+
+The timing rules (`shift`, `warp`, `snap_tap`, `snap_line`, `from_first`,
+`consistency`, `stranded`, `fill_gaps`) give the same numbers as before on 59,000
+random results.
+
+The words a rewritten line can take its times from (`time_pool`) are kept by
+spelling and line; every word used to be compared with all of them (1,000 lines
+rewritten at once: 0.8 → 0.05 s).

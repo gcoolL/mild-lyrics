@@ -41,3 +41,9 @@ as it is, whichever setting made it.
 
 Tried for speed and no use: thread counts, need_weights=False attention (already off);
 onnxruntime ran the 16 GB machine out of memory. OpenVINO not tried.
+
+## 2026-12-24
+
+The mix was held four times during a separation: by the editor, as a file in the temp
+folder (memory on many a Linux), and twice in the separating process. Now once, normalised,
+in the process that needs it: about 20 MB a minute of song less in each of the others.

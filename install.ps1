@@ -28,7 +28,7 @@ function Ask($question, [bool]$default = $true) {
 
 $DefaultDir = Join-Path $env:LOCALAPPDATA 'Programs\mild-lyrics'
 
-function Test-Ours($dir) { return Test-Path (Join-Path $dir 'mild-lyrics\lyrics_gui.py') }
+function Test-Ours($dir) { return (Test-Path (Join-Path $dir 'mild-lyrics.pyw')) -and (Test-Path (Join-Path $dir 'mild-lyrics')) }
 
 function Get-Asked { if ($Dir) { return $Dir } return $env:MILD_DIR }
 
@@ -174,7 +174,7 @@ function Get-Release($tmp) {
     Expand-Archive $zip (Join-Path $tmp 'x')
     # GitHub puts everything under one "<owner>-<repo>-<sha>" folder.
     $top = Get-ChildItem (Join-Path $tmp 'x') -Directory | Select-Object -First 1
-    if (-not $top -or -not (Test-Path (Join-Path $top.FullName 'mild-lyrics\lyrics_gui.py'))) {
+    if (-not $top -or -not (Test-Path (Join-Path $top.FullName 'mild-lyrics.pyw'))) {
         throw 'the download is not a Mild Lyrics release'
     }
     return $top.FullName
@@ -529,13 +529,17 @@ function Remove-MildLyrics {
         Warn "$dir is a git checkout, not an install; it is left alone."
         return
     }
-    if (-not (Ask "Remove Mild Lyrics from $dir?")) { return }
+    if (-not (Ask "Remove Mild Lyrics from ${dir}?")) { return }
 
-    $running = Get-CimInstance Win32_Process -Filter "Name LIKE 'python%'" -ErrorAction SilentlyContinue |
+    # Each part runs as a copy of Python under its own name ("Mild Lyrics Sing.exe", procname.py).
+    $like = "Name LIKE 'python%' OR Name LIKE 'Mild Lyrics%' OR Name LIKE 'TTML Editor%'"
+    $running = Get-CimInstance Win32_Process -Filter $like -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -and $_.CommandLine.Contains($dir) }
     if ($running) {
         if (-not (Ask 'Mild Lyrics is running. Close it now?')) { return }
-        $running | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+        # The watchdogs first: they start the app again when it ends.
+        $running | Sort-Object { $_.Name -notlike '*Watchdog*' } |
+            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
         Start-Sleep -Seconds 1
     }
 

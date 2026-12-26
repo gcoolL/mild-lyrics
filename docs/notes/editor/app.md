@@ -2,6 +2,48 @@
 
 Comments lifted out of `editor/app.py`. Docstrings stayed in the code, and so did tool directives (`noqa`, `pragma`, the shebang).
 
+## 2026-12-26: three pop-ups put right
+
+- **Readings from Genius, the list of changes.** Under Japanese, Chinese or Korean, a line getting its first reading showed "…" and not the
+  reading. Qt lays out a row of several lines assuming that each next line is as tall as the last (`viewItemTextLayout` in qcommonstyle.cpp),
+  while the row is measured with the real heights: 22 + 19 px, and 22 + 22 was asked for. With "was" and "now" both there, the row was tall
+  enough by luck. `TallRows` adds what a row has over its lines' plain height once more, at least the difference between the two fonts.
+- **"That file holds a different song".** Its second button was Qt's "Save All", which stood for asking another name. It says "Save as…" now.
+  Anything but Save and Save as… writes nothing, also when the box is closed without a button.
+- **"No vocal view"** began with "RuntimeError:". It goes through `_reason` like the other messages, and so do four status lines and
+  Offset's "Nothing heard".
+
+Test: test_editor_boxes. Every pop-up of the editor, one after another: `bench/popups/run.sh` in the archive.
+
+## The song's language — 2026-12-23
+
+- `model.language(doc)` is the one answer: what the song says, else what its
+  words read as. Nothing is stored for a song that came with none, so words
+  typed or changed later are read afresh, opening a file does not mark it
+  changed, and people in one session do not send each other a guess.
+- `_check_language` runs where a song comes in, `take_doc` and now `open_lyric`
+  too (Ctrl+O and a song handed over by the player never had it). Its note is
+  added to the status line; said on its own, it replaced where the lyric came
+  from.
+- A language typed into Song info is final: `_told` marks the body
+  `_lang_settled`, and `lyric_doc.render_ttml` does not check it again. Emptying
+  the box goes back to reading the words. Reopening the file checks it like any
+  other.
+- `_song_lang` gives it as one of `syllables.languages()`, "" where unknown or
+  without patterns; `_lang` is that or English. Plain `en` is `en_US`: pyphen's
+  bare `en` is British, which cut 719 of the 4000 commonest lyric words
+  differently and leaves "baby" and "gotta" whole. `no` is `nb`.
+- `_snap_lang` was kept per document object, so it held on to English for a
+  lyric typed in from nothing. It now follows `shape_rev` and the song info.
+
+## 2026-12-23: Offset, for the whole song and among others
+
+Offset moved the selection, and there always was one, so moving the whole song meant selecting everything first. It now asks: "Selected line(s)" or "Whole song". With nothing selected there is only the whole song.
+
+In a session it is refused as long as anybody holds one of those lines, which with others about is nearly always. The window now says whose line is in the way and offers Edit everything (a joiner: Ask the host), then lets OK through once it is free. It looks every 300 ms, since holds come and go while it is open. The rows are found again by uid on OK, because lines can move meanwhile.
+
+`closeEvent` asks `collab.may_close()` before it asks about saving: see collab_ui.md, same date.
+
 ## 2026-11-09 — replace beside find (`ops.replace_in`, `Editor.replace_one`)
 
 Ctrl+H (or the bar's Replace… button) adds a "Replace with" row under the find bar. A hit is still a ROW: Replace rewrites every match in the row shown and steps to the next row, Replace all does every row in one undo step. Only the text is rewritten; a row found by its reading alone is left, and says so. An empty replacement removes the words, and a row left empty goes as `delete_syllables` takes it.
@@ -1772,3 +1814,194 @@ mild-lyrics/saves.py.before-1212cachesave.
 ## 2026-12-13: the transport clock is `Clock`, which never asks for a relayout
 
 The editor profile showed about 350 `Wrap._place` calls a second while playing. `clock_lbl.setText` at 30Hz made QLabel ask its layout to measure again, and the toolbar's Wrap packed 12 times for each change. `Clock(QLabel)` keeps a template as the text Qt knows: the time with every digit a 0, which is just as wide in the mono font. It draws the real time in `paintEvent` (`drawFrame` for the style sheet's box, then `drawItemText`). The template, and with it the measuring, changes only when the time gains or loses a digit. Measured: 0 packings over 1000 consecutive times. The clock is pixel-identical to the old QLabel in both looks and the same size (108 / 119 px). `refresh(relayout=False)` now calls `list.touch()` (see lineview.md). Backup: `app.py.before-1213relayout`. This is shared code, so it must go to Windows.
+
+## 2026-12-18: auto split as you type
+
+- `auto_split_args`: "split_auto" must be on, and "split_auto_after" narrows it to the lines Auto split has cut. Both default to True. Before, "split_auto_after" on its own switched typing splits on.
+- At startup, once (config flag `split_auto_on_1218`), both are set to True, because a config saved from the Settings window before this holds the old defaults (False).
+- `split_settings` reads `split_resplit` with an explicit False default.
+- Backup: `app.py.before-1218split`.
+
+## 2026-12-19: hiss snapping modes
+
+`tap_hiss_snap` picks what a tap does with a syllable that opens on a hiss:
+its start (the old behaviour), its middle, the vowel's attack, or no snap.
+In middle mode, "a word runs into the hiss" is read from the document, not
+the audio. On a Commit the word before is ended by that same tap, so its
+timing proves nothing: it counts only when it is spelled closing on a
+hiss ("this sun", not "the sun"). Otherwise the syllable before must be
+timed to within 50 ms of the hiss's start. Ends
+spelled with a closing hiss (`syllables.hiss_tail`) snap to the middle of
+a hiss the next timed syllable starts in, or to the hiss's end. A middle-end
+is watched (`_hiss_mids`, held by object). After any later edit, if nothing
+follows into the hiss any more, the end moves to the hiss's end and the word
+flashes amber for a second. Undo and redo drop the watch list.
+
+## 2026-12-23: tap snap: consonants that start before their attack
+
+A flux attack is where sound arrives, and many syllables start before it. An
+l, m, n, r or w is sung into its vowel, k, p and t burst first, and an s-word's
+attack is its vowel, 100-250 ms in. Measured on a 197-start cut of How You
+Remind Me (made with the snap on: 41 starts sit on a refined mark) and on the
+13 songs timed by hand before the snap existed. Settings: reach 60, floor 60%.
+
+- **Voiced** (`syllables.consonant_led` "voiced": l m n r w y v th). A mark
+  over 15 ms after the tap is dropped (`ops.own_attacks`) when the voice was
+  sounding already (`VocalMap.voiced_into`: 100-900 Hz gains 1 nat or less
+  across the mark). An m or w out of a silence keeps its attack.
+- **Burst** (k p t q, hard c). A sure mark with a 45-60% one 30-100 ms before
+  it is the vowel, and is dropped. Taking the burst instead helped the cut and
+  hurt the 13 songs, so the tap is only left alone.
+- **The s-word before** (`ops.taken_attack`). Its first sure mark, with a hiss
+  into it, is its own vowel: never the next syllable's start ("sick of",
+  "sight with"). It still counts as passed over for `open_next`; removed
+  outright, late taps went on to the attack after ("of" onto "sight").
+- **On the rise already.** `refine(side=)` searched only the mark's half, so a
+  tap on the true rise with the mark over 15 ms away was moved 15-38 ms off it
+  ("is", "no"). A rise within `REFINE_ON` of the tap is now returned first.
+- **Ends** are refined on the steepest 20 ms drop (`fall=True`, at least 0.3
+  nats), not on a rise.
+
+Looking back for the consonant's own start (spectral change, rises and falls)
+was tried again and made every group worse, on both sets.
+
+    right / wrong / mean error   before                  after
+    cut, 20 ms jitter            22.3 / 2.5 / 13.5 ms    18.5 / 0.5 / 12.6 ms
+    cut, 45 ms                   26.1 / 3.7 / 27.8       24.4 / 2.3 / 27.6
+    13 songs, 20 ms              11.3 / 16.6 / 20.7       9.8 / 15.1 / 20.3
+    13 songs, 45 ms              12.7 / 15.2 / 35.9      11.5 / 13.8 / 35.8
+    13 songs, line ends, 30 ms    7.4 / 18.9 / 30.8       7.9 / 16.9 / 29.9
+
+Right and wrong are the share of taps moved to within / past 25 ms of the
+start. On 79 hand-timed ends, rise, drop and no refining are within 4 ms of
+each other (median 27, 23, 26).
+
+## 2026-12-23: tap snap: the whole line at once
+
+Settings ▸ "When taps snap" (`tap_snap_when`): "Each tap" (default, as before)
+or "Whole line". With the latter `fire` leaves each start where it was tapped
+and notes it (`_line_note`: the syllable itself, its time, how far a tap
+scatters at this playback speed). When the last word is ended, or a tap begins
+another line, `_line_done` hands the line to `ops.snap_line` as an undo step of
+its own, so one Undo gives the taps back. Ends (H) still snap at once.
+
+`snap_line` weighs every way to share the line's attacks out among its
+syllables, in order (forward-backward). An attack serves one syllable at most,
+as its start or as the vowel inside it (likely in an s-word, unlikely in a
+vowel-led one). A start moves when at least "Attack snap confidence" of the
+weight puts it on one attack. No attack is a hard yes: 1.0 confidence counts as
+a 40% chance (`CONF_TOP`), as measured. About 0.2 ms a line.
+
+What stays: starts moved by hand since the tap, words placed at the playhead,
+words someone else holds, words not tapped in this pass. A line's first word
+that times the rest from a repeat snaps at once, since the copy hangs on it.
+
+Real Editor offscreen, 60 ms reach, 60%, right / wrong = share of starts moved
+to within / past 25 ms of the hand-timed one:
+
+    13 pre-snap songs            Each tap               Whole line
+    full speed, 45 ms scatter    11.9 / 13.5, 34.5 ms   11.3 / 9.7, 34.0 ms
+    half speed, 22 ms            10.0 / 14.7, 21.3 ms   12.9 / 9.9, 18.9 ms
+    How You Remind Me cut
+    full speed                   28.4 / 1.5, 24.8 ms    23.9 / 1.5, 28.8 ms
+    half speed                   21.8 / 1.0, 13.1 ms    27.9 / 1.5, 13.4 ms
+
+The cut was made with the snap on, which flatters "Each tap". Tried and left
+out: one shift for the whole line (worse), a prior on a shared offset (no
+gain), the average of all the ways instead of the likeliest (lower error, but
+words land between their tap and the attack).
+
+99% of the "wrong" moves are on words with no attack within 25 ms of the hand
+start. Those starts were first put down to loose timing; the next section but
+one shows many are on the consonant, which the marks do not know.
+Tests: test_line_snap.py.
+
+### Checked on a cut timed with the snap off
+
+65 starts of LOST IN THE ECHO (31.6-49.9 s), its fast lines re-checked by hand.
+`lp2.py` (simulated taps), `lp3.py`/`lp5.py` (the real first taps, read out of
+the editor history). "Fast" is under 130 ms to a neighbour, 29 of the 65.
+
+    ends within 25 ms (wrong moves)   no snap   Each tap     Whole line
+    full speed, 45 ms scatter         45%       51% (15.0)   50% (7.7)
+    half speed, 22 ms                 74%       71% (14.0)   73% (9.1)
+    fast only, full speed             44%       49% (20.1)   47% (8.3)
+    fast only, half speed             75%       69% (16.1)   76% (8.9)
+    fast only, real taps              31%       38%          34%
+
+- Whole line makes about half the wrong moves here. Neither mode gains at half
+  speed.
+- 38% of fast starts have an attack within 25 ms (69% of the rest), and it comes
+  a median 30 ms after the start (4 ms for the rest), spread over 9-53 ms: too
+  wide to take off as a constant.
+- Real taps are not scattered at random. Over 5 syllables a second they fall
+  behind, word by word (+5 +17 +42 +69 +97 ... +351 ms); one word's error
+  correlates 0.58 with the last one's. Lines near 3 a second were left as
+  tapped. A line fit with a lateness that walks from word to word was tried:
+  no better (24-31% of fast starts within 25 ms, against 31% raw).
+
+## 2026-12-23: tap snap: a tap on the consonant stays
+
+The snap moved starts that were already right: LOST IN THE ECHO's finished
+times fed in as the taps, 14% ended over 25 ms off (up to 89). How You Remind
+Me shows none of it, having been timed with the snap on.
+
+The marks are rises: where a consonant opens into its vowel. In quick singing a
+start is put where the consonant begins, which is where the vowel before it
+closes. On that cut's quick syllables (under 130 ms to a neighbour) the closing
+is within 25 ms of 69% of starts, an attack of 38%; the start is a median 21 ms
+after the closing and 34 before the attack. Slower syllables start on the
+attack. The older songs lean the same way with speed (nearer the closing 41 /
+33 / 25% at under 130 / under 200 / over 200 ms).
+
+- `vocalmap.closing(src, t)`: the steepest fall of 700-4000 Hz up to 140 ms
+  before the attack, with a dip from there to it. About 3 ms a call.
+- Under `SNAP_QUICK` after the last start, a tap from the closing on (less
+  `SNAP_CLOSED`) is left alone. Both modes.
+- The reach is at most `SNAP_SHARE` of the way from the last start: 105 ms was
+  a whole syllable in lines at 9 a second.
+- Not for a hissed word with "Snap to the vowel".
+
+    ends within 25 ms (wrong moves)      before        after
+    LOST IN THE ECHO, exact taps, each   86% (13.8)    95% (4.6)
+      whole line                         89% (10.8)    95% (4.6)
+    ... half speed, each                 71% (14.5)    76% (6.6)
+      whole line                         73% (9.6)     77% (5.0)
+    How You Remind Me unsnapped, half    78% (0.4)     78% (0.3)
+    13 songs, exact taps, each           83% (17.5)    87% (12.7)
+
+Of the 39 syllables in the four re-checked lines, 11 exact taps were moved
+before and 2 after (8 and 1 with Whole line). Tried and no better: moving taps
+onto the closing (plus 20 ms), and holding at any speed (costs slow singing).
+s-words start at the hiss on both careful cuts (71 and 67% within 25 ms), not at
+the vowel (36 and 25%).
+
+## 2026-12-24: work repeated on long songs, late answers, windows never freed
+
+Timed on a 5,000-line song. Folding every line for Find took 56.5 ms a typed key
+(the search itself 0.18 ms): kept per document and `shape_rev`, dropped when the
+box closes. `ops.japanese` took 7.4 ms a tap or edit: kept per document, shape and
+language. `_find_syl` walked the song for each hiss it watched: it asks
+`model.owners`.
+
+The autosave's stamp counted lines and timed syllables, so a corrected word or a
+re-timed syllable did not look like a change. It is now the song, `model.rev()` and
+the metadata, and the copy is written on a thread from a shared snapshot.
+
+Errands answer late. The waveform, the vocal view and the vocal mix check that the
+song they were asked for is still the open one. The waveform has a lane of its own:
+on "main" a separation refused it, and it in turn refused "Start with the vocal view
+on" as a song opened. A mix that was refused left `_voc_busy` set, and none was made
+after it.
+
+A dialogue is a child of the window and outlives its closing: `_freed` lets it go.
+Widgets can be read after `exec()`, until something runs events again. An answer
+that may come later checks `sip.isdeleted` or a flag first.
+
+Closing the window with an errand out aborted the process ("QThread: Destroyed while
+thread is still running", exit 134, reproduced with a three-second job). The threads
+are now disowned, atexit's hooks run and the process ends there (`_leave`).
+
+Auto split and Offset have files of their own (`split_window.py`,
+`offset_window.py`). In Auto split's preview a stop at 400 rows sat in the loop that
+adds the other ways, so with 400 rows or more only the first row showed them.

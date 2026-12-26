@@ -164,3 +164,8 @@ Docstrings shortened in `mild-lyrics/offload.py` on 2026-10-25. The full text of
 > main module -- which for the window is lyrics_gui, PyQt and all. That is
 > a second of import, and the whole point of this module is to keep seconds
 > out of the first few of a track.
+
+## 2026-12-24 — `_retire` only for the pool that failed
+
+`use_zygote` shuts the pool down, which cancels the calls waiting in it; each of those then retired "the pool" and with
+it the zygote that had just taken over. A failure now counts only while its own pool is still the one in use.

@@ -15,3 +15,8 @@ Two faults the test pass found (mild-lyrics/performance.md):
   2 x POLL_S.
 
 Tests: tests/test_supervise.py (9), with a child that hangs once and one that keeps beating.
+
+## 2026-12-24
+
+- The session file is in XDG_RUNTIME_DIR where there is one: in a shared /tmp another user's file of that
+  name (it is only the process number) could not be removed, and the start failed.

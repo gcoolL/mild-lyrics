@@ -245,3 +245,44 @@ The user's follow.log, 18:09:22: a Bluetooth headset dropped out while a stream 
 The enhancer's system-wide mode hit the same: its sink is restarted when the output changes or it is switched off. sing.py's writer had no check at all and got the same (`_reopen`); its clock stood still for good.
 
 Measured on a private PipeWire (own XDG_RUNTIME_DIR and D-Bus, null sinks "headset" and "speaker", WirePlumber with its hardware monitors off), the headset's node destroyed under a playing song: sound on the other output again after 0.06-0.14 s, from where it was heard. Gapless, enhancer, headphone sound, Sing, system-wide on/off/switch, no output for 4 s and for 16 s. Qt's own player always came through it. Not tried: a real Bluetooth dropout, Windows, macOS. Tests: tests/test_device_switch.py. Backups `.before-1215device`.
+
+## 2026-12-17: a headset in a call takes mono only
+
+The user's G435, with Vesktop in a call: the Bluetooth headset goes into its call mode (HFP, one channel at 16 kHz). Qt gives it at most 1 channel and refuses a stereo QAudioSink ("QAudioFormat not supported by QAudioDevice" in the journal), so every open failed and the song was paused after `LOST_FOR`. The rate is not the trouble: 44.1 and 48 kHz are taken, PipeWire resamples.
+
+- `sound_out.float_format`: stereo, or mono where stereo is refused and mono is not. The two channels are averaged as they are written, after the enhancer (`packed`); `_Feed.ch` is what the output has, for the byte counts. Used here, in sing.py and in the editor's scrub.py.
+- Qt calls the headset in its two modes the same device (`==` is true, the channels differ), and a QAudioDevice keeps the channels it was asked for with. So `sound_out.fresh` looks it up again by id at each open, and LocalPlayer opens again when the channels change (local_player.md).
+
+Measured on a private PipeWire, a null sink "hs" remade as mono 16 kHz under a playing song and back: old, nothing until the call was over; new, sound again after ~0.4 s, clock at 1.00x, stereo again after. Gapless, enhancer, Sing; the scrubber opened in mono. Not tried: the real headset, Windows, macOS. The editor's engine has no watch on the outputs: after a call it is stereo again from its next open. Tests: test_device_switch.py. Backups `.before-1217mono`.
+
+## 2026-12-22: Exclusive mode on Linux: the song's rate, shared (pw_out)
+
+PipeWire only lets a stream's own rate reach the card if that rate is in `default.clock.allowed-rates`, and on most systems that's 48 kHz alone. A stream with `node.force-rate = 0` forces its own rate on its output while it plays, whatever that list says. Measured on the card's own hw_params: 48 kHz without it, 44.1 kHz with it, and back to 48 kHz for the next stream. A second card in another driver group was left alone. Qt 6.12's native PipeWire backend sets a fixed list of properties and reads neither `PIPEWIRE_PROPS` nor `PULSE_PROP` (checked in libQt6Multimedia). Only its PulseAudio backend passes the property on, and that would mean the whole app on a different backend. So with this setting on, the gapless player writes to `pw_out.Sink`, which mimics the part of QAudioSink it uses, over `pw-cat --raw -P '{ node.force-rate = 0, application.process.id = <ours> }'`. The process id lets `out_delay` find the stream (measured live at 42.7 ms).
+
+The sink feeds a pipe from a thread of its own, and pw-cat is never left waiting on input: while nothing is given (paused or dry), it gets up to two steps of silence. Writes are whole frames of at most PIPE_BUF, made only when the pipe has room, so each one is all in the pipe or none of it. That keeps the count exact: `segs` tells the song apart from silence in what's in the pipe, and the queue is the ring plus the song's part of the pipe. The pipe is sized just under 0.1 s, rounded down to a power of two because the kernel rounds up, and that part can't be taken back on a pause or seek. Volume under 1 goes into the samples; at 1, they're passed on untouched.
+
+Songs are decoded at their own rate (`_rate_for_new` returns None). A next song of another rate isn't joined on: `_at_end` sets `switch_set`, the output plays out, waits `SWITCH_AFTER` (0.15 s) for pw-cat's own block, then `_switch_rate` opens it at the new rate. The end of playback waits the same way, or the last ~70 ms was cut. Same-rate songs still join with no gap. A crossfade needs matching rates, so between rates there's a short gap instead. On Linux without PipeWire or pw-cat, the setting says so and nothing changes.
+
+## 2026-12-22: Exclusive mode on Windows (win_out)
+
+Windows' shared mode mixes everything at the rate set for the device under Sound settings, and an app can't change that rate. The only way a song's own rate reaches the device is WASAPI exclusive mode. `win_out.Sink` opens a sounddevice (PortAudio) `RawOutputStream` with `WasapiSettings(exclusive=True)` at the song's rate. It tries float32, then int32, int24 and int16, and takes the first the device accepts; conversion is exact for 16- and 24-bit sound. The device is found by Qt's description among WASAPI's outputs, else WASAPI's default. Like `pw_out`, a thread writes only while the device's buffer has room, so a write never waits. The queue is the ring plus the song's part of that buffer, told apart from silence in `segs`.
+
+Exclusive mode silences other apps, so the sink holds the device only while a song plays. `suspend()` gives back what the device still had of the song: the newest song bytes handed over, kept in `hist`, go to the front of the ring. Then the stream is aborted and closed. `resume()` opens it again; if another app took the device in between, the sink reads as stopped, the feed's `_stuck` reopens the output, and that falls back as below. Every frame plays once, in order, across a pause (test_win_out). Volume goes into the samples, because the Windows mixer doesn't touch exclusive streams.
+
+Either system's sink that won't open (rate or format refused, device held, no WASAPI) leaves the feed on Qt's output, at the same rate, as without the setting. `native_failed` is logged as local-native-failed, and the setting reads "shared output, the device refused". Turning the setting off mid-song closes the device and Qt's output plays on from about the same place; both tests check this. Setup has an optional Windows group "native-rate-win" for sounddevice. Not yet run on a real Windows machine.
+
+The setting is named **Exclusive mode** on both systems, as TIDAL names it. On Linux its value says "shared", because other apps are still heard. Each output module is imported only on its own system: pw_out needs fcntl and termios, which Windows doesn't have. The first sync to a Windows laptop showed that importing both left the gapless player unable to load at all. test_win_out now loads it with those modules hidden. On that laptop's Realtek speakers (WASAPI), a silent probe opened exclusive float32 at 44.1, 48, 88.2, 96 and 192 kHz. A shared stream was refused while the device was held and opened after a pause; reopening on play took ~60 ms (the first open of a run, ~430 ms).
+
+### 2026-12-22: the device asks for its sound (win_out)
+
+Clicking a lyric line sometimes stopped the song: the log showed "the output took nothing" after a seek. A silent probe on the laptop reproduced it without the app. With the sink writing whenever there was room (blocking mode), 1 in 36 opens stalled for good: `write_available` sat at 0 half a second in. The sink now uses PortAudio's callback: `_fill` hands over what the device asks for, silence where there's nothing. A watchdog opens the stream again if it ever stops asking for `STALL` (0.35 s), giving back what wasn't heard. Over 93 open/close cycles, the probe saw no stalls and the watchdog never fired. The queue now counts what was handed over and not heard yet, by each block's `outputBufferDacTime` against the stream's clock. On a pause the give-back is read at the abort itself, so at most a frame plays twice. Two locks: the callback takes only `_rl`, and abort and close, which wait for the callback's thread, are never called holding it.
+
+While Exclusive mode holds the device on Windows, other apps play on unheard. So every media session that plays is paused: when a song starts by hand (`quiet_others`, through `SessionTransport.quiet_all`), and every 3 s while held (`exclusive_look`). Mild Lyrics' own session and its virtual devices are left alone. A session playing to a different device than the one held is paused too; Windows' media sessions don't say which device they use.
+
+## 2026-12-22: the song key
+
+`pitched`, `_sound`, `set_key`: key_shift.md.
+
+## 2026-12-26: other speeds and keys through Bibby
+
+`effects.stretcher`, `_Decode._pump`, `restretch`: [sound/bibby.md](sound/bibby.md). Rubber Band and atempo stay as the other choice, and where Bibby does not run. In Bibby, headphone sound comes before the stretch rather than after it.

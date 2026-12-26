@@ -38,3 +38,19 @@ Both are bit-identical to torchaudio 2.5.1's (`torch.equal`), so saved vocal map
 `available()` no longer asks for torchaudio, `torch_clash()` and the editor's `_torch_broken` box
 are gone, and mild-setup.py no longer installs it. Tests: tests/test_stem_dsp.py (5).
 Not yet run on the Linux install itself.
+
+## 2026-12-19: torch only to separate
+
+Everything after separation (reading, 16 kHz downmix, resample, log-mel,
+activity, onsets, YIN pitch, notes, the blend) runs in numpy, so an own vocal or
+one kept from before needs numpy and soundfile alone. A Windows install without
+the heavy setup group had no torch: Use own vocal stopped after the file pick,
+saying so only on the status line, and Snap taps had no vocal to snap to.
+
+The numpy ops are dsp.py's torch ops written again (float32, torch's lower median
+in `notes`), checked against the torch versions on two kept stems and a full mix:
+mel within 1.5e-4, activity/onsets within 6e-6, f0 within 2e-6 relative, attacks
+identical; voicing flipped on 2 of ~65,000 frames at the threshold (one note
+moved, on the mix). Maps kept from torch stay valid. numpy is slower (~2s a song
+against ~0.3s) but runs once per song. torch stays for demucs (separate.py takes
+the numpy wave back into a tensor), `gate` and `track`.

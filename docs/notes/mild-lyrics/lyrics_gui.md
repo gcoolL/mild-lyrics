@@ -2,6 +2,48 @@
 
 Comments lifted out of `mild-lyrics/lyrics_gui.py`. Docstrings stayed in the code, and so did tool directives (`noqa`, `pragma`, the shebang).
 
+## 2026-12-24: the pointer over the open settings
+
+Bug: the app lagged while the pointer moved over the settings drawer.
+
+Three costs, each only with the drawer open (1080p; a 240 Hz frame is 4.17 ms):
+
+- **A hover redrew the whole drawer**, 4 to 7 ms, once per row crossed and again for each control: `_dr_hover_row`
+  counted as input (`_dr_rev`), which also threw away the rows of every page (`_dr_memo`). Now the picked row and what
+  is under the pointer are apart from the key (`_dr_lit`, a set of rectangles). When only they change, `_dr_relight`
+  draws the rectangles that lit or went out, touching ones in one go, and leaves out what is clear of them (`_dr_off`).
+- **The GPU canvas uploads a changed picture whole**: 1.5 ms for the drawer, 0.1 to 0.2 for a band of it. The kept
+  picture is now a `DrawerPicture` in bands of 96 pixels there. On the CPU it is one piece, which draws faster
+  (0.14 ms against 0.30).
+- **Home was drawn at the full rate behind it** (`show_menu` counted as busy), 6 ms and an upload of the window, where
+  a still Home is drawn 4 times a second. On the GPU canvas the page now stays in its picture (`_paint_drawer_over`)
+  until it is due (`_page_due`): asked for, scrolling, a setting changed, 4 times a second when still, and
+  `PAGE_UNDER_HZ` times with a song playing. With a dialogue or the "Link" card up it is all one picture, as before.
+
+Measured offscreen, CPU time per frame, old and new side by side on a machine busy with other work (so about twice
+the usual figures): lyrics playing, pointer moving, 95th percentile 15.5 -> 7.5 ms, what it is with the pointer still.
+Home paused 18.2 -> 0.7 ms.
+
+A hover drawn in the drawer must stay inside its `dr_hit` rectangle, and a row inside its own, or the partial drawing
+leaves a piece behind. Test: test_drawer_hover.py draws both ways on every page and compares the pixels.
+
+## 2026-12-21 — The crash logger crashed
+
+A Windows 1.2.5.1 run (Python 3.12.10) ended with `0xC000041D` seconds after start. Its log holds one
+"Windows fatal exception: code 0x8001010d", part of a dump of every thread, then stops inside a frame's
+file name with "Windows fatal exception: access violation". So the second fault came from the dump. The
+supervisor's restart logged the same `0x8001010d`, got through its dump and carried on.
+
+`0x8001010d` is `RPC_E_CANTCALLOUT_ININPUTSYNCCALL`: a COM call refused because the thread is answering a
+sent message. It was raised on the GUI thread inside `app.exec()`, with no Python frame of ours under it,
+and is survivable. Which component raised it is not known. On Windows, `faulthandler.enable` installs a
+vectored handler, which sees such errors before whoever handles them, and with `all_threads=True` it walks
+every thread's frames without the GIL while they run (the 2026-11-02 fault again). `arm_crash_stacks` now
+asks for the faulting thread only on Windows: its own frames cannot change while it dumps them. A real
+crash there no longer shows the other threads. The line can still appear and is not a crash by itself.
+Elsewhere faulthandler only acts on fatal signals, so all threads are still dumped.
+Test: ~/mild-lyrics-archive/tests/test_crash_stacks.py. Not run on Windows.
+
 ## 2026-11-21 — typing in the settings search
 
 Each key cost ~13 ms offscreen at 1080p (first key ~50 ms). A search builds
@@ -4933,6 +4975,8 @@ misses are asked again.
 
 ### `LyricsView._paint_review_marks`
 
+(Since 2026-12-26 every renderer gets both marks: renderers.md, the section of that date.)
+
 **line 16696** — from the docstring, `def _paint_review_marks(self, p, x0: float, width: float, H: int) -> None:`
 
 > The review, drawn over the column it is about.
@@ -5999,6 +6043,9 @@ Comments lifted out of `mild-lyrics/lyrics_gui.py` on 2026-09-26; the line numbe
 > A fixed width, so the wrapped labels are measured at the width they
 > are drawn at -- with only a minimum, Qt sized them for a narrower
 > window and left gaps between the steps.
+
+2026-12-26: that width is rounded. Qt takes whole pixels only, and from about 11 pt the text made it a
+fraction past 560, so the box about Spotify's debug port never opened (`test_port_help`).
 
 **line 2338** — before `self.resize(self.width(), max(200, box.heightForWidth(self.width())))`
 
@@ -15253,6 +15300,8 @@ Both come from where the border sat. Qt's Windows plugin re-derives the state on
 
 Not tried on Windows. Open: whether a driver still promotes the window when its client equals the monitor and only the style and the outer rectangle differ. If the black screen at alt-tab returns, that is the answer, and the next step is one extra client row below the screen with the state kept by hand.
 
+2026-12-26: it does. The border is gone, and the canvas leaves the screen's last row instead (drawing/gpu_canvas.md, `screen_row`).
+
 ## 2026-11-22: ad-libs as written
 
 `Early ad-libs above their line` (`adlibs_reorder`, default on) is the BG_LEAD lift in `SL._timeline`: an ad-lib sung 0.3s+ before its lead is drawn above it. Off, `build_lines` runs `SL.as_written`, which puts each group back in its file's order: a TTML `x-bg` span written before the lead's spans (`WrittenAhead` from `parse_ttml`, `written_ahead` on the line) above it, the rest under it, in `bg_nth` order. Sources that give no place (Spicy JSON, LRC folds) keep every ad-lib under its lead. `Ad-libs as written while reviewing` (`review_adlibs_written`) applies the same only while `review_mode_on()`; `adlibs_order_step` rebuilds the lines when review starts or stops, from `review_mode_renderer`, `editor_closed` and the Review marks row. Runs before `lone_adlibs`, so lifted lone runs still follow their own rule.
@@ -15601,3 +15650,249 @@ A plugin's player gets PlayPause (it has no Pause); Mild Connect's device is lef
 ## 2026-12-16: no toast for QQ Music's HTTP 500
 
 It happens too often to be news (user). `TROUBLE_USUAL` holds the (source, reason) pairs `on_source_trouble` drops; QQ's other failures (timeouts, other codes) are still said, as is any other source failing in the same walk. The debug overlay and the editor's own lookup still show the 500.
+
+## 2026-12-17: Syncs entries that start switched off
+
+New "LRCLIB · word-by-word" Syncs entry (LS.SRC_SYNCS lrclib "wlu"). It is in
+LS.SYNC_START_OFF: on the extended list it starts off; the simple list applies
+no Syncs, so there it is on (user's call: simple has no per-sync switch).
+A new setting `sync_known` stores every Syncs entry this settings file has
+seen; a SYNC_START_OFF entry missing from it is added to `sync_off` once, at
+load, after `source_list` is guessed, so it never by itself makes a first run
+"extended". Turning it on afterwards sticks.
+
+## 2026-12-17: PR #16 (slxxpy), Windows debug-port pause/resume (`.before-1217pr16`)
+
+Applied from GitHub as it stands: `PORT_PAUSE_FREEZES` (Windows): Spotify's engine freezes at
+the pause command while ~0.26 s of sound drains, then jumps by that at play; that jump is no
+longer held back as a lead. `CdpTransport._smooth` snaps to the first playing reading after a
+pause (all platforms), and `_landing` is armed only for a real jump (> STOP_NEAR). Linux keeps
+measuring the resume lead.
+
+## 2026-12-17: depth blur and line glow relative to the text (`.before-1217blurpx`)
+
+Same settings, Windows full screen vs a ~960 px Linux window (snap renderer): Linux's lines
+were smudged and its lit words looked fat. `line_pixmap` blurs by shrinking the picture by
+1 + level, a fixed reach in pixels, while `lyric_px` runs from 19 to 46 with the window: 20 px
+lyrics got twice the blur for their size. Now the level is scaled by `blur_reach()` =
+lyric_px / BLUR_PX (46, the cap), between 0.2 and 1; text at full size is unchanged.
+(The two recordings also had Line spacing 0.6 vs 1.0.)
+
+## 2026-12-18: a renderer picked during review or with the editor linked is kept (`.before-1218renderkeep`)
+
+Report: Linux recording, Snap expected, but the words wiped (Flow's fill) until review marks
+were turned on, then snapped. Snap cannot wipe (its fill_pen and the inline paths all check
+`snap`; Flow/Snap have no emphasis words), so the renderer in use was not Snap and Review
+renderer (snap) came in with review. One way a machine ends up there: `settings_dict` saved
+`_rev_home_renderer` / `_before_editor[3]` over a renderer picked while reviewing or while the
+editor was linked, and leaving review / `editor_closed` put the old one back. Now picking a
+renderer clears `_rev_home_renderer` and sets both renderers in `_before_editor`. Checked in the
+offscreen app (isolated XDG dirs). The Linux recording never showed its Renderer row.
+
+## 2026-12-23: an emptied reading stayed on English lines
+
+The romanisation box says "empty reverts to automatic". The fix was removed from `romaji_fix`, but on an
+English line the typed reading stayed up until the song was loaded again. `apply_romaji_fixes` writes a fix
+into the line's `text_roman`, and those dicts are the song's own (`self.raw`). `prepare` builds the reading
+from `syls_roman`, or from `text_roman` where there is none, so on a Latin line the old fix came back as if
+the file had said it. Lines with `syls_roman` drew right but kept the stale `text_roman`, which the phone
+remote, the typing game and the Discord card read. A dropped Genius or NetEase reading left the same trace, and so did
+words moved by `_untimed_to_the_end`.
+
+`put_roman` now keeps the line's own reading in `roman_file` before writing over it, and `build_lines` puts
+it back first, before a Gaps game masks its copy.
+Test: ~/mild-lyrics-archive/tests/test_romaji_empty.py.
+
+## 2026-12-24: what the player costs to follow, and small files read whole (viewer base files)
+
+**Frames drawn ahead, a whole number of blanks on (`tuning.HELD_*`, moved out of the code).** A frame
+drawn ahead keeps the GUI thread busy for its step and paint, then its hand-over (copy, compose, swap):
+2.9 ms at 800x450, 6.5 at 1920x1032 on Iris Xe at 240 Hz (2026-12-12; the hand-over alone 2 ms with the
+GPU idle). Past a refresh, frames went up 1, 2 and 3 blanks apart by turns: 83-140 fps and a judder. So
+each is aimed a whole number of blanks on, the stride, from how far apart they land at a stride of 1.
+Each late one's turn is moved to the blank it lands in (`_next_frame`), so the turns say it to the blank:
+the fewest blanks that HELD_FITS of them came within (a mean let a few long ones ask for 3 where 2 held).
+- Judged only at 1, where the CPU and GPU run at full clock: at 2 they clock down, and the same frame
+  took longer.
+- Not by busy time (the swap counts DWM's wait: 4.2 ms at 800x450, which kept every refresh), lateness
+  (the hand-over is put off on purpose) or the swap's time here (Qt's queued signal, a refresh out).
+- At more than 1, a stride of 1 is gone back to every HELD_TRY_S (doubled after each try that kept the
+  larger one, up to HELD_TRY_MOST; from the start after a resize): HELD_WARM_S to let the clocks come up
+  (24 frames, 0.1-0.3 s, may have been too short: fullscreen sat at 3), then HELD_JUDGE judged.
+- Off unless `MILD_HELD_STRIDE=on`: fullscreen at 1920x1080 averaged 117-118 fps with it and 130-151
+  without (2026-12-12), and a normal session sat at 80. Even frames cost more of them than they were
+  worth. On, it goes no further than 2 blanks.
+
+**gui.json without its per-song caches.** The file is several MB, nearly all of it `est` and `genius`.
+`_read_config(songs=False)` cuts those two out of the bytes before parsing, for the loaders that want a
+handful of settings: 28 ms to 5 ms on a synthetic 8 MB file. It relies on the layout `settings_text`
+writes; any other layout (hand edits, CRLF from an older Windows version) is parsed whole. The file is
+written with "\n" on Windows too, so that it is found there.
+
+**GetAll given up only for a player that answers without it.** A player that was just closed fails
+GetAll and every Get. It was marked as "has no GetAll" for that, for as long as the window ran: after
+Spotify was closed and opened again each reading took three or four calls instead of one and carried no
+shuffle or repeat. Now it is marked only once reading a property at a time has worked.
+
+**The pin is sent outside `Clock.lock`.** The silent seek of a paused player (`_pin`) is a round trip to
+the player, and `position()` waited for it on the GUI thread. `_apply` now returns the place and `apply`
+sends it after letting go of the lock. A hand seek never took the lock before it was sent either, so
+their order is as it was. The rest of `_apply` is split into named steps; 9000 random sessions (seeks,
+resumes, stalls, track changes, every kind of source) gave the same state after every reading.
+
+**The lyric index.** `save()` encoded about 5 MB and overwrote the file on the GUI thread; it is encoded
+in pieces on the chores' thread and swapped in whole. The word search kept a tuple for every word of every
+song and a set besides: 64 MB for 2000 synthetic songs, now 8 MB as text, with the same answers over 69
+searches. The first search went from 300-600 ms to 170, the worst from 150-280 to 65, the median from 2.5
+up to 6.
+
+## 2026-12-24: the start, the fetcher and the small files of viewer/ gone through
+
+**start_up.main in steps.** The options are in `arguments.py` (`parser`, then `fill_in` for what a flag left
+unset: the saved setting, else DEFAULTS). The order of effects in `main` is the old one, checked with
+stand-ins for nine command lines. `PIPEWIRE_PROPS` is set after `offload.warm()`, so the pool's
+processes do not carry it. `run()` still holds the window through the SystemExit's traceback while `leave()`
+runs. `--pipe` is also looked at after parsing: `lyrics_gui.py` only sees the bare word, before its imports,
+so `--pipe=json` opened a window.
+
+**The fetcher's two loops sleep until asked.** They looked round every 0.4 s, and every 0.12 s for the rest of
+the session once a song skipped while waiting for its retry had left its entry in `_pending`. Now `run` waits
+for `_wake`, or until the retry it holds is due; `serve` waits for `_chores`, which every `request_*` sets
+(ten of them did not, and waited up to 0.4 s: now ~1 ms). Between two batches of the index or of song names
+it still rests POLL_IDLE. Setting `stop` wakes both.
+
+**A list left for a worker that is just leaving.** `_warm` and `_romans` decide under the lock that nothing
+is left and take their own name down there; `request_ahead` looks for them under the same lock. Before, an ask
+between the decision and the thread's end found it alive and was never taken up.
+
+**An id found ahead** (stream_source's keep_for_lyrics) is used whatever the Spotify lookup setting says: it came
+from public sources. Spicy's own search needs no account either, so that setting does not hold it back.
+
+**The live link hangs up on what is not the editor.** A web page can POST to a loopback port, and the
+lines of its body that were JSON used to be carried out. Everything the editor sends is a JSON object, so the
+first line that is not one (a request line) ends the connection. The pulse stops with the last connection.
+
+**Written whole.** Covers and fonts go to a `.part` file and are renamed: a cut one was taken for the real
+one from then on, since a file that exists is never fetched again. A cover answered with 404 or 410 is not
+tried three times.
+
+**Stall logs** from before scrubbing are cleaned on the stall watcher's thread, 200 lines at a time: it was
+on the GUI thread at every start, and one pattern over a whole log holds the interpreter lock ~50 ms a MB.
+
+**retime_roman in steps** (`_owners`, `_cut_words`, `_time_atoms`, `_fill_free`): same output as the old
+text on ~89,000 made-up Japanese, Arabic and Latin lines. A font table's checksum over an array instead of
+a tuple: 20 MB in 96 ms, was 206, without a Python int per word.
+
+## 2026-12-24: the order the window is made in
+
+`LyricsView.__init__` is a list of steps in two halves. The `_init_*` steps only set values, by
+subject. The `_start_*` steps make what runs: threads, timers, players, sockets. So whatever a thread,
+a timer or a signal can reach exists before the first of them starts, and a new attribute goes in the
+`_init_*` step of its subject, never beside the thread that fills it.
+
+The window's own signals are connected between the halves (`_connect_own_signals`). The font thread
+used to be started before `font_ready` was connected, and a signal sent with nothing connected is lost.
+
+Among the `_start_*` steps the order matters in these places: the clock before anything that asks for
+the position; `apply_syncs` and `apply_bases` before the fetcher; the fetcher before the plugins are
+attached; `calm` before the memory profile; the frame clock last, since a frame may want all of it.
+
+The settings file was parsed whole four times here for four small keys, and once more for each of five
+values kept only to be compared by `autosave`, which never found them equal (six values against seven).
+`_saved` now starts as None, which says the same: the first look writes.
+
+## 2026-12-24: the every-frame files gone through (viewer/window: tick, painting, scene, visualiser, line pictures)
+
+**A frame in named steps.** `_paint_window` is `_paint_wall`, `_paint_words`, `_paint_fade`, `_paint_song`,
+`_paint_over_lyrics`; Home, a song's page and the review page share `_paint_over_page`. The order is the old
+one. `homep()` makes Home on first use, so it is called only when Home is the page up.
+
+**How lit a line is** (`activation`) has an entry only for lines sung or still going out; read it with
+`.get(i, 0.0)`. It had one per line and each was looked at every tick: thousands on a text-art file.
+
+**The visualiser's kept picture** has the palette in its key: paused, a new cover left it in the old
+cover's colours. The NCS loudness curve was keyed by `id()` of the segment list, which a freed list hands
+to the next one; the list is now held and compared, with its length and last segment, as a live list is cut
+and grown in place. The halo's 180 teeth are drawn from the random generator once a beat, not once a frame.
+
+**Measured and left.** The rounded cover beside the lyrics is scaled and clipped again every frame: 0.23 ms
+at 1x, 0.34 at 1.25x for a 454 px cover, 0.02-0.04 as a kept picture. The kept picture is not the same
+picture: 2000-4800 pixels along the edges differ.
+
+## 2026-12-24: one way in, `mild-lyrics.pyw`
+
+`mild-lyrics.pyw` starts the window from `viewer/` itself, answers `--pipe` before any of it is loaded, and prints
+`--help` even with a player hidden in the tray (it opened that one instead). `video_export.py`, the home page, the link
+handler, doctor, the updater and the installers name it or `viewer/`, no longer `lyrics_gui.py`; every release since
+1.0.0 has it. `lyrics_gui.py` stays for the released updaters: TODO.md says when it can go.
+Test: test_updater_archive.py (`OLD_UPDATER=<file>` tries a released one).
+
+## 2026-12-24: sync makers' pictures that did not come (viewer/maker_faces.py)
+
+Bug: a gap beside some names in the credits, with no picture in it.
+
+**Measured** on the lyrics kept here: 180 picture links, 26 of them answered 404, every one Discord's; the other 154
+came. Discord drops a link once its picture is changed, and Spicy Lyrics hands out old ones: lyrics fetched the same
+day carried a dead link beside another song's good one. So asking Spicy again is no cure, and is not done.
+
+- **A dead link** is looked up in the kept lyrics (`other_faces`): the person's id is in the link, and another song may
+  carry a newer one. That finds 8 of the 26. Both folders are read, about 0.2 s of files, on the picture's own thread
+  and only after a 404.
+- **A picture not to be had** gives its room back: "Made by Otto · Uploaded by ...". `faces_lost` holds those links,
+  `face_room` leaves the room out, and `credits_anew` makes the block again with the line being sung still lit.
+- **The network's fault** is not the picture's: tried three times, then again after 20 s, 40 s and so on while the
+  name is up, or at their next song. It was tried once per run, so one bad moment left it blank until a restart.
+- **Asked for as the lyrics come** (`faces_for`, 1 s after), not when first painted, so the block has settled before
+  it scrolls into view.
+- **A page sent in a picture's place** (a wifi's login) is not kept on the disk as the picture.
+- **A name wrapped over two rows** had its room on the second row and was looked for whole: `face_spot` finds it after
+  the name's last words.
+
+A crossfade's next song has its block made again too: `faces_lost` is among what `Joins._fixes` compares, by identity,
+which is why it is a new frozenset at every change. Test: test_maker_faces.py.
+
+## 2026-12-24: the loose files in folders
+
+147 files that lay loose in `mild-lyrics/` and `editor/` went into folders by subject (docs/style.md has the table),
+each under the name it had. The new folders' `__init__.py` are a line of text each, so `from sound import sing` loads
+`sing.py` alone, as `import sing` did.
+
+What depended on where a file was, and is worth knowing before moving one again:
+
+- `sing.py` is also the splitting process, started by its path. `sound/` is then first on its path, so it puts the
+  program's folder there before its first import of ours.
+- `plugin_runner.py` stays where it is: the folder it is in is on every plugin's import path and inside its walls. A
+  plugin's `lib/` module that a folder of ours would hide is refused with its name, as one hidden by a file was.
+- `editor/syllables.py`, `ops`, `vocalmap.py` and `stem` are used by another program (the synchroniser), by path.
+- `editor/collab_ws.py` is used by listen along's voice as well; in `collab_net/` it would load aioquic with it
+  (2 ms against 108).
+- `sys.modules.get("music.local_align")` and the like name the folder now. A name nobody loaded is None there, silently.
+- An update from the zip leaves the old loose files where they were. Nothing imports them: a folder is found first.
+
+## 2026-12-24: quitting took up to 24 s
+
+The window closed at 22:34:10 and the process ended at 22:34:26; the next, 22:34:31 to 22:34:54; one that had been paused for
+minutes ended in 0.3 s. `leave()` called `threading._shutdown()`, which joins every pool's workers: a song's look-up through
+yt-dlp, a Spotify id (20 s), a video's download. A new start ran beside the old process meanwhile, and `_end_tools`, which
+kills the ffmpegs, is an atexit hook and so came after the wait.
+
+`_wait_for_threads` does the joining: pools' workers get `WORKERS_WAIT` (1 s) together, enough for the small files they write
+in place; downloads go to part files. Threads that are not a pool's and not daemons are waited for as before: a take
+being written, a cast device told to stop, Spotify unmuted. follow.log has a `boot quit` row with the seconds and the names
+of the workers left at it. Test: test_quit_time, on a process of its own.
+
+## 2026-12-25: PR #16 checked against the split-up code
+
+All of it is there (`viewer/clock.py` `_resume` and `_watch_landing`, `viewer/tuning.py` `PORT_PAUSE_FREEZES`,
+`viewer/players/spotify_page.py` `_smooth`). It had no test here: test_unpause_windows.py.
+
+## 2026-12-25: names and typed words are not looked up in Offline
+
+Names for the library's songs (`_backfill_batch`) were asked of the Spotify app and Spotify's public page with Offline on
+and before the sources were agreed to; Home starts that by itself when under a quarter of the songs are named. Words typed
+into a search went to Genius in the same way. Both now ask `AskingFirst.may_look()`: agreed, and not in Offline as Home
+has it (or, before Home is made, by the setting and `net_seen`). It is not `Fetcher.asks`, which lets lyrics through in
+Offline on ("Lyrics while offline"): these are not the playing song's lyrics.
+
+Offline during a run stops it before the next name. The songs still unnamed are looked for again afterwards
+(`backfill_ready(False)`). "Fill song names" says why it does nothing. Tests: test_backfill.py.

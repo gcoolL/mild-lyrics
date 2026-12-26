@@ -158,3 +158,8 @@ Docstrings shortened in `editor/stem/vocal.py` on 2026-10-25. The full text of e
 > below count. Correlating the frame with itself instead makes r(tau)
 > shorter as tau grows and the difference function comes out tilted,
 > which reads as a pitch a whole tone off.
+
+## 2026-12-24
+
+`gate`, `track` and `drift` are gone: the training's, with imports of modules that are not
+in this folder. The training has its own copy.

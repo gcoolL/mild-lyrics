@@ -266,7 +266,7 @@ one comes up.
   Bluetooth adds 150–250 ms and every pair of earbuds adds a different amount.
   `AudioManager.getDevices` names the route; the rest is the desktop's own
   table, keyed by device instead of by sink.
-- **The live link.** `editor/link.py` pushes a document from the editor into the
+- **The live link.** `editor/links/link.py` pushes a document from the editor into the
   running player and follows its clock. Ported, it would let the phone's viewer
   follow the desktop editor over the LAN while somebody times a lyric at their
   desk — and it is the one way the two halves of this project could be used
@@ -319,7 +319,7 @@ been run on a device or emulator yet.**
   (`History`), drag-sync automaton (`share`, `Bar.cellAt`, `Sweep`,
   `advanceDrag`), tap timing, action registry with reasons. Goldened: ops.json
   (1108 cases, 0 faults; `dump_goldens.py --only edit`, needs
-  `MILD_DESKTOP=/home/gc/mild-lyrics`), syllabify 3772/3772, toBody/asText 62/62.
+  `MILD_DESKTOP=~/mild-lyrics`), syllabify 3772/3772, toBody/asText 62/62.
   Autotime/vocal-snapping ops deliberately not ported.
 - **Editor UI** (`feature/editor`): edit/tap/drag/text modes, SyncBar with
   haptics and two-finger cancel, SyncPad, waveform (built-in player files
@@ -429,3 +429,19 @@ packaging. Cosmetic: the header volume bar uses the thick Material slider.
 - The token comes from `app/SpotifySession.kt`: open.spotify.com is loaded in a hidden WebView and its own `/api/token` request is made on its behalf, and the token is kept. It works logged out, and everything goes to Spotify hosts only.
 - ISRC searches still go to the Web API (the search box does not take `isrc:`).
 - Removed `SpotifyWebPlayer.kt` (the sp_dc + TOTP token, whose secrets came from GitHub). Rule: Spotify features talk to Spotify hosts only. The Web API (now-playing on other devices, ISRC search) now needs the Client ID login; the in-app page login only makes the hidden web player logged in.
+
+## Mild Connect: a song still loading (2026-12-26)
+- A computer now says its new song at once, while its link is still looked for, with `"ld": 1` in the state (docs/notes/mild-lyrics/connect.md). `Session` ignores it: the phone shows the song right away, but loads its lyrics by name, and again when a Spotify id comes with the link.
+- To match the desktop: while `ld` is set, `Session.playing()` / `ConnectHost.reading` give the song no tid, so the name and cover show and the lyrics load once.
+
+## Mild Connect: the cover of the phone's own files (2026-12-26)
+- `ConnectHost.rowOf` sends a cover only when it is `https://`; a file's is `content://`, so its row and state have none. Playing on a computer, that is solved there (`local_player/shared_files.py` reads cover and quality off the served link).
+- Open: a file that plays on the phone while a computer only shows it. The computer gets no cover and keeps the last song's. It needs both sides: the phone serves the cover (`LanServer.linkFor` knows `image/jpeg`) and says its link in the state, under a key of its own (`art` takes `https://` only, and goes to Discord and listen along); the computer loads it from there.
+
+## Songwriters that are nobody (2026-12-26)
+- Apple's credits carry "UNKNOWN WRITER", "NM UNKNOWN WRITER" and "-" for a writer nobody named. The desktop leaves them out where credits are shown (`sources/contributors.py` `no_writer`: the whole name only; Unknown Brain is an act, "[traditional]" stays). Documents sent over Mild Connect still carry them, so the phone needs the same rule.
+
+## Autoplay: Spotify's radio and songs played lately (2026-12-26)
+Done on the phone the same day: the weight, the rest, the points off, and the uncut credit line asked first. Two things differ there: a
+play is logged after 20 s, not 5, and the "wide" pass runs only when neither fresh songs nor ones played before are left.
+- Open: Spotify's radio at `SPOT_W` has not been seen in a queue on the phone (the emulator has no Spotify login).

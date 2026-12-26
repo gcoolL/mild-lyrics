@@ -3,6 +3,38 @@
 Comments lifted out of `mild-lyrics/renderers.py`. Docstrings stayed in the code, and so did tool directives (`noqa`, `pragma`, the shebang).
 
 
+## 2026-12-24 — An ad-lib lights itself only (flow, snap, amll)
+
+Bug: the lines round an ad-lib got brighter and sharper as it started and lost it again as it ended, with
+no main line moving. A resting line's light, blur and place in Nearby lines come from its distance to the
+nearest line being sung, counted in rows, and ad-libs were rows. The next line was one row from a sung
+ad-lib and two from its lead, so it went 56 → 70 → 56 (of 255) around "Badadang" in Cheap Thrills. Over
+the 132 song files here that was 2,482 changes of a line's distance with no main line starting or ending.
+
+Now `Flow.away` counts main lines (`Flow.places`): an ad-lib has the place of the line it hangs off, and
+one after an interlude that of the interlude. A sung ad-lib is at 0 itself but is not measured from,
+unless nothing else is sung. The lines next to the sung one are level above and below, ad-lib or not, and
+the 2,482 are 0. An ad-lib at rest under the sung line stays at 1, as it was. `resting`, `_warm_next` and
+the cut for Clouds follow the same count. `adlib_leads` moved from Amll to Flow for it. Spicy, Braccato
+and Cards already counted this way. Test: `test_adlib_light.py`.
+
+## 2026-12-24 — Two songs in one column
+
+`lyric_join` puts a crossfade's next song under this one. For renderers: `joined()`, `coming_in()` (its
+lines fade in where they can be seen), `take_lines` (line numbers changed), `split_off` (back to one
+song, everything standing where it stood), `settled()`. `credits_index` finds the block that is due.
+`faded` moved from Amll to Renderer. Amll puts lines added below at their place instead of swinging them
+there from the last one's. Spicy carries its resting lines' pictures over: drawn again they sat another
+part of a pixel off, a shimmer over the whole column. Word shows due credits under an interlude's dots
+too; it never did, with credits on top. Cards gives its credit block a box.
+
+`credits_light` is how bright the credits are: as `resting` lines at their place while the column holds two
+songs and neither gap nor end is reached, eased over `CREDITS_TURN`. A renderer that dims its lines by place
+has to say so in `resting`, or its credits stand out again.
+
+Braccato: new boxes are placed again even where every height is the same (`_box_key`). They were not, and
+the paint failed on `b.tops[0]` when lyrics were rebuilt unchanged in height.
+
 ## 2026-12-13 — settings that did not reach every renderer (Linux, backup `renderers.py.before-1213knobs`)
 
 Audit of the menu's lyric settings against each renderer (full list: the plan
@@ -207,6 +239,9 @@ Docstrings shortened in `mild-lyrics/renderers.py` on 2026-10-25. The full text 
 > A renderer is constructed with the view and keeps it as `self.v` for the life
 > of the window; switching renderers builds a new one.
 
+`stacked` and `line_scale` are gone since 2026-12-26: a renderer tells where it drew each word instead (the
+section of that date below).
+
 ### `blit`
 
 **line 29** — from the docstring, `def blit(p: QPainter, target, pm, src=None) -> None:`
@@ -234,6 +269,8 @@ Docstrings shortened in `mild-lyrics/renderers.py` on 2026-10-25. The full text 
 > the light comes in from the right edge of each word, not the left.
 
 ### `Renderer.line_scale`
+
+Gone since 2026-12-26: a renderer tells where it drew each word instead (the section of that date below).
 
 **line 202** — from the docstring, `def line_scale(self, i: int) -> float:`
 
@@ -1649,6 +1686,8 @@ it is no longer held and fades with the lyrics as before. Backups
 > words, so neither counts -- what is wanted is when the singing stops.
 
 ### `Pinned.stacked`
+
+Gone since 2026-12-26: a renderer tells where it drew each word instead (the section of that date below).
 
 **line 3759** — from the docstring, `def stacked(self) -> bool:`
 
@@ -4512,6 +4551,13 @@ ad-lib only while it is on).
   not a fixed time. With interludes off, or set longer than the gap, the
   ad-lib opens with its lead as before. Across 3505 docs, 55 of 7452 ad-libs
   start more than 2s after their lead's last word.
+  2026-12-24: also from its lead's first word until its own last one
+  (`waiting` in `shut_adlibs`). When the next line took over before the
+  ad-lib was sung, it folded with its lead's turn and came straight back.
+  An interlude marker between the two still leaves it to its own clock, as
+  above. Over 1889 syllable-timed Spicy docs (11412 ad-libs, scroll at the
+  next start, 0.1s ahead): 41 ad-libs in 25 songs folded 0.04-0.74s before
+  they came back to be sung; none do now.
 - **Where its room comes from** (`adlib_lift`, 2026-10-22): an ad-lib open
   below the focal line, but ahead of its lead (its lead is not focal), lifts
   the whole column by `ADLIB_LIFT` (0.65) of the room it takes. They wanted
@@ -4643,3 +4689,93 @@ Spicy has it too (2026-11-07). The curve (`float_of`, FLIP, FLIP_SHRINK, `float_
 ## 2026-12-13: held credits follow vignette_on()
 
 Held pinned credits are kept back for after the vignette whenever the bands are drawn (`v.vignette_on()`), which includes Clear/Framed with Vignette off. Backup: `renderers.py.before-1213prs`.
+
+## 2026-12-24 — reasons moved out of the code
+
+**`blit_faded`.** A copy of the picture under a gradient mask was a new picture every frame of a sweep, and on the
+GPU canvas a new texture (Braccato's glow and fill edge, 2026-12-11). It is drawn instead as the whole picture
+several times, each clipped to a strip at its own opacity. The clips share edges with no antialiasing, so they tile
+with no seam. The copy's mask was taken at its pixels' centres, and the copy was then blended between pixels as it
+was put down at a fraction; so a strip's opacity is the mask at the picture's pixel centres, joined by straight
+lines (a band thinner than a pixel still spreads over one). Strips are a quarter device pixel, at most `FADE_STEPS`;
+each screen column takes the one its centre falls in.
+
+**`_top_of`.** Where the font sets on rows, the baseline sits the same whole number of device pixels down every
+picture of a word. Taking the pixel above `y - above` instead left the baseline on either of two rows inside, and a
+line in a new state (sung) made a second picture of every word the first time a glide carried it across a pixel.
+The glyphs land on the same screen row either way.
+
+**`_row_of`.** Kept by `y`, a gliding line missed every frame: a new picture for each of its letters, each a texture
+upload (Braccato's line changes, 2026-12-10). It is drawn on the row rather than at `y` left to Qt's rounding, which
+works in 64ths of a pixel and differs from this one in the last 1/128 px before a middle: a picture kept by row
+there could have been a row off. The sideways offset is in 64ths too: kept by the float, a word at 13.4 px came back
+as 13.399999999999977 and 13.400000000000091 from two lines and was drawn twice.
+
+**`lifted_word`, `exact` on Windows (2026-12-04).** Carrying the whole fraction in the picture smoothed every popping
+letter over two pixels, so a word read heavier and wider the moment its pop began (the letters leave their rest place
+0.06s ahead). Carrying none stepped a sliding letter a quarter pixel at a time, a shimmer. The glyph takes the
+nearest quarter pixel and the picture the rest, an eighth at most: no visible smear, no steps.
+
+**`WIPE_SPLIT` (2026-12-12).** On the GPU canvas each new picture is a new texture, ~0.28ms apiece, 3-4 a frame
+through a sung word. Split in two kept pictures: new ones 4.3 → 1.6 a frame, but draws 32 → 63 (`blit_faded`'s
+strips), and drawing pictures took the same time (1.56 against 1.60ms a frame). It looks the same either way.
+
+## 2026-12-24 — steps, and work done each frame for nothing
+
+The long paint functions are named steps now, in the same order: `Flow._paint_line_at` (`_paint_resting`,
+`_paint_sung`, `_sung_reads`, `_sung_held`, `_spun_word`, `_sung_roman`), `Flow.all_glow` (`_glow_bands`,
+`_glow_strips`, `_glow_lifted`), `Amll.emph_plan` (`_word_room`, `_letter_shifts`), `Amll.emph_of` (`_letter_times`),
+`Amll.paint` (`_swing`, `_paint_lines`), `Cards.paint` (`_hushes`, `_paint_card`), `Spicy.paint` (`_places`,
+`_move_column`, `_paint_column`). The per-fragment loops were left whole.
+
+No longer done each frame:
+- Cards kept the readings of 64 lines but asks for every line of the song, so past 64 lines the store was emptied
+  and all of them worked out again, every frame. It holds twice the document now, and the card's height with it.
+  Offscreen, 91 Japanese lines: about 8.3 → 3.8ms a frame.
+- amll worked out the emphasis of every held word still to come in the sung line; before `EMP_LEAD` it is nothing.
+- `glow_lifts` ran for lines `all_glow` then did not light.
+- Spicy made a font and its metrics each frame of an interlude, and looked at every line for "near the view" when
+  the answer changed nothing.
+- Spicy's layouts were dropped at 4000: a longer document (text art) laid every line out every frame.
+
+Checked with nine renderers on a stub view and a fake clock, 12 scenarios each (plain, full settings, Japanese,
+trolls, 1.5x and others), old and new frame by frame: 30,240 frames, none differ. Raster only; the GL paths
+(`_glow_frags`, `_gl_scaled`, `_gl_grad`) are moved text, not run.
+
+## 2026-12-26 — the review's marks stand on the words as drawn (word_ink.py)
+
+Bugs: the split strokes and the rules under faulty words showed only in flow, snap and amll; they stayed where a
+word had been after it flew away; and they did not move with a word that lifted, grew, spread or turned.
+
+One cause: `_paint_review_marks` worked out for itself where the words were, from the window's own layout. A
+renderer with a layout of its own had to say so (`stacked`) and got the margin's bar alone, one that scaled its
+lines had to say by how much (`line_scale`), and nothing said a word had lifted, faded or gone.
+
+Now, while the marks are on, the window has a list in `word_ink` for each frame, and every renderer adds each piece
+of a line to it as it draws it: the painter's transform, the two ends, the lift, the size, and how much of it is
+there to see. The marks are drawn from that list and nothing else, so a word that was not drawn has none.
+`stacked` and `line_scale` are gone. With the marks off `word_ink` is None and nothing is kept.
+
+- `seen` is `min(1, light / AT_REST) * left * faded_by`. `light` is how bright the word is, and a line at rest is
+  dim but wholly there, hence `AT_REST`; `left` is what a flight has left of it; `faded_by` is Renderer.faded's,
+  for lines out of focus or folded.
+- A split's stroke stands midway between the end of one piece and the start of the next, each where it was drawn,
+  so it leans when one is higher. It is whole up to a quarter of the line's height between them, and gone at half:
+  with No gravity or in a flight the two are no longer one word to look at.
+- A held word is drawn letter by letter: its ends are those of its outer letters.
+- A row that reads right to left is cut on the other side (`split_before` gives -1).
+- Romanisation under a line is not marked, nor a document with no clock, as before. A plugin's scene line made of
+  several of the song's lines is matched to the first only. With Clouds or No gravity the margin's bar stays at the
+  line's own place.
+
+A renderer that is added has to add its words too: `tests/test_marks_follow.py` in the archive goes through every
+one in RENDER_MODES and holds the marks to the pixels, at rest, held, and in flight.
+
+Cost, marks on, a Japanese song with a split at nearly every kana (about 75 on screen), mean of a frame offscreen
+through the GPU painter: flow 1.8 ms with the marks off, 2.7 with the old ones, 3.4 now; amll 2.6, 3.7, 4.6;
+Braccato 1.6, 1.7 (bars only), 3.2; Spicy 3.1, 3.2 (bars only), 5.4. The strokes are gathered by look and drawn
+with one `drawLines` each, which took a third off the painting. Not done: keeping the strokes of a line at rest from
+frame to frame, about 1 ms more on that song.
+
+Marks off, nine renderers against the code before, frame by frame: no difference but Spicy's, of 1 or 2 levels in
+about 100 pixels, which two runs of the old code have between them as well.

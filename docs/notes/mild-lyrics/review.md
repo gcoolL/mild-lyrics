@@ -2,6 +2,13 @@
 
 Comments lifted out of `mild-lyrics/review.py`. Docstrings stayed in the code, and so did tool directives (`noqa`, `pragma`, the shebang).
 
+## 2026-12-23 — the learned rule judges English
+
+`_rule_for("auto")` is the learned rule for English and Dutch (which has Dutch
+rules there); other languages are still held to hyphenation.
+`_passes` lets any way the learned rule passes through, unless a kept or shared
+entry answers for the word. See docs/notes/editor/splits/split_model.md.
+
 ## Lift — 2026-10-25
 
 Docstrings shortened in `mild-lyrics/review.py` on 2026-10-25. The full text of each is kept here under its function's name; the line numbers are that day's, after the shortening.

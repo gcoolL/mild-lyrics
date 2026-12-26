@@ -27,7 +27,7 @@ new_enough() {
 }
 
 PY=""
-for try in python3 python3.13 python3.12 python3.11 python3.10 python; do
+for try in python3 python3.14 python3.13 python3.12 python3.11 python3.10 python; do
     if command -v "$try" >/dev/null 2>&1 && new_enough "$try"; then
         PY=$(command -v "$try")
         break

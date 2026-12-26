@@ -560,3 +560,16 @@ and a hand timing (doggirl), the stem's own mel goes 0.635 → 0.642. The
 `2026-10-26` finding still holds for the picture: no drawing setting moved the
 picture's own rise at starts, so the new picture is for reading, not a better
 detector.
+
+## 2026-12-24
+
+The first paint of the vocal view and the first tap worked on the GUI thread: for four
+minutes of song the picture took 296 ms, the attack trace 146, the marks and their
+confidence about 100, the hiss 18. `prepare` does all of it on the thread that built the
+map; the strip takes the picture (`take_image`) when it was drawn for the look it wants,
+and draws its own otherwise, so a look changed meanwhile still shows.
+
+Kept maps and pictures are written beside their file and moved in (`_save`): one cut short
+was deleted at the next read, and the song separated again. They are also closed before a
+refusal is raised: Windows will not delete an open file, so a map without its stem or
+pitch failed every time instead of being made again.

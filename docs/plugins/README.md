@@ -127,7 +127,7 @@ asks for more.
 | `audio` | `api.audio_source`: hand over the audio for songs Mild Lyrics streams, from its `network` sites or its folders (API 7). |
 | `audio_effect` | `api.audio_effect`: be a stage of the Stereo Enhancer, changing the sound of what Mild Lyrics' own player plays, once the person adds it on the Sound page (API 8). |
 | `home_servers` | Reach servers on the person's home network, over http or https on any port, but only while they switch on **Home servers** in the plugin's tab (off at first, and changeable any time without a restart). Home means a private address (`192.168.x.x`, `10.x.x.x`, `172.16-31.x.x`, `fd00::/8`, or Tailscale's `100.64.0.0/10`); never this computer's own loopback (`127.0.0.1`, `localhost`), where Mild Lyrics and Spotify listen. A server on this same computer is reached by its network address instead. With it, `audio_source` may hand over `http://` links on the home network too (API 7). |
-| `folders` | Read, or read and write, a folder outside its own: `config:<name>` (the system's config folder, `~/.config` on Linux, `%APPDATA%` on Windows) or `home:<name>`. With `setting`, a text setting the person may fill instead (then `within` is the part below it). Never the home or config folder itself, and never Mild Lyrics' own. |
+| `folders` | Read, or read and write, a folder outside its own: `config:<name>` (the system's config folder, `~/.config` on Linux, `%APPDATA%` on Windows) or `home:<name>`. With `setting`, a text setting the person may fill instead (then `within` is the part below it). Never the home or config folder itself, and never Mild Lyrics' own. The path is a relative one: no `..`, no `\`, no second `:`. |
 
 ## The walls
 
@@ -193,8 +193,8 @@ you work on one.
 | | |
 |---|---|
 | `api.get(key)` / `api[key]` | A setting's value. |
-| `api.set(key, value)` | Change one: saved, and the drawer shows it. |
-| `api.reset()` | Every setting back to its default. |
+| `api.set(key, value)` | Change one: saved, and the drawer shows it. Not one a `folders` permission names as its `setting`: that is the person's to choose. |
+| `api.reset()` | Every setting back to its default, but for those a `folders` permission names. |
 | `api.on_change(fn)` | `fn(key, value)` after any of its settings changes. |
 | `api.on_action(key, fn)` | `fn()` when the action row `key` is pressed. |
 
@@ -549,8 +549,8 @@ already listed. It is turned down if it:
 - is unreadable on purpose (obfuscated, minified, packed).
 
 A submission nobody has acted on is forgotten after 30 days. Nothing about
-the submitter is kept: the Worker counts uploads by a hash of the address,
-for an hour.
+the submitter is kept: the Worker counts uploads by a keyed hash of the
+address, deleted at 00:00 UTC.
 
 ## In the marketplace
 

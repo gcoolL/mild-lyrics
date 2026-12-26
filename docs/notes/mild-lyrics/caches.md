@@ -3,6 +3,16 @@
 Comments lifted out of `mild-lyrics/caches.py`. Docstrings stayed in the code, and so did tool directives (`noqa`, `pragma`, the shebang).
 
 
+## 2026-12-26 — clearing on a thread
+
+Bug: clearing a cache froze the window for 8.9 s (`stalls.log`, in `clear` > `size` > `measure`): the size is walked before
+the delete, tens of thousands of files on a cold disk, and both ran on the window's thread.
+
+`clear_later` does them on a thread and counts the sizes again before it reports, through `Fetcher.caches_cleared`. Until then
+the row shows "…" (`clearing`) and a second press is refused. `sizes` throws away a walk that a clear ended under (`_CLEARED`):
+it would bring the old size back. The editor's Storage dialogue does the same through `Editor.run`, in a lane of its own, and
+opens before its first count, which also held the window. Tests: `test_cache_clear.py`.
+
 ## `entries`
 
 **line 88** — before `dict(key="audio", label="Fetched audio", path=_audio_dir(),`

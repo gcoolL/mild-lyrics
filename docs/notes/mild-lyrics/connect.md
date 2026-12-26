@@ -243,7 +243,7 @@ same day.
 ## 2026-12-08: the phone stopped hearing the laptop
 
 - **Cause: the phone held another key.** Since 2026-12-06 no `connect-lan-up`.
-  A listen on UDP 45261 heard the phone (192.168.1.31, a private MAC) beaconing
+  A listen on UDP 45261 heard the phone (a private MAC) beaconing
   every ~1.5 s with a tag that is not this key's, so every beacon was dropped
   silently and the two sat in different Worker rooms too. The phone had been
   paired again elsewhere (or its data cleared). Fix: pair it again from this
@@ -256,3 +256,111 @@ same day.
   laptop heard the phone and dialled it. `beacon` now also sends to each IPv4
   interface's directed broadcast (`_broadcasts`, via QNetworkInterface; not
   169.254.x), as the phone already did.
+
+## 2026-12-18: a device left on an old key is brought along; another code is said
+
+- **Seen:** the phone and this PC beaconed under two keys (sniffed tags `83e8c880…` and
+  `b81f7ca6…`) and never saw each other, on the LAN or the Worker. One had joined another
+  code while the other was off, and so missed the `key` message that moves a group.
+- **Earlier keys** (`Store.old`, `OLD_KEYS` = 4, newest first, kept in connect.json as codes)
+  are kept by `use_code` and `_move_to`. `new_key` and `forget` clear them: leaving the others
+  behind is what those are for.
+- **Handover** (`_other_beacon`, `_hand_key`): `Lan.other` carries every Mild Connect beacon
+  under a tag that is not ours. A tag of one of our earlier keys is unsealed with it. If the
+  sender is in `known`, a second `Lan` under that old key (`wide=False`: UDP on an ephemeral
+  port, beacons only to that address, so it steals nothing from the main one) links with it,
+  sends `key` with the current key, and closes 1.5 s later (`HAND_KEY_WAIT` 20 s without a
+  link). The stale side only does what it does for any `key`, so older builds follow too. Once
+  per device per `HAND_KEY_AGAIN` (10 min). A device forgotten here is not brought along.
+- **Another code** (`other_codes`): a tag no key of ours makes, from an address not our own, is
+  listed for `OTHER_FOR` (20 s) and the device picker says "A device on this network (addr) uses
+  another code. Pair it again to see it here."
+- The phone (core/connect `Session.otherBeacon`/`handKey`, `Keep.old`) does the same; the
+  protocol is unchanged. Tested both ways against the Kotlin session (OldKeyInteropTest with a
+  real `Connect` on loopback), and desktop to desktop.
+
+### 2026-12-22: a handed file's sound quality goes with it
+
+A file handed to another device over the LAN plays there from a link (`http://…/c/<token>`). That device saw no quality: it tried to open the link with mutagen. Now the sender reads the file's headers (`SQ.read`, at once, not on a thread) and puts `q` in the row. The receiver keeps it on the track, and a device passing the song on sends it again. `SQ.look` and `SQ.read` never treat a link as a file; they read only what the link itself says.
+
+### 2026-12-22: following another device only when wanted
+
+Every state from the playing device re-pinned the window to it, including the paused keep-alive every 25 s. A player picked here by hand was thrown off, even with that device paused. `_show_remote(started)` now pins only:
+- for a song sent or handed there from here (`play_there`, `hand_to`), within `HAND_FOLLOW` (15 s);
+- or for a device that plays while nothing plays here (`clock.status`).
+
+A device the window was moved off by hand (`_left`) comes back only when it starts a song (its first playing state, or a new `k`) with nothing playing here. A pin dropped because the reading was lost (`pin_lost`) doesn't count as a move. Test: test_connect_follow.py. test_connect_offsets links two copies over fixed ports (45371/45372) and fails when Connect tests overlap.
+
+### 2026-12-24: words behind after a click, autoplay's songs, the volume
+
+- **A line clicked here while the phone plays put the words 0.25 s behind, and they stayed there.** `Clock._apply` took the phone's seek for a player's own resume and held 0.25 s (`_bias`). The phone's `pos` has its start-up in it already. Readings now carry `source: "connect"` (as the phone's do since 2026-11-28) and get no hold, like the own player's. Test: test_connect_seek.py. The phone also says a pause or a start at once instead of at the next tick, and sends the place its own screen has (`Station.live`), not the session's copy.
+- **Rows carry `au: 1`** for a song autoplay added (both apps, optional: older builds ignore it). `_play_rows` marks them `_auto_there`, `play_stream` turns that into `_auto`. The first row (the song playing) never is: autoplay here follows it. Without it every handed song counted as chosen by hand, and autoplay never topped up or replaced any.
+- **The Queue page showed this PC's own (or Spotify's) queue while another device played.** `plugin_queue` walked past `LocalOverlay._remote`. It now asks it first; `queue_there()` puts that queue in front of the own player's on the Queue page, the song page and the up-next card. A row clicked sends `jump` with the queue's key (`Connect.jump`).
+- **The volume** reached the phone, but its Fader writes the player's volume four times a second. The phone now sets and reports its media volume (a cast speaker's own while one plays).
+- Tests: test_connect_autoplay.py. It and test_connect_window block port 9222, the session bus and the speakers: with Spotify open the test window followed it, and the test's play/pause would have gone there. In `unshare -rn` (with `ip link set lo up`) the Connect tests can run side by side.
+
+### 2026-12-24: the volume slider went back for a moment; a phone with its screen off told nothing
+
+- **The slider.** A device answers every `cmd` with a state at once. The phone's still carried the volume from before, and the next one came up to about a second later. `Clock.wants_volume` skips volumes for 1 s after setting one, so on a slow moment the old one showed, and a wheel's next notch counted from it. `Connect._vol_there` now keeps the volume set from here for `VOL_HOLD` (3 s), per device. The phone puts the new volume in its answer too. Test: test_connect_volume.py (reports 1.6 s late; 4 of 5 checks fail with `VOL_HOLD = 0`).
+- **The screen off.** The phone's lyrics screen told the session from its frame loop, which stops with the screen: a PC following it kept the old song, place (2 s past the last report) and volume. While a paired device is linked, `Follow`'s loop now tells it (four times a second, once a second while paused, not at all without a song). Test: AwayTest (app androidTest), a real `Session` as the PC.
+
+### 2026-12-24: a copy of the settings was a second "this PC"
+
+- The phone kept switching between the song here and BURN IT DOWN: another session's test runs used a copy of the whole settings folder, `connect.json` included, so two programs sent songs under one id and key. A receiver cannot tell them apart.
+- `Store._own`: `connect.json` now says which computer (`pc`) and which file (`at`) its id belongs to, as short hashes (`whereabouts`). Another file on the same computer: a new id, and off until switched on there (the pairing is kept). Another computer: a new id and its own name, still on. A file without the marks keeps its id and gets them. Protocol unchanged.
+- The phone does the same with Android's id for the app (`ownId`): Android's own backup carries the settings to a new phone. The in-app backups of both apps never held the pairing.
+- Not covered: two programs on the very same settings folder (the app is single-instance; tests use `--no-persist`). Tests should still run under `unshare -rn`.
+- Tests: test_connect_copy.py (`CONNECT_DIR=` for another connect.py), OwnIdTest.
+
+## 2026-12-24: limits on what the network sends
+
+- Any host on the network can open the TCP port. A caller has `HI_WAIT` to send a hello sealed with the
+  key, and at most `STRANGERS` wait at once; before, an open socket was held until the app closed.
+- Beacons under another key are counted, not listed: neither the menu nor follow.log names an address.
+- Numbers from a peer go through `listen_along.number()` when they arrive. JSON can carry NaN and 1e999,
+  and `int()` of either raises inside a Qt slot.
+- Lyrics are unpacked up to `TEXT_MAX`; a few kilobytes of zlib can hold gigabytes.
+- The Worker's link gives up for good when its first try fails (started before the Wi-Fi was up, say).
+  `Cloud` now makes a new one after `AGAIN_MS`.
+- `_lyrics_key` was made of `id(body)`: the next song's lyrics can be made where the last ones were
+  freed, and then were never sent. The body is held and counted instead; the count starts at a random
+  number, so two runs of the app do not share keys.
+
+## 2026-12-25: a skip on the phone skipped Spotify here
+
+- `_command` went through `plugin_control`, which steers whatever the window follows. With the own player
+  paused and Spotify started, the window follows Spotify, while the phone still shows the own player's song:
+  its skip, previous, play and seek went to Spotify. `_command_unseen` gives them to the own player instead,
+  or drops them when it has no song.
+- The phone's own buttons now only reach the player its screen shows (`NowPlaying.shown`), and its own player
+  counts as playing while it loads: a second skip in that moment went to a playing Spotify.
+
+## 2026-12-26: the others changed song only once it sounded
+
+- `_my_state` needs the window's id for the song. While a stream's link is looked for, `LocalPlayer.reading`
+  gives none (one id now and another in a second loads the lyrics twice), so nothing was sent: the other
+  devices stayed on the song before, its place running on, until the new one had its link (about 4 s for a
+  song not looked up ahead). A song looked up ahead, or with a known Spotify id, was said at once.
+- `_before_id` says it under its name instead: title, cover, place 0, paused, the queue moved on, and
+  **`ld: 1`**, taken off once the id is there. No `lk` with it: the window can still be on the song before.
+- A computer that hears `ld` gives its window no id either (`transport_reading`), so it does what the playing
+  one's own window does: the name and cover at once, the lyrics once, under the final id.
+- `ld` is optional. A build that does not know it (every phone build so far) shows the song under its name's
+  id; when a Spotify id comes with the link it may load the lyrics a second time.
+- The phone already says its song by name while it loads (`ConnectHost.observe`).
+- Test: test_connect_loading.py (the old code: 7 ok, 5 failed). Confirmed on real devices the same day.
+
+## 2026-12-26: the cover of a file only the phone has ("cov")
+
+- A song file on the phone has no `art`: its cover is no address anybody else can load. Android 1.0.1 sends
+  `cov` in the state instead, a link on the local network (`http://<phone>/s/<token>.jpg`), only when there is
+  no https `art`. It can come a moment after the song; it is per album cover; the phone makes a new one when it
+  changes network. The token is all it needs, and it works for as long as the app runs with Connect on.
+- `covers.py` fetches it on a thread and keeps it among the local files' covers (`local-art`), so the window has
+  a `file:` address as for a song file here: shown in the window and the media controls, never sent to
+  Discord, listen along or another device, which take https only.
+- Asked for only over the local network (`_via` is "lan"), from a private IPv4 address and a path of that exact
+  form; no redirects, 6 s, 8 MB at most, and only bytes that are a picture. What gives nothing is left for 10 s.
+- One link is asked for once (`_cov_files`), and a picture belongs to its link, so a slow one cannot land on the
+  next song. A new link for the same song leaves the picture up until the new one is there.
+- Test: test_connect_cover.py, the real window with a stand-in phone.

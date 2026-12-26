@@ -507,3 +507,40 @@ Categories looked up live: the three fan films are Film & Animation, Gaming and 
 Fly Away → none now (the chosen Background shows). Believer, Palette (IU) and The Other Side (Memphis May Fire) came out unchanged in a live run. Known limit: a ✓ fan channel filing its film under Music, with none of the `FAN` words in the title, still passes. PICK_V 13→14. New tests/test_mv_fan_videos.py (8, offline, real search rows); the old finder fails it with `GQa-ESnI9ZI`. The older test_music_video / test_mv_* are not in the Linux tree, so they were not run.
 
 Backups: `music_video.py.before-1215fanvideo` and this note's. Not OS-gated: send to Windows. Not yet seen by the user in the real app.
+
+## 2026-12-19: GPU frames on an OpenGL ES context
+
+Under the direct canvas, NVIDIA (615.78, Wayland) gives an OpenGL ES 3.2 context. PyQt's GL 2.0
+functions are desktop-only, so `video_gl._Ctx` failed with "no OpenGL 2.0 functions", went
+`_BROKEN` for the run, and every 1080p frame went back to the numpy converter while the GUI
+thread held the GIL. `_CtypesGl` loads the same ten calls through `getProcAddress` (all in GLES 2;
+GL_LUMINANCE textures included). In headless KWin on the RTX 4060: `gpu` true, 24.0 frames painted
+a second for a 23.98 fps file, GIL waits 1% of the time, process CPU 0.39 of a core (1.14 with the
+converter). Canvas framebuffer checked against ffmpeg's frame at the same second: same picture,
+upright.
+
+`video-rate` follow.log row (who "video"), every 10s of a playing video: `decoded`, `taken` (frames
+accepted), `painted` (distinct frames painted), `paints`, `fps` (the file's), `gpu`, `hz`. A
+slideshow shows up as the stage where the count falls.
+
+## 2026-12-24
+
+- `music_video/choosing.py` `ranked`: The official video among YouTube's results: this song by this artist, not a lyric video, a live cut or a cover, and a length the song fits in (videos add intros, not minutes; with `long_ok`, when its sound can be matched, a short film calling itself one comes last). Only from the artist's own channel (named for them, with the ♪ Official Artist Channel badge, or their verified VEVO), or a verified one that calls it the official video: a fan's upload titled "(Official Video)" is still a fan's upload, and so is a verified animator's "Minecraft Music Video" (FAN). Never a "- Topic" channel (audio), nor an album's track numbered in its title (an upload of the record under a title card). `why` gets (id, reason) for each result turned down.
+- `music_video/show.py` `_frame`: Copy the frame's planes out here, convert them on the worker -- or, when the window draws on the GPU, hand them on as they are (Planes, video_gl: 2026-12-14). toImage() off this thread read a buffer the decoder had moved on from (a crash, 2026-10-22); on it, 2.6ms a frame at 720p. Copying the planes costs ~0.3ms. Without numpy, or for an odd pixel format, it is toImage() here after all, at most 15 times a second.
+- `music_video/show.py` `layers`: What the wall shows, bottom first, as [(image, opacity)]. Across a cut the picture before it is held until the new one has landed. Then, by `effect`: flash, dip, zoom or glitch (fx()) cover the change; fade cross-fades it, and fades the picture in and out; cut just changes.
+- `music_video/store.py` `Store`: The current song's video and the next one's on disk, fetched at a capped speed. A job (vid, pieces) fetches only the segments the song uses and builds a song-clock file; a bare vid (no ffmpeg) downloads the whole video. `ready(key)` once one is done: plan_key(), or the vid. The current song's parts come in the song's order from where it is, and `head(key)` says a file of its next stretch is up while the rest is fetched (notes 2026-10-28).
+- `music_video/store.py` `_quiet`: Low priority and no console window, for ffmpeg. On Linux nice 19 alone was not enough (2026-12-13, i7-1255U): a build's dozens of threads pulled every core's clock down, and the GUI thread's Python ran 1.75-2.5x slower while it ran. Now SCHED_IDLE, on the E-cores only.
+- `common.PICK_V`, what each version got wrong: v1 took fan lyric videos, v2 a still cover with audio under it: Take Me To The Beach; v3 kept a failed check as "no video" for a week: The Search; v5 took a channel only named like the artist: "NFRealMuic" for Mansion; v6 passed over collab uploads, label and artist: Heathens; v7 a visualiser, one picture with a pulse over it: One Night Only; v8 a longer title holding the song's words: LOST IN THE ECHO for Lost; v9 an album's track uploaded under a title card: "Minecraft Volume Alpha - 11 - Mice on Venus"; v10 passed over a verified channel without the ♪ badge: femtanyl; v11 a still cover whose third preview was mid-fade: Solar Eclipses; v12 a slideshow of a few stills, each preview a new one: NI4NI; v13 a verified animation channel's Minecraft "Music Video": Fly Away.
+
+## 2026-12-25: from PR #17 (TheX24)
+
+The PR fixes the same fault as 2026-12-19, OpenGL ES under the direct canvas, by asking for every GL call by name on every
+platform. Kept as it was here: by name on ES only (`drawing/gl_calls.py`), so Windows and macOS are not changed. Taken
+from the PR, all in `video_gl.py`:
+
+- a plane shorter than its texture is refused, as GL reads off a bare pointer on ES and would go past its end;
+- GL's unpack alignment goes back to 4 after a failed upload too;
+- the first failure is a `gl-broken` row (who "video") in follow.log. It was silent, and the rest of the run was on the CPU.
+
+Test: test_video_gl.py. Its pictures need a GL context (`QT_QPA_PLATFORM=wayland`, no window opens); in the sealed run
+only the last three checks are made.

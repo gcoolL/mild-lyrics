@@ -3,6 +3,9 @@
 *.png binary
 *.wav binary
 *.flac binary
+*.so binary
+*.dylib binary
+*.dll binary
 
 # batch files need CRLF on Windows; the tree is eol=lf otherwise
 *.cmd text eol=crlf

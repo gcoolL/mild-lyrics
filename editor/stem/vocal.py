@@ -1,9 +1,10 @@
 """What the audio itself says about where the singing is: activity from frame
 energy of the separated vocal, onsets from spectral flux, notes from pitch,
-all on the 20 ms grid (audio.FRAME)."""
+all on the 20 ms grid (audio.FRAME). numpy alone: torch is for separating."""
+
 from __future__ import annotations
 
-import torch
+import numpy as np
 
 from . import audio
 
@@ -14,38 +15,46 @@ FLOOR = -38.0
 SOFT = 8.0            # dB over which "silent" fades into "singing"
 
 
-def _to_frames(fine: torch.Tensor, frames: int | None = None) -> torch.Tensor:
+def _to_frames(fine, frames: int | None = None):
     """A 10 ms series reduced to the 20 ms grid, by pairs."""
+    fine = np.asarray(fine, dtype=np.float32)
     n = fine.shape[0] - (fine.shape[0] % audio.STRIDE)
-    out = fine[:n].reshape(-1, audio.STRIDE).mean(dim=1)
+    out = fine[:n].reshape(-1, audio.STRIDE).mean(axis=1, dtype=np.float32)
+
     if frames is None:
         return out
+
     if out.shape[0] < frames:                      # pad with the last value
-        tail = out[-1:].expand(frames - out.shape[0]) if out.numel() else \
-            torch.zeros(frames - out.shape[0])
-        return torch.cat([out, tail])
+        tail = (np.repeat(out[-1:], frames - out.shape[0]) if out.size
+                else np.zeros(frames - out.shape[0], dtype=np.float32))
+
+        return np.concatenate([out, tail])
+
     return out[:frames]
 
 
-def activity(wave, frames: int | None = None) -> torch.Tensor:
+def activity(wave, frames: int | None = None):
     """Per frame, 0 where nothing is being sung and 1 where something is.
 
     Relative to the song's own loudest frame, not an absolute level, because
     two copies of the same song can differ by 10 dB of mastering and neither
     is wrong.
     """
-    db = torch.as_tensor(audio.loudness(wave)).float()
-    if not db.numel():
-        return torch.zeros(frames or 0)
-    quiet = db.max() + FLOOR
+    db = np.asarray(audio.loudness(wave), dtype=np.float32)
+
+    if not db.size:
+        return np.zeros(frames or 0, dtype=np.float32)
+
+    quiet = db.max() + np.float32(FLOOR)
     # A soft edge, not a threshold: a hard gate would put a cliff in the
     # emissions at a frame chosen by a hair of level, and the path would take
     # the cliff seriously.
-    return _to_frames(((db - quiet) / SOFT).sigmoid(), frames)
+    x = (db - quiet) / np.float32(SOFT)
+
+    return _to_frames(1.0 / (1.0 + np.exp(-x)), frames)
 
 
-def onsets(wave, frames: int | None = None, device: str = "cpu",
-           mel: torch.Tensor | None = None) -> torch.Tensor:
+def onsets(wave, frames: int | None = None, device: str = "cpu", mel=None):
     """Per frame, how much the spectrum jumped -- 0..1, peaks at attacks.
 
     `mel` is `audio.mel(wave)` if the caller has it already, which it usually
@@ -53,73 +62,24 @@ def onsets(wave, frames: int | None = None, device: str = "cpu",
     """
     if mel is None:
         mel = audio.mel(wave, device)
-    mel = mel.float().cpu()                              # (fine frames, 80)
+
+    mel = np.asarray(mel, dtype=np.float32)              # (fine frames, 80)
+
     if mel.shape[0] < 2:
-        return torch.zeros(frames or 0)
+        return np.zeros(frames or 0, dtype=np.float32)
+
     # Half-wave rectified: an attack is energy ARRIVING. Energy leaving is the
     # end of a note and belongs to the boundary head's other channel.
-    flux = (mel[1:] - mel[:-1]).clamp_min(0).sum(dim=1)
-    flux = torch.cat([flux[:1], flux])
-    top = torch.quantile(flux, 0.99).clamp_min(1e-6)
-    return _to_frames((flux / top).clamp(0, 1), frames)
+    flux = np.maximum(mel[1:] - mel[:-1], 0).sum(axis=1, dtype=np.float32)
+    flux = np.concatenate([flux[:1], flux])
+    top = max(float(np.quantile(flux, 0.99)), 1e-6)
+
+    return _to_frames(np.clip(flux / np.float32(top), 0, 1), frames)
 
 
-def gate(logp, present, weight: float = 1.0, blank: int | None = None):
-    """The emissions with silence made expensive to spell through: a blank
-    bonus of `weight` nats where `present` is 0; letters are never
-    penalised."""
-    from . import text
-    if weight <= 0 or present is None:
-        return logp
-    blank = text.BLANK if blank is None else blank
-    present = present.to(logp.device)[:logp.shape[0]]
-    if present.shape[0] < logp.shape[0]:
-        present = torch.cat(
-            [present, present[-1:].expand(logp.shape[0] - present.shape[0])])
-    out = logp.clone()
-    out[:, blank] = out[:, blank] + weight * (1.0 - present)
-    return out
-
-
-# ------------------------------------------------------- pitch, for training
-# A head predicting F0 beside the letters pushes note-onset structure into the
-# encoder (arXiv 2202.01646); it is dropped at inference.
-LOW, HIGH = 65.0, 1000.0      # Hz: below a bass voice, above a whistle register
-
-
-def track(wave, frames: int | None = None):
-    """(frames, 2): log pitch height and how much it just changed (a note-onset
-    signal), for training; not voicing."""
-    import torchaudio.functional as AF
-    w = torch.as_tensor(wave).float()
-    if w.dim() == 1:
-        w = w.unsqueeze(0)
-    try:
-        f0 = AF.detect_pitch_frequency(w, audio.RATE, frame_time=audio.FRAME,
-                                       freq_low=int(LOW),
-                                       freq_high=int(HIGH))[0]
-    except Exception:
-        # A clip too short for the estimator's window is not a training error.
-        return torch.zeros((frames or 0), 2)
-    lo, hi = torch.log(torch.tensor(LOW)), torch.log(torch.tensor(HIGH))
-    height = ((torch.log(f0.clamp_min(LOW)) - lo) / (hi - lo)).clamp(0, 1)
-    change = (height[1:] - height[:-1]).abs()
-    # Octave errors are the estimator's characteristic failure and they look
-    # like enormous note changes; clipped so they cannot dominate the loss.
-    change = torch.cat([change[:1], change]).clamp(0, 0.2) * 5.0
-    out = torch.stack([height, change], dim=-1)
-    if frames is None:
-        return out
-    if out.shape[0] < frames:
-        return torch.cat([out, torch.zeros(frames - out.shape[0], 2)])
-    return out[:frames]
-
-
-# ------------------------------------------------- a song's own standing bias
 # ---------------------------------------------------------------- the notes
-# Each song's bias is measured on itself: the gap between placed words and the
-# attacks they sit on. A chopped vocal has no attacks but steps in pitch, so
-# note onsets (YIN in torch, via FFT autocorrelation) mark it.
+# A chopped vocal has no attacks but steps in pitch, so note onsets (YIN, via
+# FFT autocorrelation) mark it.
 PITCH_MIN = 70.0      # Hz. Below a bass voice; a bass line is not in the stem.
 PITCH_MAX = 1200.0    # and above a whistle register or a pitched-up chop
 PITCH_WIN = 1024      # 64 ms: two periods of the lowest pitch, and no more
@@ -147,80 +107,91 @@ DIP_REACH = 24
 PITCH_ROWS = 1024
 
 
-def pitch(wave, hop: int = audio.HOP) -> torch.Tensor:
+def pitch(wave, hop: int = audio.HOP):
     """f0 per 10 ms frame in Hz by YIN (the first lag under PITCH_APERIODIC),
     NaN where the frame is not periodic."""
-    wave = torch.as_tensor(wave).float()
-    if wave.dim() > 1:
-        wave = wave.mean(dim=0)
+    wave = np.asarray(wave, dtype=np.float32)
+
+    if wave.ndim > 1:
+        wave = wave.mean(axis=0)
+
     win = PITCH_WIN
+
     if wave.shape[0] < win + hop:
-        return torch.full((max(1, wave.shape[0] // hop),), float("nan"))
-    frames = wave.unfold(0, win, hop)                     # (n, win), a view
+        return np.full((max(1, wave.shape[0] // hop),), np.nan, dtype=np.float32)
+
+    frames = np.lib.stride_tricks.sliding_window_view(wave, win)[::hop]   # a view
     half = win // 2
     lo = max(2, int(audio.RATE / PITCH_MAX))
     hi = min(half - 1, int(audio.RATE / PITCH_MIN))
+
     if hi <= lo:
-        return torch.full((frames.shape[0],), float("nan"))
-    return torch.cat([_yin(frames[a:a + PITCH_ROWS], half, lo, hi)
-                      for a in range(0, frames.shape[0], PITCH_ROWS)])
+        return np.full((frames.shape[0],), np.nan, dtype=np.float32)
+
+    return np.concatenate([_yin(frames[a:a + PITCH_ROWS], half, lo, hi)
+                           for a in range(0, frames.shape[0], PITCH_ROWS)])
 
 
-def _yin(frames: torch.Tensor, half: int, lo: int, hi: int) -> torch.Tensor:
+def _yin(frames, half: int, lo: int, hi: int):
     """`pitch` for some of the frames -- see there."""
+    f32 = np.float32
     win = frames.shape[1]
-    frames = frames - frames.mean(dim=1, keepdim=True)
+    frames = (frames - frames.mean(axis=1, keepdims=True, dtype=f32)).astype(f32)
     # r(tau) for every lag through the FFT, correlating the analysis window
     # with the whole frame so the energy terms match.
     size = 1 << (2 * win - 1).bit_length()
-    full = torch.fft.rfft(frames, size)
-    head = torch.fft.rfft(frames[:, :half], size)
-    acf = torch.fft.irfft(full * head.conj(), size)[:, :half + 1]
+    full = np.fft.rfft(frames, size, axis=1)
+    head = np.fft.rfft(frames[:, :half], size, axis=1)
+    acf = np.fft.irfft(full * head.conj(), size, axis=1)[:, :half + 1].astype(f32)
+
     del full, head
+
     # the energy of the window and of the same window shifted by tau
-    sq = (frames ** 2)
-    cum = torch.cat([torch.zeros(frames.shape[0], 1), sq.cumsum(dim=1)], dim=1)
+    sq = frames ** 2
+    cum = np.concatenate([np.zeros((frames.shape[0], 1), f32),
+                          np.cumsum(sq, axis=1, dtype=f32)], axis=1)
     first = cum[:, half:half + 1] - cum[:, :1]            # x[0:half]
-    taus = torch.arange(half + 1)
+    taus = np.arange(half + 1)
     shifted = cum[:, taus + half] - cum[:, taus]          # x[tau:tau+half]
-    diff = (first + shifted - 2 * acf).clamp_min(0.0)
+    diff = np.maximum(first + shifted - 2 * acf, f32(0.0))
     # cumulative mean normalisation: d(tau) against the mean of d(1..tau)
-    run = diff[:, 1:].cumsum(dim=1)
-    means = run / torch.arange(1, half + 1).float()
-    cmnd = torch.ones_like(diff)
-    cmnd[:, 1:] = diff[:, 1:] / means.clamp_min(1e-12)
+    run = np.cumsum(diff[:, 1:], axis=1, dtype=f32)
+    means = run / np.arange(1, half + 1, dtype=f32)
+    cmnd = np.ones_like(diff)
+    cmnd[:, 1:] = diff[:, 1:] / np.maximum(means, f32(1e-12))
     band = cmnd[:, lo:hi + 1]
     under = band < PITCH_APERIODIC
     # The FIRST lag under the threshold, not the best one: the best is as
     # likely to be an octave down, where the signal also repeats.
-    idx = torch.where(under.any(dim=1), under.float().argmax(dim=1),
-                      band.argmin(dim=1))
+    idx = np.where(under.any(axis=1), under.argmax(axis=1), band.argmin(axis=1))
     # ...then down to the bottom of that dip. The threshold is crossed on the
     # way INTO the dip, a few samples before the period itself, and stopping
     # at the crossing reads every pitch about 5% sharp -- 98 Hz as 103.
-    reach = torch.arange(DIP_REACH)
-    walk = (idx[:, None] + reach).clamp(max=band.shape[1] - 1)
-    vals = band.gather(1, walk)
-    rising = torch.zeros_like(vals, dtype=torch.bool)
+    walk = np.minimum(idx[:, None] + np.arange(DIP_REACH), band.shape[1] - 1)
+    vals = np.take_along_axis(band, walk, axis=1)
+    rising = np.zeros(vals.shape, dtype=bool)
     rising[:, 1:] = vals[:, 1:] > vals[:, :-1]
-    after = torch.cummax(rising.int(), dim=1).values.bool()
-    vals = torch.where(after, torch.full_like(vals, float("inf")), vals)
-    idx = walk.gather(1, vals.argmin(dim=1, keepdim=True)).squeeze(1)
-    best = band.gather(1, idx[:, None]).squeeze(1)
-    lag = (idx + lo).float()
+    after = np.maximum.accumulate(rising, axis=1)
+    vals = np.where(after, np.inf, vals)
+    idx = np.take_along_axis(walk, vals.argmin(axis=1)[:, None], axis=1)[:, 0]
+    best = band[np.arange(band.shape[0]), idx]
+    lag = (idx + lo).astype(f32)
     # parabolic interpolation around the dip, for a period between samples
-    rows = torch.arange(frames.shape[0])
-    li = (idx + lo).clamp(1, half - 1)
+    rows = np.arange(frames.shape[0])
+    li = np.clip(idx + lo, 1, half - 1)
     y0 = cmnd[rows, li - 1]
     y1 = cmnd[rows, li]
     y2 = cmnd[rows, li + 1]
-    denom = (y0 - 2 * y1 + y2)
-    shift = torch.where(denom.abs() > 1e-12, 0.5 * (y0 - y2) / denom,
-                        torch.zeros_like(denom))
-    lag = lag + shift.clamp(-1.0, 1.0)
-    f0 = audio.RATE / lag.clamp_min(1e-6)
+    denom = y0 - 2 * y1 + y2
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        shift = np.where(np.abs(denom) > 1e-12, f32(0.5) * (y0 - y2) / denom, f32(0.0))
+
+    lag = lag + np.clip(shift, -1.0, 1.0).astype(f32)
+    f0 = (f32(audio.RATE) / np.maximum(lag, f32(1e-6))).astype(f32)
     ok = (best < PITCH_APERIODIC) & (f0 >= PITCH_MIN) & (f0 <= PITCH_MAX)
-    return torch.where(ok, f0, torch.full_like(f0, float("nan")))
+
+    return np.where(ok, f0, f32(np.nan)).astype(f32)
 
 
 # Two note onsets closer together than this are the same one: a chop spliced
@@ -235,28 +206,34 @@ def notes(f0, floor: float = NOTE_STEP, window: int = NOTE_WINDOW,
           least: float = NOTE_LEAST) -> list[float]:
     """The times a new note starts, in seconds: a pitch step over `floor` cents
     (medians either side) or voicing resuming after a gap."""
-    f0 = torch.as_tensor(f0).float()
+    f0 = np.asarray(f0, dtype=np.float32)
     n = int(f0.shape[0])
+
     if n < window * 2 + 2:
         return []
-    good = torch.isfinite(f0)
+
+    good = np.isfinite(f0)
+
     if int(good.sum()) < window:
         return []
-    cents = 1200.0 * torch.log2(f0.clamp_min(1e-6) / 55.0)
+
+    with np.errstate(invalid="ignore"):
+        cents = np.float32(1200.0) * np.log2(np.maximum(f0, np.float32(1e-6))
+                                             / np.float32(55.0))
+
     # The last known pitch is carried across an unvoiced gap rather than the
     # gap being left as a hole: a hole reads as a step at both of its edges,
     # so every breath would have arrived as two notes.
-    held = torch.where(good, cents, torch.zeros_like(cents))
-    keep = torch.where(good, torch.arange(n), torch.zeros(n, dtype=torch.long))
-    keep = torch.cummax(keep, dim=0).values
+    held = np.where(good, cents, np.float32(0.0)).astype(np.float32)
+    keep = np.maximum.accumulate(np.where(good, np.arange(n), 0))
     filled = held[keep]
-    before = torch.nn.functional.pad(filled[None, None], (window, 0),
-                                     mode="replicate")[0, 0]
-    after = torch.nn.functional.pad(filled[None, None], (0, window),
-                                    mode="replicate")[0, 0]
-    left = before.unfold(0, window, 1)[:n].median(dim=1).values
-    right = after.unfold(0, window, 1)[:n].median(dim=1).values
-    step = torch.where(good, (right - left).abs(), torch.zeros(n)).tolist()
+    before = np.pad(filled, (window, 0), mode="edge")
+    after = np.pad(filled, (0, window), mode="edge")
+    # torch's median: the lower of the two middles for an even window
+    mid = (window - 1) // 2
+    left = np.sort(np.lib.stride_tricks.sliding_window_view(before, window)[:n], axis=1)[:, mid]
+    right = np.sort(np.lib.stride_tricks.sliding_window_view(after, window)[:n], axis=1)[:, mid]
+    step = np.where(good, np.abs(right - left), np.float32(0.0)).tolist()
     voiced = good.tolist()
     # A step measured between two medians does not peak on one frame: it is
     # flat for about `window` frames either side of the join, because that is
@@ -265,31 +242,41 @@ def notes(f0, floor: float = NOTE_STEP, window: int = NOTE_WINDOW,
     # window early -- so the run is found and its middle is the onset.
     half = max(1, window // 2)
     peaks: list[int] = []
+
     for i in range(1, n - 1):
         if step[i] < floor:
             continue
+
         lo, hi = max(0, i - half), min(n, i + half + 1)
+
         if step[i] >= max(step[lo:hi]):
             peaks.append(i)
+
     out: list[float] = []
     run: list[int] = []
+
     for i in peaks + [10 ** 9]:
         if run and i - run[-1] > window:
             out.append(sum(run) / len(run) * hop_secs)
+
             run = []
+
         if i < 10 ** 9:
             run.append(i)
+
     for i in range(1, n):
         if voiced[i] and not voiced[i - 1]:
             out.append(i * hop_secs)
+
     kept: list[float] = []
+
     for t in sorted(set(round(t, 3) for t in out)):
         if not kept or t - kept[-1] >= least:
             kept.append(t)
+
     return kept
 
 
-NEAR = 0.30           # seconds: how far from a word start to look for its attack
 PEAK = 0.25           # how strong a flux peak must be to count as an attack
 
 
@@ -297,34 +284,16 @@ def attacks(onset, floor: float = PEAK) -> list[float]:
     """The times of the sung attacks in an onset track, in seconds."""
     if onset is None or not len(onset):
         return []
+
     out = []
+
     for i in range(len(onset)):
         if onset[i] < floor:
             continue
+
         lo, hi = max(0, i - 2), min(len(onset), i + 3)
+
         if onset[i] >= float(onset[lo:hi].max()):
             out.append(i * audio.FRAME)
+
     return out
-
-
-def drift(starts, onset, near: float = NEAR) -> dict:
-    """How far this song's word starts sit from the attacks they land on.
-
-    Returns offset.summarise's verdict: a median lag, the spread around it, how
-    many words voted, and whether that is tight enough to act on. Positive
-    means the words sit AFTER the attacks -- the file runs late.
-    """
-    import bisect
-    from . import offset
-    beats = attacks(onset)
-    if not beats or not starts:
-        return {"lag": 0.0, "spread": 0.0, "pairs": 0, "trusted": False,
-                "why": "nothing to measure against"}
-    gaps = []
-    for at in starts:
-        k = bisect.bisect_left(beats, at)
-        for cand in (k - 1, k):
-            if 0 <= cand < len(beats) and abs(at - beats[cand]) <= near:
-                gaps.append(at - beats[cand])
-                break
-    return offset.summarise(gaps)

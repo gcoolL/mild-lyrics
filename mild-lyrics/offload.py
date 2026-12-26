@@ -1,5 +1,6 @@
 """GIL-holding provider work run unchanged in a worker process, so the drawing
 thread keeps going. Optional: without a pool it runs here."""
+
 from __future__ import annotations
 
 import os
@@ -18,11 +19,11 @@ _why = "switched off" if _off else ""
 # Memory use "minimal": no worker waits between jobs. A small fresh
 # interpreter (the zygote) forks one child per job, which imports what the
 # job needs, answers and exits. Fresh rather than forked from here, so it
-# holds nothing of ours. Linux only. See docs/notes/mild-lyrics/memory_mode.md.
+# holds nothing of ours. Linux only. See docs/notes/mild-lyrics/system/memory_mode.md.
 ZYGOTE = False
 _zyg = None                     # (Popen, control socket)
 _zlock = threading.Lock()
-_HERE = {"__main__", "__mp_main__", "lyrics_gui"}   # jobs that would import Qt
+_HERE = {"__main__", "__mp_main__"}     # jobs no other process can import
 
 _ZYGOTE_CODE = r"""
 import os, signal, socket, sys
@@ -72,27 +73,37 @@ def start_zygote() -> bool:
     global _zyg
     if not sys.platform.startswith("linux"):
         return False
+
     with _zlock:
         if _zyg is not None and _zyg[0].poll() is None:
             return True
+
         try:
             import socket
             import subprocess
+
             mine, theirs = socket.socketpair()
+
             try:                        # "mild-worker" in ps / system monitors (procname.py)
                 import procname
+
                 exe = procname.exe("worker")
             except Exception:                            # noqa: BLE001
                 exe = sys.executable
+
             proc = subprocess.Popen(
                 [exe, "-I", "-c", _ZYGOTE_CODE,
                  os.pathsep.join(p for p in sys.path if p), str(theirs.fileno())],
                 pass_fds=[theirs.fileno()], stdin=subprocess.DEVNULL)
+
             theirs.close()
+
             _zyg = (proc, mine)
+
             return True
         except Exception:                                # noqa: BLE001
             _zyg = None
+
             return False
 
 
@@ -100,6 +111,7 @@ def stop_zygote() -> None:
     global _zyg
     with _zlock:
         z, _zyg = _zyg, None
+
     if z is not None:
         try:
             z[1].close()
@@ -117,27 +129,37 @@ def _zygote_call(fn, args, wait: float):
     import pickle
     import socket
     import struct
+
     with _zlock:
         if _zyg is None or _zyg[0].poll() is not None:
             raise RuntimeError("no zygote")
+
         a, b = socket.socketpair()
+
         try:
             socket.send_fds(_zyg[1], [b"j"], [b.fileno()])
         finally:
             b.close()
+
     with a:
         data = pickle.dumps((fn, args), pickle.HIGHEST_PROTOCOL)
+
         a.sendall(struct.pack("!Q", len(data)) + data)
         a.settimeout(wait)
 
         def get(n: int) -> bytes:
             got = b""
+
             while len(got) < n:
                 more = a.recv(n - len(got))
+
                 if not more:
                     raise EOFError("job ended without an answer")
+
                 got += more
+
             return got
+
         return pickle.loads(get(struct.unpack("!Q", get(8))[0]))
 
 
@@ -154,10 +176,14 @@ def use_zygote(on: bool) -> None:
     """Switch to (or from) jobs in the zygote, live. Off again, jobs run
     here until the next launch: a pool cannot be forked once threads run."""
     global ZYGOTE, _off, _why
+
     ZYGOTE = bool(on) and sys.platform.startswith("linux")
+
     if ZYGOTE:
         shutdown()
+
         _off, _why = False, ""
+
         if not start_zygote():
             ZYGOTE = False
             _off, _why = True, "zygote did not start"
@@ -167,16 +193,18 @@ def use_zygote(on: bool) -> None:
 
 def _context():
     """How a worker is started: fork where there is one (no re-import of
-    lyrics_gui), spawn on Windows; hence warm() before any threads."""
+    the window), spawn on Windows; hence warm() before any threads."""
     import multiprocessing as mp
 
     names = ("fork", "forkserver", "spawn") if sys.platform != "win32" \
         else ("spawn",)
+
     for name in names:
         try:
             return mp.get_context(name)
         except Exception:                                # noqa: BLE001
             continue
+
     return None
 
 
@@ -185,21 +213,26 @@ def _build():
     global _pool, _off, _why
     if _off or _pool is not None:
         return _pool
+
     try:
         from concurrent.futures import ProcessPoolExecutor
 
         ctx = _context()
+
         if sys.platform == "win32" and ctx is not None:
             try:                        # each worker named for Task Manager (procname.py)
                 import procname
+
                 ctx.set_executable(procname.exe("worker"))
             except Exception:                            # noqa: BLE001
                 pass
+
         _pool = ProcessPoolExecutor(max_workers=WORKERS, mp_context=ctx,
                                     initializer=_leave_with_parent)
     except Exception as e:                               # noqa: BLE001
         _off, _why = True, f"{e.__class__.__name__}: {e}"
         _pool = None
+
     return _pool
 
 
@@ -209,14 +242,17 @@ def warm() -> None:
     if ZYGOTE and not _off:
         use_zygote(True)
         return
+
     with _lock:
         pool = _build()
+
     if pool is None:
         return
+
     try:
         pool.submit(_ping).result(FIRST_WAIT)
     except Exception as e:                               # noqa: BLE001
-        _retire(f"{e.__class__.__name__}: {e}")
+        _retire(pool, f"{e.__class__.__name__}: {e}")
 
 
 def _leave_with_parent() -> None:
@@ -230,10 +266,13 @@ def _leave_with_parent() -> None:
     if sys.platform.startswith("linux"):
         try:                            # forked, so never ran a named interpreter (procname.title)
             import procname
+
             procname.title("worker")
         except Exception:                                # noqa: BLE001
             pass
+
     parent = mp.parent_process()
+
     if parent is None:
         return
 
@@ -257,12 +296,15 @@ def call(fn, *args):
     """
     if _off:
         return fn(*args)
+
     if ZYGOTE:
         if getattr(fn, "__module__", "") in _HERE:
             return fn(*args)
+
         global _running
         with _zlock:
             _running += 1
+
         try:
             kind, out = _zygote_call(fn, args, WAIT)
         except Exception:                                # noqa: BLE001
@@ -271,32 +313,38 @@ def call(fn, *args):
         finally:
             with _zlock:
                 _running -= 1
+
         return out if kind == "ok" else fn(*args)   # a raise, raised here
+
     with _lock:
         pool = _pool                      # only warm() builds one
         first = pool is not None and not getattr(pool, "_mild_used", False)
+
     if pool is None:
         return fn(*args)
+
     try:
         out = pool.submit(fn, *args).result(FIRST_WAIT if first else WAIT)
     except Exception as e:                               # noqa: BLE001
-        _retire(f"{e.__class__.__name__}: {e}")
+        _retire(pool, f"{e.__class__.__name__}: {e}")
         return fn(*args)
+
     pool._mild_used = True
+
     return out
 
 
-def _retire(why: str) -> None:
-    """Stop using a pool that has let us down, and go back to doing it here."""
-    global _pool, _off, _why
+def _retire(bad, why: str) -> None:
+    """Stop using a pool that has let us down, and go back to doing it here. Not where `bad` is no
+    longer the pool: shutdown() cancels what waits in it, and use_zygote() has taken over by then."""
+    global _off, _why
     with _lock:
+        if _pool is not bad:
+            return
+
         _off, _why = True, why
-        pool, _pool = _pool, None
-    if pool is not None:
-        try:
-            pool.shutdown(wait=False, cancel_futures=True)
-        except Exception:                                # noqa: BLE001
-            pass
+
+    shutdown()
 
 
 def state() -> dict:
@@ -304,6 +352,7 @@ def state() -> dict:
     if ZYGOTE:
         return {"on": not _off, "built": _zyg is not None, "why": _why,
                 "workers": "on demand"}
+
     return {"on": not _off, "built": _pool is not None, "why": _why,
             "workers": WORKERS}
 
@@ -312,6 +361,7 @@ def shutdown() -> None:
     global _pool
     with _lock:
         pool, _pool = _pool, None
+
     if pool is not None:
         try:
             pool.shutdown(wait=False, cancel_futures=True)

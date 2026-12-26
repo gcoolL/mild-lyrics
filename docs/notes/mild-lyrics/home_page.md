@@ -5,6 +5,16 @@
 history), `local_player.py` (files played here), `home_icons.py` (Lucide).
 Built from the "Mild Lyrics Home Redesign" design, v4.
 
+## 2026-12-23 — deleting a playlist made here
+
+Case: a playlist made in Mild Lyrics could only be deleted on its own page, after Edit. The right-click menu had Delete for smart playlists alone.
+
+`Home.delete_playlist` is now the one way: "Delete this playlist" in the right-click menu (sidebar, Playlists page, tiles) and Delete on its page, with Undo putting it back in its place. `leave_playlist` (smart ones too) goes to Playlists when the deleted one is open and takes it out of Back's history, where it opened as "This playlist opens when Spotify is connected".
+
+On the page, Delete is its icon alone where the word does not fit, and gives way to the All / On this computer filter: at 1100 to 1440 wide it is under Edit and in the menu only. Playlists of Spotify's have no Delete here.
+
+Tests: test_delete_playlist.py.
+
 ## 2026-12-09 — videos watched in a browser are not songs
 
 Case: On Repeat played "When Stupid Cops Arrest An FBI Agent" (Caught on Tape, 41 min) in Mild Lyrics' player after a STARSET song. It had been watched four times on YouTube in Firefox. Since YouTube subtitles stand in for lyrics (`yt_subs`), such videos are followed and were logged as plays, with kind "w". So they counted like songs: On Repeat (two of its 50), Recently played, top artists, the mixes and the heard sets.
@@ -1822,3 +1832,519 @@ artist page's per-song plays, and the home page's "N plays" reasons. The
 guest sets must be equal, not just overlap, so each Take Me to the Beach cut
 (solo, Ado, Baker Boy, Jungeli, Ernia) keeps its own count, as
 Resolver.key and release_of already do (stream_source.md, 2026-11-02).
+
+## 2026-12-17: autoplay stays on the song (game, genre, language)
+
+Reported: the queue after a song lost the game or show it was about, sometimes the genre, and
+sometimes switched language. From that day's follow.log and plays.jsonl, and the sources asked again:
+
+- **#SpongebobChaseFreestyle** (a fan upload, YouTube kind UGC, no release behind it). YouTube
+  Music's radio for it was French rap (Josman, Rsko, GLK), Albanian pop and CoComelon / Baby Bingo
+  Rhymes. The same with gl=US, so not the region: 17 music videos, 0 Art Tracks and 0 other uploads.
+  Deezer's radio for Reggie Couz failed, so `stray` had nothing to compare it with. "Comme Toi" and
+  "Crack the Egg Learn ABC" played.
+- **Rocket League** (12-16): five *Rocket League: Sideswipe (Original Soundtrack), Vol. 1* songs,
+  then general EDM, Tove Lo, Don Toliver, Radiohead. Only Kaskade's "Flip Reset" fit. The album
+  name was never read. Deezer has the *Rocket League x Monstercat* volumes. That queue's lists
+  could not be traced (the log had counts only, and has rotated since); Don Toliver was most
+  likely a liked or favourite song that one list had far down, lifted by pick's nudges.
+- **Padding**: YouTube pads a niche song's radio with hits: It's Been So Long (FNAF) with Cake,
+  Heathens, Faded, Alone; Don't Mine at Night with Kesha, Britney, Lady Gaga.
+- Last.fm's track.getSimilar, getTopTags and getInfo now answer "Pro Required" (error 33) for the
+  app's key, so they cannot help. Spotify's radio only joins while Spotify runs (most of that day's runs
+  had none).
+
+Now:
+- **Junk radios** (`AP.junk`; `yt_radio` returns the seed's kind `seed`, `kids` and `ugc`, and
+  marks children's rows `child`): a radio is left out (not even a spare, never a seed) when
+  `KIDS_MIN` (2) of its rows are children's channels (`AP.KIDS`) after a song that is not, or when
+  its seed is an upload and fewer than `UGC_MIN` (3) of its rows are other uploads. That second
+  rule is what tells the two fan uploads apart: Brad Knauber's Minecraft parody's radio was 26
+  uploads, all game songs (Dan Bull, FNAF, DAGames, CG5), and is kept. For the anchor the official
+  video's radio is tried (`_auto_video_radio`). Without one, the related artists' top songs fill the
+  run at 0.5 instead of 0.25 (the user's choice for such a song: related artists only). Children's
+  rows never join a run made from a song that is not one. A Deezer artist radio that fails no
+  longer drops the small-artist circle when related artists are known.
+- **Neighbourhood** (`_auto_neighbours`, `AP.hood`): the anchor's healthy YouTube radio also asks
+  for the radios of its first `HOOD_N` (3) rows. A song of the anchor's radio that `HOOD_MIN` (2) of
+  them share, or a new song that all of them share, goes in a `hood:` list at `HOOD_W` (0.75). For a
+  small artist that list is split near/far too. Measured: It's Been So Long's FNAF songs lead and
+  Cake, Heathens, Faded, Alone and Kings & Queens fall away. With the looser rule (any two
+  neighbours), Don't Mine at Night took JENNIE, Lady Gaga and KPop Demon Hunters from its
+  neighbours, hence "all of them" for songs the anchor's radio lacks.
+- **Theme** (`AP.theme_of`, `auto_theme`, `_auto_theme_list`):
+  - **Soundtrack**: the album (else the title) says what it is from: "Rocket League: Sideswipe
+    (Original Soundtrack), Vol. 1" and "… x Monstercat" are Rocket League; "(from GTAVI: The Album)"
+    is Grand Theft Auto VI; "[From F1® The Movie]" is F1. Deezer's album search for the name
+    (`Deezer.albums`, `dz_albums`) gives albums named after it with `THEME_MIN_TRACKS` (4) songs or
+    more, no film score, the anchor's own first, `THEME_ALBUMS` (4) of them. Their songs, taken in
+    turn, are a `theme:` list at `THEME_W` (1.0).
+  - **Fan song or meme**: "X Parody", "a X Song", "X Song" (two words), "X Rap", or a camel-case
+    hashtag ending in one of those words or "Freestyle". `GENERIC` keeps "Love Song" and
+    "Gangsta Rap" out. YouTube Music's Songs search for "X kind" (`YouTube.songs`, `yt_songs`,
+    kept a day) is the list, at `FAN_W` (0.75): "Minecraft parody", "Spongebob freestyle".
+  - pick lifts a song another list has that names the theme in its title or album by
+    `THEME_NUDGE` (a list's 3rd place).
+- **One alphabet** (`AP.alphabets`, `AP.script`): pick leaves out songs whose title is in a script
+  other than Latin and the anchor's own (kana counts with CJK). Latin languages are not guessed.
+- **Likes need backing** (`pick(backed=True)`, autoplay and "Make a queue from this song" only):
+  the favourite-artist and liked nudges tip only songs that two lists have (`fuse`'s `_n`) or that
+  name the theme. The home page's mixes keep their nudges.
+- `autoplay-fill` (and a new `song-radio` row) now log `theme`, `junk`, `hood`, and `first`: the first
+  12 picks as "title|artist @list".
+- `AUTO_KEYS`: answers to `mv:`, `songs:`, `albums:` and `album:` asks make the run again too.
+  Before this, `mv:` landing did not, so the stray path waited for another answer.
+
+Cost per anchor: three more YouTube radio asks (kept 30 min). A soundtrack adds a Deezer album
+search and up to four album reads (background lane). A fan song adds one YouTube Music search.
+The first fill waits a few seconds longer, while the song plays. A hurried one still goes without them
+and is made again when they land.
+
+Replayed on the same answers (tests/autoplay_check.py, old code via MILD_CODE, answers kept in a cache):
+
+- #SpongebobChaseFreestyle: 11 filler songs (Claude François, Racionais MC's, Josman, CoComelon,
+  Rohff, LooLoo Kids) became 0. The run is now SpongeBob raps (YourBoySponge, Syke, ATTIKO) and
+  the related artists' rap (DeStorm Power, Bobby Shmurda, D-Loo).
+- MADE 4 THIS: 0 Rocket League songs became about half the run (Tokyo Machine, Habstrakt, WRLD,
+  Anamanaguchi), the rest Tisoki's radio and related bass music.
+- The Minecraft parody: 9 Minecraft songs became 23.
+- It's Been So Long, Painkiller, isnt it obvious and ShadyVox's Don't Mine at Night (controls; the
+  last has no theme in its title): 19–25 of 25 the same.
+
+**Later the same day, after a restart and real runs** (follow.log, eight songs: SpongeBob, New Rules,
+Lemon, IDGAF, L'enfer, Als ik dans, Barely Breathing):
+
+- The queues held their language (L'enfer: all French; Als ik dans: Flemish schlager, with one
+  Portuguese fado from the hood list) and their genre (Barely Breathing: Evanescence, Bad Omens,
+  Breaking Benjamin, Bring Me The Horizon).
+- The SpongeBob search list had "FREESTYLE BEAT ('BOUNCE TO THIS FLOW')", an instrumental beat.
+  `AP.off_theme` now drops a fan-search row that names the kind ("freestyle") but not the theme. Rows
+  naming neither stay, because YouTube matched them on the theme some other way (YourBoySponge,
+  CaptainSparklez's "Revenge").
+- **ShadyVox's "Don't Mine at Night"** (no theme in its title). Deezer has no related artists for
+  ShadyVox and its artist radio fails ("no data"), so there was no circle and no related list. Its
+  YouTube radio was all of the run: BBpanzu, Victoria Justice, Lady Gaga, Kesha among the game songs.
+  YouTube Music's artist page has a "Fans might also like" row: The Chalkeaters, Scratch21, Your
+  Favorite Martian, Brad Knauber and others. Where Deezer has no related artists, that row now builds
+  the small-artist circle (if Deezer also has no radio) and gives the related artists' list
+  (`_auto_yt_related`, `_auto_yt_top`: the top four songs of the first `AP.YT_RELATED` (6), as
+  `yt-top:` lists). The same happens for an artist Deezer does not know at all. Replayed: the first
+  11 picks are ShadyVox and those fan-song artists (two Brad Knauber Minecraft parodies among them),
+  and the radio's mix starts at 12. The other six anchors kept the same 25 of 25, except SpongeBob,
+  which lost the beat.
+- First fill: 4–7 s after a song starts, where it was 0–3 s (the three neighbour radios come one after
+  another on YouTube's reader). The fill waits only while nothing is urgent. Next pressed sooner gives
+  the hurried run at once, made again when the rest lands: twice that evening, the full run 2–4 s later.
+  Left as it is.
+- Spotify's radio beside these lists was tried with a stand-in radio only (Spotify was not running).
+- `ugc` in the fixtures is now what YouTube answered when asked again: the SpongeBob upload's radio 1
+  (7 children's rows), Brad Knauber's 21.
+
+Tests: tests/test_autoplay_lists.py (24, fixtures from that day's answers in autoplay_fixtures.json,
+no network), test_two_players, test_capped_links, test_review_fixes, test_search_titles,
+test_best_artist, test_line_versions, test_compact_memory, test_plugin_audio, test_mv_fan_videos,
+test_releases. The first part ran in the app from 22:29 (above); the follow-up needs another restart. Spotify's radio together with these lists
+is untried with the real Spotify. Backups: `.before-1217queue`.
+
+## 2026-12-21: offline plays everything on this computer, and Download
+
+Goal: with no connection, only songs that will play, with their names, covers and lyrics, and nothing asked.
+Before, the 670 songs kept once heard were refused offline (`here_track` knew library files only), autoplay
+added nothing, and only a settings row showed the mode. Code: `offline_songs.Offline` (a mixin of Home).
+
+What plays:
+- `here_track` is the one answer: a file of your own or a download (`file_track`), else the copy kept once heard
+  (`kept_track`). A kept copy counts for a row whose length is within `SAME_CUT` of the catalogue's or its own.
+- A kept song has a `card` in heard/index.json (names, album, cover link, the names it was asked by). Older ones
+  are named once from streams.json (`name_kept`): 652 of 670. The 18 nothing names stay out of sight.
+- Their covers go onto the disk while there is a connection, one every `COVER_GAP` (`fetch_covers`).
+- Offline, a queued song that is not here is stepped over (`LocalPlayer.ready`), also when the connection goes
+  while it loads (`went_offline`). Rows that will not play are drawn at 35%, unless Spotify is open and plays them.
+- A playlist no longer opens on its On this computer filter offline: all its songs show, the others grey.
+- Autoplay offline: the same artist (5 at most first), the same genre, then the most played.
+
+What is asked, offline: nothing for songs, covers, animated covers, videos, ids or loudness (`resolver.off/quiet`,
+`Spot.off`, `QUIET`, `MV.OFF`). `QUIET` and `MV.OFF` hold only while no other player's song is on. Lyrics are the
+exception (as is the check for updates at startup): with Offline on by hand and a connection there, they are looked up unless "Lyrics while offline" is off
+(`asks_words` -> `Fetcher.asks`). Without that, `_held_words` shows the best of what is stored here.
+
+Leave this folder out: a dataset held 6,797 files in 3,403 folders, so the question starts at the first folder up
+with `FEW` songs or more and can go up. Remove music folders lists the ones left out.
+
+Download (`downloads.py`), one song at a time on its own thread:
+- The upload the player would play, in the best audio offered. Kept copies are 128 kbps AAC, as the player asks for
+  M4A first, so one is copied only when the upload offers nothing better (`better`) or cannot be asked.
+- Nothing is encoded again: a WebM's Opus is moved into .opus by ffmpeg `-c copy`. Without ffmpeg an M4A is asked for.
+- Artist/Album/Title, with title, artists, album, ISRC (Deezer's by name and length when the row has none) and cover.
+  Lyrics beside it as TTML, never a Spicy Lyrics sync: Apple Music's in its place, as Save does.
+- On a song's page it is a row of the ⋯ menu (`dl_row`: Download, how far, Downloaded), not a button beside Play.
+  Albums and playlists have no ⋯, so theirs is a button.
+- Made in a hidden folder beside the songs and moved in whole. A full disk or a refusing YouTube ends the run; a lost
+  connection holds it.
+- One real one, A Sky Full of Stars: 145 kbps Opus, tags, cover, word-timed TTML, 10 s.
+
+Tests: test_offline_library (47; any connection out while offline fails it), test_downloads (25, YouTube stood in for
+by a server on this computer), test_home_page.
+
+Song pages offline: with Lyrics while offline off, a song's page still asked the Spicy relay for its id and then every
+source for its lyrics, and comparing a source asked that source. All follow `asks_words` now (the page shows lyrics
+already here, `_held_doc`), and a page left empty offline looks again once online.
+
+Pages with nothing kept offline say so (`off_say`): charts, an artist's top songs, radio and genres said "Loading…" or
+"Asking…" for good. The lyrics view does too, in place of "No cached lyrics yet".
+
+## 2026-12-21: several songs at once, and dragging (`song_picks.py`)
+
+- Ctrl-click picks a song in a list, Shift-click everything from the last one clicked, both together add the range. A
+  plain click, Escape or another page lets go. A right click or a drag on a picked song is about all of them
+  (`bundle`, kind "songs"), in their list's order.
+- Why drags failed: an album or playlist never opened said "added" and added nothing (`with_songs` reads it first);
+  songs known only by name could not be dragged; a press that closed a menu could not start a drag; the menu's
+  "or drag" dragged nothing; a drag whose release was not heard stuck and carried its old song into the next one;
+  autoplay's songs dropped on Queue stayed autoplay's; at 1440 x 900 no playlist was in view to drop on.
+- Under a drag the sidebar shows playlists in place of the library's rows, unless enough are in view already
+  (`SEEN`: a target must not move from under the aim), opens from icons to names in a narrow window, and scrolls at
+  its ends. The player bar's Up next button takes drops too.
+- Play a folder…: the songs of one folder and those inside it, by folder and track number. `LocalPlayer.only` keeps
+  autoplay from adding to it, also after a restart.
+
+## 2026-12-21: lyrics give up at once without a connection
+
+Auto notices a lost connection up to 60 s late, so a song meanwhile waited for every source's timeout, then tried again
+for good. Each lyric walk now checks the connection beside it (`look_net`); down, `give_up` overtakes the walk with what
+is kept here, and that answer is final until `wake_words`. `net_up` tries its hosts 1 s apart, 4 s in all, not 4 s each.
+The lyrics view then shows what it does for any song without lyrics (the cover alone), without its 7 s wait; the reason
+is said on the song's page (`no_words`), where there is room for it.
+
+## 2026-12-21: the song page's cover
+
+A cover that failed once was never asked for again on the home pages, while the lyrics view retries its own; and the
+song page asks for another address (the single's) or size. Now a failed one is retried after 20 s, another size on disk
+is used, the song page falls back to the next cover it knows, and for the playing song to the lyrics view's own picture.
+
+## 2026-12-21: downloads three at a time
+
+Timed on four songs of one album: per song about 3.5 s finding the upload, 2.8 s yt-dlp's look, 3.1 s the audio,
+3.7 s the lyrics walk, under 1 s cover, ISRC and tags; 58 s in all, nearly all of it waiting on the network. Three
+lanes (`AT_ONCE`) take songs off one list: 30 s. More would put more yt-dlp asks on YouTube's bot check at once.
+`hand` holds each lane's song and how far it has come; `part` is their sum.
+
+## 2026-12-21: a download's cover and lyrics
+
+Cover: the single's lookup runs beside the upload search and answers after a new song starts, so a song downloaded
+before it was ever played got its album's cover; and a single kept under older rules (`single_v`) was used as it was.
+`single_of` now asks for it in the download's own time where it is missing or stale, and keeps the answer for the
+player. A single that cannot be fetched gives way to the album's; Cover art set to album is followed.
+
+Lyrics: `spicy_made` (the `_spicy` stamp, which blends copy through `spicy_stamp`) already kept Spicy's syncs out of the
+folder. `spicy_timed` is a second guard for a copy that lost it: word starts matching a community sync held here
+(60% within 10 ms) are refused. Apple's own sync is exempt, being Apple's.
+
+## 2026-12-21: which album a download is filed under
+
+Apple's match (`Resolver._apple`) named the album, and can be a compilation's: My December under "US Alt", High Voltage
+under "Sextape: Hot Rock Songs", where Deezer has both on Hybrid Theory (Bonus Edition). It also took the place of the
+album a song was downloaded from, so one album's songs landed under its Deluxe and plain names; and its title dropped
+which cut a row was ("Papercut - Live at BBC1" saved as "Papercut", beside the studio one). Now the row's album wins,
+else Deezer's row for the recording (`deezer_row`, Deezer's order puts the artist's album first), else Apple's; and the
+row's title stays where Apple's dropped a cut word (`own_title`, `CUT`).
+
+## 2026-12-21: a file plays in place of the stream, online too
+
+Before, a file of yours or a download stood in for a catalogue song only offline; online the song streamed (or played
+its kept copy). `LocalPlayer.file_of` (the page's `file_for`) now plays the file whenever one is that song: the same
+names, a cut word (`DL.CUT`) on both sides or neither, a length within 3 s. The Spotify id is still looked up for lyrics.
+
+## 2026-12-21: downloads carry on after a restart
+
+The songs in hand and still queued are written to `downloads-left.json` in the config folder (not with `--no-persist`) whenever the list changes: on adding, after each song (saved or failed), and when a run is cancelled. Closing the app calls `Downloads.quit`, which stops the lanes without touching the file. Four seconds after the next start, `resume` queues them again. The song that was in hand starts over, because a half-fetched file can't be continued. Its `.mild-*` temp folder in the downloads root is cleared first, while nothing is fetching, so the library scan never lists it. Failed songs aren't kept, because Retry covers them. Writes go one at a time, and each takes the list as it is at that moment. Two lanes ending together used to write out of order and leave a stale list behind.
+
+## 2026-12-22: songs fetched ahead, and plugin audio kept
+
+The **Fetch songs ahead** slider (0–5 songs, 0 reads "off", default 2; under Queue, beside Autoplay) saves the coming songs whole into the heard store, so they start from disk. A run is started by `_prefetch` for links already known, and by `on_resolved` for links that arrive later. Each waits `AHEAD_WAIT` (3 s), because fresh links 403 at first, and `AHEAD_AFTER` (8 s) into the current song, so its own start isn't starved. It's skipped when Keep heard songs is off, when offline, when a file of the listener's is that song, and when the link isn't https.
+
+A plugin's answer has no upload id, so before this its audio was never kept, and its songs were fetched again on every play. Now it's kept under `HS.plug_key(source, song key)`, written `p_` plus 12 hex. That never takes an upload's 11-character shape, so nothing treats it as a YouTube id. Its file is named by its first bytes, because the plugin's link carries no mime (the Deezer streamer gives MP3_128). `_heard_file` looks for a running plugin's copy after the upload pick, so a plugin that's switched off leaves its copies unused online. Offline mode still lists them by their cards. Songs heard from a plugin are kept the same way (`_keep_heard`, `_copy_id`), and Sing's ahead-saving uses the same id.
+
+## 2026-12-22: offline Home is the albums on this computer
+
+Offline Home was the recently played songs and the playlists. Now, in order: albums (two rows, See all opens Albums), recently played, artists, playlists with "181 of 883 songs here". The banner has Shuffle all. The Albums page lists the same albums offline; saved albums with nothing here are left out.
+
+- `albums_here`: files, downloads and kept songs by album name, editions together (`SS.norm`), most songs first. `_one_album` splits a name two artists share, and joins songs in one folder or with one cover (a soundtrack). An album whose only song is its title is a single, and not listed.
+- Order: the track number, else when the file was saved. Downloads carry no number, but are saved in album order.
+- The cover is the album's from streams.json, as a download's own can be its single's; the first one on disk (`cover_here`). `fetch_covers` gets these too while online.
+- `art_bytes` refused `file:` covers offline, so a file's own cover showed only if it had been shown before.
+- All four shelves are kept until the songs here change (`_kept_for`); playlists are counted again every 30 s.
+- Credits and releases skipped offline are asked for once back online (`offline_changed`).
+
+Tests: test_offline_library.
+
+## 2026-12-22: a label's page is its YouTube channel
+
+"NCS" opened Deezer's artist of that name, someone else's background music with no top songs, and Deezer's own
+NoCopyrightSounds is a name with no picture, songs or albums: a label's releases are filed under their artists. An artist
+page now becomes the YouTube channel's (`SS.yt_channel`, uri `youtube:artist:<name>`) for a short name in
+`LABEL_CHANNELS`, and for any Deezer artist with neither songs nor albums that has a channel spelt the same.
+
+- Top songs: the channel's most viewed (list `UULP` + its id), counts written as YouTube Music's. Latest uploads: `UULF`.
+- Playlists: the channel's own, opened as `youtube:playlist:<id>` pages, the first 200 songs.
+- An artist with no top songs has no empty Top songs heading, and its latest release takes the full width.
+- Header: the top 58% of the channel's banner across the page, its picture round over the name. Cut square like an
+  artist's photo, the 2.4:1 banner was a blurred sliver, and the channel's picture showed nowhere.
+- Search: the same for "NCS" typed (`dz_search`): the channel leads with its picture and songs, the namesake's songs and
+  albums are left out. In other searches, and in the Artists list (`Faces`), only the picture and page are swapped.
+
+Tests: test_yt_channel.
+
+## 2026-12-22: downloads offered only in pieces
+
+SoundCloud now offers uploads only as HLS (Phone (Interlude): AAC 96k and 160k, both `m3u8_native`), which `best_of` refused as a live stream, so an album saved all but that song. `save_parts` joins the pieces with ffmpeg, nothing encoded again (2:08 in about 1 s). ffmpeg skips a piece that never came and still exits 0, so a file over 2 s short of the upload's length is an error. Without ffmpeg these are still refused, and so is anything live or with no length. Test: test_downloads.
+
+## 2026-12-23: links as they are really copied
+
+`https://open.spotify.com/track/<id>?si=…` was read, but many copies of it were searched as words: with a shell's backslashes (`\?si\=`), %-encoded, with an unseen character or a line break in it, `/embed/`, `user/<name>/playlist/`, inside a redirect (`google.com/url?q=`, `l.instagram.com`). `pasted_links.find` now undoes what copying did, and reads those and song.link / album.link, spotify.app.link, apple.co, SoundCloud's player and private uploads, Deezer's widget, Apple's and Spotify's embeds, YouTube Music albums (`browse/MPREb_…`).
+
+- One parser: Ctrl+V on the lyrics had a second, narrower Spotify pattern (`spotify_pasted`, gone).
+- A link nothing here reads (`is_url`: an episode, a channel) says so, and is never searched for as words.
+- The search page shows what a link is whichever tab was left open: YouTube searched for the link's text, Lyrics and On this computer said nothing was found. A tab with rows for it (an album's Songs) stays.
+- Offline says the link is read once back online. Enter no longer opens the search before's top result when nothing was found.
+
+Tests: test_pasted_links.py (the forms), test_home_page.py's pasted links part.
+
+## 2026-12-24
+
+**Rows made once, not per frame.** Every paint of a page used to build, filter and sort its rows again (scrolling is a paint per frame). `Home.made(what, key, make)` keeps one result per `what` and makes it again when `key` changes. `common.same_key` compares words and numbers by value and lists or dicts by identity; the key holds them, so an address cannot come back as another list. What it returns is the kept list itself: copy before changing a row. `heard_key` (play log and local files) and `kinds_key` (kinds of lyrics, files, playing song) are the common keys. A key must name everything the rows are made from, or the page goes stale.
+
+CPU time per paint, offscreen, 59 pages online and 58 offline on made-up data, a stub window, the best of two runs on a
+quiet machine; what is left is Qt's drawing. The work saved grows with the library: with 12,000
+files, and the computer busy, the same pages read 18-26 ms before and 6-11 after.
+
+| page | before | after |
+|---|---|---|
+| recap | 8.6 ms | 3.2 ms |
+| liked, sorted | 8.2 ms | 4.6 ms |
+| artist, scrolled | 7.8 ms | 4.9 ms |
+| songs, sorted | 7.7 ms | 4.5 ms |
+| search, offline (any tab) | 3.6 ms | 2.4 ms |
+| all 117, mean | 5.2 ms | 4.0 ms |
+
+None got slower. Same pixels and the same number of hit areas on all of them.
+
+**Asked on a clock instead of per paint.** The Follow box's players (a bus read each) twice a second; a song page's sources (a JSON record read from disk) once a second, and at once when its lyrics or its pick change.
+
+**Text measures** are kept per size, weight and string (`drawing.face`, 4,000 per face): the same titles are measured every frame.
+
+**Mini player.** Its window drew every frame of a stopped song. It now does while something plays, is browsed or glides, and for a second after; else ten times a second, for a cover or title that arrives late.
+
+**Kept lyrics.** `Home.words` held every song's lyrics opened or compared in a session; now the newest 60. An older song's page asks for them again.
+
+**play_log.** `_memo` starts a new table when the log, its length or the minute changes, instead of clearing the one another thread may be reading.
+
+## 2026-12-24: search favours who is listened to here
+
+"infected" led with Sickick to someone who plays Starset. The catalogue's order knows nothing of the listener, so
+`Search.by_taste` puts its answer through `home_pages/taste.py` before the page reads it. It works from the play log,
+on this computer: nothing of the log is sent, and `dz_search` with its kept answers stays the same for everyone.
+
+- `Taste`: a level per artist, 1 from 5 plays, 2 from 20, 3 from 80. A play autoplay picked counts a quarter, a skip
+  nothing. A song played here itself is worth two levels more, one where only autoplay played it.
+- `_fit` comes first: called just what was typed, begins with it, holds every word of it, the rest. A row only moves
+  up past rows that fit no better and have a lower level. So "star" still leads with a song called Star.
+- Live takes, remixes and instrumentals have no level, and another release of a song already listed stays where it
+  was: without these "how you re" listed Nickelback's live versions before anyone else's song.
+- The top result follows. A song takes it from an artist called just what was typed only if it has that name and was
+  played here: "carnivore" is Starset's song, "yves" stays the artist though Lil Tecca, played often, has a Yves.
+  "slayr" is untouched. Genres, labels, links and offline search are left alone. A namesake who sings none of the
+  songs (Deezer's "LIN" for "lin") is not kept on top.
+- The artist of the new top song gets a row of their own among the artists where the answer had none.
+- From 3 plays, as first tried, was too few: Justice's Fire and ezcodylee's BAD APPLE ! took the top on three plays.
+- Cost: 30 ms the first time, 9 ms after each song that ends, 3 ms at most per answer; painting reads kept results.
+
+Over 64 recorded answers the top result changed for 8: infected, brand new, carnivore, monster, demons, angel, and
+the half-typed sta, lin. Test: test_search_taste.
+
+## 2026-12-24: an album the catalogue has not got
+
+Deezer has many compilations under no name at all ("20 #1's: Party Hits"), so a click on one said "No album called ... in the catalogue". When the catalogue in use has none, `apple_whole` asks Apple Music (`apple_album.whole`): by the artist given, then as Various Artists, and only by the very name. Its songs are known by name, so they play, queue and download like any other song without a catalogue id. The answer is kept beside the credits (`applewhole1|`). Test: test_off_sets.
+
+## 2026-12-24: a typed lyric line finds its song at once
+
+"it starts with one" led with an album of that name by Siop, and In the End came to the top seconds later. The line
+was found three ways, each slow or broken: Apple's lyric search had In the End first, but by a release whose code
+Deezer lacks, and dropped it; Genius answered late; and then the song was looked up by its name (2 s).
+
+- Apple's search takes `with=topResults,lyrics`: the same rows in the same order, in the same time, each with the
+  lyric line it matched. So the catalogue's answer brings the lines along (`line` on a row, `sung` for the versions
+  of a song), and In lyrics fills with the first answer. The second ask of Apple per search is gone; `LyricSearch`
+  is left for "... original", which goes deeper. That matters: about 35 asks in a minute and a half were refused.
+- `apple_search.line_answers`: four words or more, all in the line found, or all of a found line among them.
+- `Search.said_in` picks among the songs with the line: by an artist listened to, else the best known (All Star over
+  a parody Apple put first). One of the same name ranked before it is as good, though told with another line.
+- `line_song` was blocked by any of the first five songs called like the line. With lines at hand only the first song
+  counts: "eye of the tiger" is Survivor's, "we're no strangers to love" is not a stranger's song further down.
+- While the song is asked for by its name (`best_version`), the one already found leads; the best-known version may
+  still take over ("is this the real life is this just fantasy": Panic! At The Disco, then Queen).
+- An album called just what was typed no longer leads over Apple's top song by someone else (`_put_together`). Also
+  "home" led with an album's eleven other songs.
+
+15 lines and 5 titles from recorded answers: 14 of the lines lead with their song on the first answer, one of them
+in a cover first (Bohemian Rhapsody); "i am a voyager" was not found. Without Apple the lines come from Genius alone, as before.
+Test: test_search_lines.
+
+## 2026-12-24: search writes a name as the artist's page does
+
+The page had zombAe, from the play log (`spelt`); search had the catalogue's "zombae". `spelt_rows` now goes over search's
+songs, artists, albums and Connected row, shown only (`_shown`): a song's `sub` stays the catalogue's.
+
+`spelt` took the last spelling in the log, and plays in Mild Lyrics' own player are logged as the catalogue spells them,
+so one song played from search turned the page's zombAe into "zombae" too, and Linkin Park to LINKIN PARK and back (38 of
+1816 names were logged both ways). Those plays, and the credits of a song playing here, no longer count: only another
+player's spelling is over the catalogue's. Test: test_search_lines.
+
+## 2026-12-24: an artist's page leaves a namesake's releases out
+
+`own_page` (artist's page, "More by" on an album's) takes them off, see stream_source.md. The songs show at once; the
+releases wait for Apple's answer, 4 s at most, so that no stranger's "Latest release" shows first (their place is kept
+and what is under the songs waits too, so nothing jumps). Where Apple cannot be
+asked the page is Deezer's as before. The wordmark and the bio are asked by Apple's id then.
+
+## 2026-12-25: asked before anything is sent
+
+On a fresh install the song playing went to ten lyric services within a second of the first start, before the setup was on
+screen; Deezer, GitHub and PyPI followed by 3.8 s. Now nothing is sent, on any install, until the question about the
+sources is agreed to. It is the setup's third step on a first start; for settings from before it comes up by itself over
+whatever is shown, the lyrics too (`ask_sources`). A small card on Home that held nothing up came first, for one evening:
+it did not say how much is sent, and a yes to it does not count.
+
+What it says (`ob_sent_to`) is counted from the switches: how many services, how many of them in China, what they get, that
+each can tell what is played and when, and that nobody here can delete it. All are on to start with. The yes is a button
+named so; a Return within a second of the question coming up is not one (`READ_FIRST`), Esc is no answer.
+
+`sends_told` (viewer/window/asking_first.py): "setup", a first start, also after quitting halfway; "ask", settings from
+before; "offline", a no; "agreed". Anything else, the card's "yes" too, reads as "ask". Runs that save nothing
+(`--no-persist`, fixtures) count as agreed. All but the last are held: Offline underneath (`Offline.offline`, `asks_words`),
+whatever the Offline setting says; `net_watch`, `startup_updates`, `warm_spicy` and `want_card` look at it themselves, and
+`told()` starts them all. After a no it is not asked again by itself. "Choose…" in the lyrics, Go online on Home and
+Offline in Settings bring it back.
+
+Our own server has a switch in the question and an answer of its own, `our_server`, in `config/server.json`
+(system/our_server.py), which the editor reads as well. Unanswered is a no. Without it: no listen along (nor its automatic
+share for Discord, nor one carried on from before a restart), phone remote, Connect outside the local network, plugin list,
+animated Discord covers, shared splits, or multiplayer through our relay. Each asks when used by hand (`agreed("server", …)`,
+the editor's `server_first`). The editor asks once at its start where the player never did, since it fetches the splits
+by itself. Settings ▸ Updates ▸ Mild Lyrics' server changes it. Submitting a plugin has its own question and is not gated.
+
+It is a dialogue of the window (`ask({"own": "sources"})`) that Home paints and answers, so clicks and keys are kept off what
+is under it in every view; another question asked meanwhile waits for it (`then`). The classic interface asks in a box.
+
+Asked once, kept in `sends_agreed`: Recognise by sound (also by its key) and the Discord status. On already counts as asked.
+Last.fm, voice chat and Spotify lookup had their own questions.
+
+The step's box shrinks to fit the window (`paint_onboarding`), keeping its width so the text wraps to fewer lines; under
+`ob_legible` a row is its name alone. At 420 by 320 it had been cut off, as the older steps were.
+
+Measured in a sealed window that logs every host and WebSocket asked for, with Discord, listen along, a listen along to
+carry on, a paired Connect and Recognise on: held, none in 8 s; both rooms and the sources within 0.1 s of the yes. With
+one source on and the rest off, that source, plus music.apple.com for those matched by Apple's catalogue (NetEase, QQ,
+Kugou, Kuwo, lrc.red's model). Tests: test_asking_first, test_server_first.
+
+## 2026-12-25: the animated cover in the mini player
+
+Its cover was always the still, though the lyrics' frames were often in memory all the while. It now shows
+`motion_frame(mini=True)`. "Mini player animated cover" (`home_mini_motion`, Settings ▸ Overlays): auto is as Animated
+cover has it in the lyrics, on is the mini player alone (fetched while it is open, let go when it closes; the lyrics
+page keeps the still and its colours), off is the still. Reduce motion, power saving without "Keep animated cover" and
+a picture dropped on the song give the still, as in the lyrics.
+
+- `rest_lyrics` parks the lyrics' stream 3 s after the mini player opens; not while the mini player shows it. The tray
+  still parks it, and it is asked for again when the window is back.
+- A frame is scaled to the cover's size once (`mini_cover`), 0.15 to 0.4 ms, 30 times a second. Drawn straight from the
+  large frame it is 0.07 to 0.09 ms, but at every frame of the screen, and rougher.
+- Paused, the window is drawn ten times a second; the cover goes on, drawn by itself (`mini_cover_due`).
+
+Test: test_mini_cover.
+
+## 2026-12-26: Spotify's radio weighs little in autoplay
+
+Ten songs of ten genres were played on Spotify and its queue read, and `autoplay_fill` run on the same songs with a copy of
+a real history and likes.
+
+- Spotify's radio (`JS_RADIO`) is not its autoplay queue: 32 to 43 of 50 songs the same. It leans on the account's taste more than
+  on the song: 19 songs were in two or more of the ten queues (one for Mild Lyrics with Spotify closed). Take Five was
+  followed by A Horse with No Name and Fleetwood Mac.
+- Fused at 1.0, as strong as the anchor's own YouTube Music radio, it brought that along: 16.4 of 25 songs were those of the
+  queue with Spotify closed.
+- `AP.SPOT_W` (0.1) is its weight now, a heard seed's half that. On one set of answers, songs only Spotify's radio had, and
+  songs the same as with Spotify closed (two runs with it closed: 24.3):
+
+  | weight | only Spotify's | same as closed |
+  |---|---|---|
+  | 1.0 | 3.7 | 16.4 |
+  | 0.5 | 1.1 | 20.8 |
+  | 0.25 | 0 | 23.7 |
+  | 0.1 | 0 | 24.4 |
+
+- With YouTube Music and Deezer both failing it still fills all 25. "Make a queue from this song" in Mild Lyrics' player goes the
+  same way; in Spotify's player it plays Spotify's radio, as before.
+
+Test: test_autoplay.
+
+## 2026-12-26: songs played lately rest, often played ones rank lower
+
+Autoplay kept bringing back songs already played a lot. In one play log, 423 of December's 690 autoplay plays were songs already in it
+and 144 had been played five times or more. A song was kept out for the last 300 plays, which at 70 a day is four days, a
+liked one for 20, and after that having been played cost nothing.
+
+- `AP.resting`: a song stays out `REST_DAYS` (30), a liked one `LIKED_DAYS` (7). The last `LIKED_REST` (20) plays still keep every song
+  out, and the last 80 every other version of a song not liked. A play under 5 s is none.
+- `pick(past=)`: `PLAYED_STEP` (1.0) points off per doubling of a song's plays, from `AP.history`. A list's 1st is 12.5, its 10th 5.6.
+- Too few songs left for a run: those not among the last `REST_PLAYS` (300) come back (the rule from before), after the others.
+  With nothing else, they are the run. `autoplay-fill` logs how many as `back`.
+- `Home.auto_past` keeps the history until the log gets a row: 10 to 12 ms for 7000 rows.
+
+Eighteen songs that had led autoplay runs, on one set of answers, 450 songs queued by each:
+
+| | played before | five times or more | liked |
+|---|---|---|---|
+| before | 157 | 32 | 41 |
+| 30 days, no points off | 79 | 10 | 27 |
+| 30 days, 1.0 (kept) | 58 | 6 | 18 |
+| 30 days, 2.0 | 49 | 5 | 16 |
+| 14 days, 1.0 | 80 | 8 | 19 |
+
+Every queue was full, and 3 of 360 songs came back in the refill after. "Make a queue from this song" leaves nothing out for having been
+played, as before.
+
+Tests: test_autoplay.
+
+## 2026-12-26: a band with "&" in its name is one artist
+
+`dz_artist_of` finds the Deezer artist whose radio and related artists autoplay uses. A queued song without its list of artists has only
+the credit line, which `credit_names` cuts at every joiner: "Of Mice & Men" became Deezer's "Men", and the queue French electro;
+"Earth, Wind & Fire" was "Earth", "She & Him" was "HIM", "Tyler, The Creator" was "Tyler".
+
+- `band_names`: the line up to a "feat.", and up to its first comma, where `credit_names` would cut them. Asked before the pieces, so a
+  collaboration costs one more Deezer search, two with a comma (kept a day).
+- Deezer also has some collaborations as an artist with no albums ("Baby Keem & Kendrick Lamar", 1967 fans): such a whole name is
+  passed over for its first artist.
+- An artist Deezer does not know at all goes the same way for YouTube Music's related artists.
+
+On 54 joined names (49 of a play log, five more bands), with Deezer's answers: 26 changed, each to the act the song is by, and the
+collaborations stayed at their first artist. "Joan Jett & The Blackhearts" is still "Joan Jett": Deezer spells it "and the".
+
+Tests: test_home_page.
+
+## 2026-12-26: the song page's lyrics glide
+
+The page and the shelves slide after the wheel, but a box that scrolls down on its own (the song page's lyrics and its
+sources) was put straight where the wheel sent it: 60 px in one frame, however many frames a second. Following the song
+it went a quarter of the way each 1/240 s, so a line's move was over in some 40 ms, close to a jump as well.
+
+- `box_to` sends a box somewhere and `box_glide`, in the frame's `tick`, eases it there: `BOX_WHEEL` is the page's own
+  ease, `BOX_FOLLOW` the mini player's column. Measured at 240 Hz: a notch is 27 frames (112 ms), the longest step 10 px; the next
+  line 124 frames (0.5 s), the longest 2 px.
+- Just opened, or a seek of more than 2.5 box heights: there at once.
+- A notch counts from where the box is headed, so quick notches add up. The page takes the wheel once the box is headed for its end.
+- Rows are whole screen pixels high and start on one (`on_px`). At 39.9 px each, every line's text snapped to pixels at a
+  moment of its own, and two lines stood 39 and 40 px apart by turns while gliding.
+
+The sidebar's list still moves by jumps (`side_scroll`). Test: `test_box_scroll.py` (`BOX_HZ` for another frame rate).

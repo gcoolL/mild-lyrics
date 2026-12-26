@@ -1,5 +1,22 @@
 # `mild-lyrics/stream_source.py`
 
+## 2026-12-21: the YouTube tab finds videos that are not music
+
+"FIRST CHESS UPDATE IN 2000 YEARS" did not find GothamChess's video (`hO22ksNdfmg`, YouTube's first result). Two causes:
+
+- `yt_search` left out everything past 20 minutes; the video is 25:10. That limit now holds only when the short results include music (`music_upload`: the ♪ artist badge, a Topic or VEVO channel, or a title saying music video, official audio or lyrics). With none, the rows are YouTube's results as they stand, in its order. Channels and live streams have no length and stay out. Checked live: "nf the search" and "femtanyl" keep the limit; the chess search and "lofi mix" do not.
+- The search page said "Nothing found" for every tab when the catalogue had no match, before the YouTube tab was drawn. The tab now comes first.
+
+The tab is reachable for any text now, so YouTube is asked from `run_search` (typing stopped), not at each letter. A failed ask says so and waits `FAIL_WAIT`; before, each repaint asked again. The arrows and Enter act on the tab's own rows. `heard_store.keep` skips an upload that would take over a quarter of the cap: a day-long mix is about 1.4 GB.
+
+## 2026-12-18 — lyrics channels' uploads in YouTube Music's radio
+
+Autoplay played "Shawn Mendes" by "Fall In Luv". Thunder's radio (`RDAMVM9ssQKlLxBdQ`) had served `mGqDd9JgGCM`, "Treat You Better - Shawn Mendes (Lyrics & Vietsub)", in place of the Art Track. That upload comes from a Vietnamese lyrics channel, yet YouTube Music tags it `MUSIC_VIDEO_TYPE_OMV` and links the channel as the row's artist. `yt_radio` handled it as an official video. The cleaner read the title as "Artist - Song", and the byline (the channel) was kept as the artist even though the title named another one. The resolver then searched "Shawn Mendes Fall In Luv" and accepted the lyrics video itself, which has the channel's name on it. A second fetch of the same radio a minute later had the Art Track instead, so the list changes between requests.
+
+An official-video row whose byline artist is not credited in the cleaned title is now treated as someone else's upload. The artist is the title half that the radio's own Art Tracks credit by link (`known`), whichever side of the dash it is on. When neither half is credited there, the row is left out: lyrics channels write both "Song - Artist" and "Artist - Song", so the title alone cannot settle the order. A lyrics channel's upload with no dash in its title still gets the channel as its artist, as before.
+
+Lyric videos are also no longer used as audio. Until now `NOT_RECORDING` let "lyrics" uploads through because they carry the studio track. It now refuses them, using the words `music_video.NOT_IT` uses for lyric videos, plus CJK marks (`LYRIC_MARKS`) matched without word breaks. As before, a word in the song's own title is allowed. `PICK_V` 10 makes saved picks search again on their next play. An upload picked by hand (a pasted link or a chosen result) still plays as picked. A song whose only uploads are lyric videos no longer resolves.
+
 ## 2026-11-02 — the playing song's Spotify id, and songs Deezer's search misses
 
 Loca's Spotify id reached the player 36s after its stream resolved, so its first lyric walk ran without Spicy. Asked on its own, the chain finds the id in 4.7s (MusicBrainz). It was waiting in `_sp` (4 workers) behind eight prefetch lookups still running from the batch resolved a minute earlier. `look_spotify(now=True)` now uses `_sp_now`, one worker, and takes a queued prefetch lookup for the same song out of `_sp`. The urgent resolve, the kept-link start and a just-identified file pass it.
@@ -513,3 +530,219 @@ kept links that agreed with the whole-file ask every time (41 served, 19 refused
 Live, a new session per lookup: 9 links of 35 refused, the check right on all 35. 6 lookups hit a
 refusal: 3 got a good link from the second session, 3 from the default clients; all 6 played whole.
 So the refusal is not only a long-kept session's, as first thought above.
+
+## 2026-12-17: autoplay's new asks
+
+For autoplay's lists (home_page.md, "2026-12-17: autoplay stays on the song"):
+
+- `yt_radio` also returns `seed` (the song's own YouTube kind: ATV, OMV, UGC), `kids` (rows from
+  children's channels, `AP.KIDS`) and `ugc` (other uploads). Children's rows are marked `child`.
+  UGC rows are still never returned, and OMV rows only with `clean`.
+- `yt_songs(q)` / `YouTube.songs`: YouTube Music's Songs search (Art Tracks), kept a day. `_ytm_items`
+  was split out of `_ytm_rows` for it.
+- `dz_albums(q)` / `Deezer.albums`: Deezer's album search, kept a day.
+- Later the same day: `yt_related(name)` / `YouTube.related` read the artist page's "Fans might also
+  like" row (names and browse ids, kept a day). This covers artists Deezer cannot place: ShadyVox has no
+  related artists there and its artist radio fails with "no data". `_yt_artist_id` was split out of
+  `yt_artist_top`, which now takes a known browse id (`bid`) and then skips the search.
+
+Backup: `stream_source.py.before-1217queue` (from before all of these).
+
+## 2026-12-17: kept cards asked again for their home album (`.before-1217fromalbum`)
+
+Cards in streams.json picked before `LS.from_album` (see lyric_sources.md, same day) kept the
+compilation's name and cover. `_named` now returns False, once, for a kept card whose
+src_title names a home album that its album is not, and that lacks `fv` (set by `_apple` from
+now on). If Apple cannot be reached then, the kept card is used as before.
+
+## 2026-12-18: half-name search hits dropped
+
+Searching "Rocket League" led with League Of Legends' "Burn It All Down": Deezer matched "league" in
+that act's name. `_half_name_hits(q, tracks)` (run first in `dz_search`) drops a row when:
+- an artist name in it shares only part of the query;
+- the query's other words are nowhere in the row (title, album, names);
+- those other words are not another act in the results ("kendrick drake": Poetic Justice's Drake guest
+  is missing from Deezer's search row);
+- at least two other rows have a title or album that starts with the query (the query names a thing).
+Checked against 36 live searches: only the LoL row on the three Rocket League searches goes.
+Spotify's in-app search (songs set to play in Spotify) is untouched. Test: tests/test_half_name_search.py.
+Backup: stream_source.py.before-1218halfname.
+
+## 2026-12-20 — Cover look segfault
+
+Two crashes in one afternoon (SIGSEGV), both on a `_caa_scan` worker in `_look`: `QImage.convertToFormat(Grayscale8)` -> `QColorTransformPrivate::prepare`, right after a corrupt JPEG. A grey conversion runs through Qt's colour transform for an image with a colour space; several scans run on a pool at once. `_look` now drops the colour space, converts to RGB32 (no transform) and takes the luma itself. Checked against 400 cached covers: hashes move by a median of 1 bit (max 12) from the old ones. They are compared only within one search, never stored. 12 threads × 5 passes ran clean.
+
+## 2026-12-22: an artist's capitals
+
+Deezer's artist record says "SLAYR", its song credits "slayr". `as_credited` gives an artist in search and on their page the spelling most of their own songs there use, when only the case differs. Test: test_releases.
+(2026-12-24: Apple Music's spelling goes over that in search, see the end of this file.)
+
+## 2026-12-24: a compilation gives way to the song's own album
+
+Apple calls High Voltage's own copies "High Voltage (B-Side Rarities)" and "(Bonus Track)", so the only row with the plain title is on "Sextape: Hot Rock Songs", and that set's name and cover became the song's. 518 of 8,599 kept cards were on another album than the one the song came from; many of those are such sets (Get Lucky on "2010s Hits").
+
+- `LS._apple_card` says `compilation`: a various-artists set that is neither a soundtrack nor the home the title names.
+- `Resolver._own_album`, asked only for those: the album the song came from with the cover it came with, else Deezer's row for the recording (not one Deezer calls a compilation, nor a remix's release). Where neither has a cover, the row keeps its own. Where there is nothing else at all, the set stays.
+- `set_art` is the cover refused, so a queue row already wearing it changes it (`LocalPlayer._take`).
+- Kept cards without `cv` whose album differs from `src_album` are asked again, once: in `_resolve`, or by `mend_card` for a song kept on disk and for a download. The single's cover already found is carried over.
+- Downloads (`upload_of`): the cover is the filed album's, as its folder already was (home_page.md, 2026-12-21).
+- Files saved before this carry the set's picture. `Identifier._wrong_set` shows the matched album's cover for a file in the downloads folder whose album tag is another album than the match's. An edition, a single named after the song, details set by hand, and files from elsewhere keep their own picture. The files are not rewritten.
+
+`deezer_row` moved here from downloads.py. Tests: test_own_album, test_downloads, test_identify_pick.
+## 2026-12-24: past every compilation, wherever a song is shown
+
+Moves Like Jagger showed as "20 #1's: Party Hits". Three faults, none of them that song's own:
+
+- Apple has the long title ("... [Studio Recording From "The Voice" Performance]") on nineteen various-artists sets only. Hands All Over names the same recording (one ISRC) plainly, in the same answer, and `_untagged` keeps only rows titled as asked. `_past_sets` now looks at all of them: the same ISRC first, else the same song at that length with the same guests, on a release that is no compilation and has the artist on it. Where the answer is a page of sets, one more search asks 25 rows by the bare title. A radio edit no album has goes to the album with the long one, last. The card carries `own` (that release's album and cover) and `sets` (every set seen by others; an artist's own Greatest Hits is not one).
+- `_own_album` trusted the album the song came from. It may be a set too (a YouTube Music or queue row): one named in `sets` no longer counts. Order: the album it came from with its cover, Apple's `own`, Deezer's row.
+- The card was put right only as the song started, and nothing told the rows already made from the old one: the queue, plays, likes, kept files' cards, the song page.
+
+What changed for those rows:
+
+- A card taken off a set keeps `sets` and `set_art`. `Resolver.off_set(row)` gives a row on any of them its song's album and cover, 0.6 us a row. A file (a row with a path) keeps what its tags say; a single's cover stays; no row moves onto an album known as a set.
+- `mended` says the sets' names; `Home.off_sets` puts plays, likes, playlists, kept cards and the queue right, and runs once at the start. Plays are changed in memory only, except new ones, written as they are shown. 1.5 ms for one card over 6,800 plays.
+- `CARD_V` 2: cards on another album than they came from, and those that came with no album, are asked again once. 828 of 8,828 here. `mend_next` does one every 30 s, newest first, and rests 10 minutes when Apple does not answer; the player's next few go first (`single_due` in `_prefetch_quiet`).
+- Two cards may be kept of one song, one of them still on another set. `refuse` leaves that one to `mend_next`; before it did, a kept file went from "20 #1's" to "Tween Party".
+
+Apple's search refuses an address (429, no Retry-After) after about 110 asks in a few seconds, for ten minutes, and the running program with it. Sample slowly.
+
+Tests: test_off_sets, test_own_album.
+
+## 2026-12-24: a typed search in Apple Music's order
+
+"slayr" showed the artist as Top result with Slayyyter's songs beside it. Deezer's search is loose about
+spelling and ranks by popularity: three of its first five songs were hers, one was slayr's, and the artist's own
+songs were put first (`_own_songs_first`) only from two of the first five on.
+
+`apple_search.py` asks Apple Music's catalogue (`amp-api`, the web player's key, as everything else here does)
+beside Deezer's three asks, and `in_apples_order` puts Deezer's rows in its order. Deezer's rows stay what the
+page holds: their pages, artists and playback need Deezer's ids.
+
+- Apple's songs are matched by ISRC, else by name, artist and length. What Deezer's search lacks: three or more by
+  one artist come from that artist's top 100 (one ask), else the first `FIRST_READ` by code. A row Apple credits a
+  guest on that Deezer's search left out is read whole. Albums: Deezer's own hit, the album of a matched song, or
+  by UPC. `dz_kept` keeps these reads, as each letter typed finds much the same ones.
+- Deezer's other rows follow only if every word typed is in them (`answers`). Once the top result is an artist
+  called exactly that, whole words count: "slayr" keeps nobody else, "slay" still finds Slayyyter.
+- Top: Apple's `topResults`, the first one Deezer has. An artist typed another way ("tayler swfit", 米津玄師) is the
+  top when all the first songs are theirs and none is called what was typed (`_artist_meant`).
+- Deezer's answer stands, as before, where only it has what was typed: half a word ("the emptin" is The Emotion to
+  Apple), "nastywerk". Genres, labels and `_named_album` decide as they did.
+- Apple away: Deezer alone, less what only looks like the words typed (`_those_meant`). Apple is waited for
+  `APPLE_WAIT` (3 s) at most, then left alone for `APPLE_REST`. `apple_ask` takes a new key once when the kept one
+  is refused.
+- Apple's search has a limit too: "too many requests" (429, no Retry-After) for minutes on end, for /search only.
+  It is shared with the lyrics lookups, so `apple_ask` then leaves every search of its own for `SEARCH_REST`.
+- `_those_meant`: the fallback had put slayr's songs first but left Slayyyter's albums and songs in. Where the artist
+  typed sings two of the first five songs or a third of all (`_theirs_mostly`), only what is theirs or holds the
+  name in full stays. Otherwise the songs stay as Deezer had them, and an album or artist stays if it is of one of
+  the first songs or holds what was typed. The strict rule for every artist called just what was typed was wrong:
+  "lin", "hello" and "fire" have a nobody of that name, and lost Linkin Park, Adele and the songs called Fire.
+- Background asks (home shelves, autoplay) read nothing by code.
+- Top results lists four songs that look different (`Search.unlike`); "clocks coldplay" had the same line four
+  times. The Songs tab keeps every release. The arrow keys stop at the last song shown.
+
+Why not the open iTunes endpoint (`itunes.apple.com/search`, free, no key): it is usable, six of its first ten
+songs for "slayr" are his, with songs by others among them (crmb!'s SlayR). But its rows carry no ISRC to find
+them on Deezer by, there is no top result across songs, artists and albums, and Apple caps it at about 20 asks a
+minute. As a second choice its albums are worse than Deezer's filtered ones: mostly other Slayrs' and Angel Slayr's.
+
+45 searches before and after, answers recorded: the top result was wrong or a nobody of that name for 13 of them
+(1x1, fukumean, numb, believer, 1999, bad apple, die with a smile, slay, infected, アイドル, 米津玄師, tayler swfit,
+kendrick drake; the page itself already passed over an artist who sings none of the songs) and is not now. Asks per
+search: 9.2 before, 10.3 now; the most, 45 before, 21 now. Test: test_apple_search.
+Who is listened to here is put in front afterwards, by the page: home_page.md, same day.
+
+## 2026-12-24: a kept song plays though its row has another length, or no link is to be had
+
+Bones was on disk and would not play. Its row came with no length, so its key was `bones|imagine dragons|0` while the
+copy was kept under `...|41`; the lookup went to YouTube, which was refusing (bot check).
+
+- `Resolver.pick_like`, over `Store.filed` (kept songs by the part of their key before the length, rebuilt when the
+  store changes: 0.3 ms for 656 songs): used by `_heard_file` when the song's own key finds nothing. The kept
+  copy must be one a search picked under the current rules, with the same title (brackets too: key() drops
+  "(Live)") and within `DURATION_SLACK` of the row's length, or of the card's when the row has none. A row a second off
+  can also cross the key's 4 s step (Clocks, 76 and 77).
+- Not for an upload named by id, a pressing asked for, a clean cut, or while a plugin is still to be asked: as `pick_of`.
+- `LocalPlayer._kept_anyway`, when a lookup ends with no link: any kept copy that is the song (`Offline.kept_any`), before
+  the error is said or the queue moves on. Its pick may be due again (made under an older rule, or `hand`: it came with an
+  autoplay row). The heard length counts, not the card's, so a video kept under the song's name stays out. Logged as
+  `local-kept-anyway`.
+- `same_guests`: "(feat. Demi Lovato and blackbear)" was read as one name, which holds "blackbear", so the Monsters with
+  one guest passed for the one with two. Both are 174 s.
+
+On the play log (3,926 different streamed rows): 156 found their copy by their own key, 58 more do now, and 175 have one
+that plays if no link is to be had. Test: test_kept_without_length.
+
+- `stream_source/single_covers.py` `_release_rank`: Which of a single's MusicBrainz releases to take the cover from, best first: one sold in stores (a barcode or a label) before an upload; a CD or download before a record or tape; an official release before a promo; then the earliest, a bare year counting as that year's end. All Girls Are the Same's first release is its 2017 SoundCloud post, which wore a cartoon; the single's own drawing is on the Interscope release four months on. A record's front is often the disc itself: Before I Forget's two official 7"s are picture discs, its promo CDs carry the masks, and Smells Like Teen Spirit's 7" was filed in DGC's plain sleeve (2026-12-09).
+- `stream_source/single_covers.py` `_adb_cover`: TheAudioDB's cover for a MusicBrainz release group, looked at as _caa_scan looks, or None. A clean copy more often than a scan, but at times another edition's (In the End's UK CD, with its "Includes previously unreleased material" strip) or a photo of the case (Basket Case's), so _best_scan takes it only as a copy of the picture the releases settled on.
+- `stream_source/single_covers.py` `_genius_cover`: Genius' song art, looked at as _caa_scan looks, or None; asked only with the user's Genius access token (the API's, never the site's). Often the single's own cover uploaded clean (Lithium's, 600 px), at times the album's, so like _adb_cover's it is only taken as a copy of the picture the releases settled on.
+- `stream_source/single_covers.py` `_best_scan`: The cover a single's releases show, in its best scan. The picture is the one the most official CDs and downloads share (a record's own is often the disc or the label's plain sleeve, a promo's a design of its own), then the one most releases share, then the earliest. Its scan: not tiny, then square (the window crops a cover square), then the sharpest; a record's or a promo's scan is fine once the picture is settled. Smells Like Teen Spirit's CDs say "Compact Disc Maxi-Single" over the picture its UK record shows bare, square and 760 px; In the End's first CD was kept at 244 x 207, which the crop cut "LINKIN PARK" from, and its 1000 px European CD shows the same picture; Basket Case's cartoon is on its UK CD at 416 px and its German 7" square at 600 (the band's photo is on its German CD and US promo) (2026-12-10). The largest `clean` copy of that picture (_adb_cover's, _genius_cover's), square and 500 px or more, is shown over every scan of it: Lithium's sharpest scan prints "Compact Disc Maxi-Single" under the doll, TheAudioDB's 700 px copy is the bare cover (2026-12-11).
+- `stream_source/single_covers.py` `single_art`: The cover of the single this song first came out on: Apple's earliest single of that name, or MusicBrainz's where no store still has it (Hope's, folded into "?", 2026-11-29). "" for a song with no single; None when Apple, MusicBrainz or the Cover Art Archive did not answer, so it is asked again next time (a busy MusicBrainz was kept as "no single" for good, 2026-12-09).
+- `stream_source/deezer.py` `best_artist`: The artist called `name`: spelt exactly that first, then the best-known of the names that only match without punctuation. Deezer lists "NF!" (48 fans) before NF (661k) for "NF". An exact spelling with no albums of its own gives way to a better-known namesake that has some: Deezer keeps a renamed artist's new spelling as an artist of guest credits alone ("JAŸ-Z", 3.9k fans, 0 albums) beside the real page ("JAY Z", 3.6M fans, 67 albums) (2026-12-10).
+- `stream_source/deezer.py` `_named_album`: The album `q` names, by its title alone or with its artist's name, to lead the search. "Hybrid Theory" led with a tribute act called that (74225) and its songs, Linkin Park's album second in the albums row. Not a single, not where a song by someone else has that name ("numb"), and not over an artist spelt exactly as typed who is at least as known (self-titled albums).
+- `stream_source/deezer.py` `_half_name_hits`: Rows Deezer matched on part of an artist's name alone, dropped when the whole query names something else. "Rocket League" led with League Of Legends' "Burn It All Down": "league" is in that act's name, "rocket" nowhere in the row, while a dozen other rows are called Rocket League (two rows whose title or album starts with the query are needed). Kept: a name the query holds or that holds the query ("league of leg"), a row with another typed word in it ("rocket league burn"), a row whose missing words are another act ("kendrick drake": Poetic Justice's Drake is not in Deezer's search row), and every row when the query is no one thing ("drake kendrick").
+- `stream_source/deezer.py` `_loose_key`: _song_title_key with a styled spelling undone: spaces were already gone, digits standing for letters are read as them, so Starset's "v 0 y a g e r" is voyager and "n0stalg1a" nostalgia. Tried after the plain key across artists ("7 rings" is no one's "t rings"), and alone within one artist's own releases.
+- `stream_source/lyric_search.py` `asks_first`: `q` without a word at either end asking for a song's first recording ("original", "og", "first", "1st", "the original version"...), and whether it had one. Not a bare "1": lines end in numbers ("we're number 1"); not "v1": Apple's lyric search found 2 songs for "v1 woah, i just died in your arms", where "og" or "original version" left its answer as good.
+- `stream_source/lyric_search.py` `apple_lyric_search`: Songs whose lyrics hold the words of `q`, by Apple Music's search, which matches a line half-remembered or out of order ("i walk a lonely road the only one that i have ever known"), where Genius wants it nearly as written. Only hits Apple marks with a lyric snippet, each as its Deezer track (by ISRC) with that snippet as "line". `sung`, if given, gets every song Apple found the words in, the ones past LYRIC_ROWS too: lyric_key -> (release date, place, name, artist), its earliest release's. `deep` asks for LYRIC_DEEP pages of 25 rather than 15 songs, where the first recording is often found (Gloria Jones's Tainted Love was 16th, Dolly Parton's I Will Always Love You 25th). Raises when Apple cannot be asked.
+- `stream_source/resolver.py` `release_of`: The release itself on YouTube Music: same name, same artist, same length to 2s. A cut the catalogue did not ask for (live, remix, sped up...) is refused. The explicit copy comes before a clean one unless the catalogue's track is the clean edit; then the album breaks a tie between the single and the album's copy.
+- `stream_source/resolver.py` `_candidates`: Uploads of this recording, best first. local_align.find is the editor's own search -- YouTube by plays and as Topic releases, and SoundCloud, judged by length and against live and remix cuts. YouTube Music's own release (release_of) comes first: it is the master the streaming services carry, and found in half a second. With an ISRC, that very pressing before it (isrc_release). wide: the search past them, for when they will not play.
+- `stream_source/resolver.py` `keep_for_lyrics`: A Spotify id found for a song is kept under the song's name key too, where the lyric fetch for a player with no Spotify id of its own looks (LS.spotify_id_known): it goes to Spicy Lyrics straight away instead of walking the rest first. One the window found itself stays: local_player holds a playing song on it (2026-10-30).
+- `stream_source/resolver.py` `want`: Resolve a song; `now` for the one asked to play, which goes before any coming up. `ahead`: a look-ahead (the player's next few), which gives way once its song is no longer coming up (set_ahead), and is not asked again soon for a song no copy was found for.
+- `stream_source/resolver.py` `set_ahead`: The songs coming up now. Look-aheads for any other song give way: one not started yet is dropped, one running stops at its next step and its searches end (_passed). Ten quick skips left look-aheads for every song skipped past searching on for half a minute, 2026-12-08.
+- `stream_source/resolver.py` `_from_plugins`: (a running plugin's audio for the song (plugins.audio_answer's dict), or None: none is on, none had it, or the song was picked by hand; the sources that timed out). A song every plugin said it had no audio for is not asked about again this run, until the plugins that are on change; one a plugin timed out on is asked again next time.
+- `stream_source/youtube_music.py` `yt_related`: The artists YouTube Music's page for `name` lists under "Fans might also like", in its order: {"uri", "related": [{"name", "uri": "youtube:artist:<browse id>", "bid"}]}. For an artist Deezer cannot place: ShadyVox has no related artists and no radio there, and this row is The Chalkeaters, Scratch21, Your Favorite Martian, CaptainSparklez... (2026-12-17).
+- `stream_source/ytdlp.py` `_audio_info`: yt-dlp's info for `url`: AUDIO_FIRST's for a YouTube link, the default clients' when it gave no link (`audio-first-missed` row). A link refused past its first 1 MB is asked for once more in a new session: the refusal sticks to the session (2026-12-16, every link of the running app's refused while new ones got 54 of 54), then the default clients are asked. A bot check from it is raised as it is: the default clients would be refused alike, and _audio takes it to MV._blocked.
+
+## 2026-12-24: names as Apple writes them, and iTunes where Apple Music refuses
+
+Deezer writes "zombae", in the artist's record and in every credit; Apple has zombAe. `in_apples_capitals` goes over the
+finished answer (songs, guests, artists, albums; also an album's songs, read from Deezer after the ordering) and
+takes Apple's spelling where only the case differs. An artist who sings a song both have is spelt as on that song,
+since Apple may know two of a name (zombAe and Zombae). Only the case: "Mr Mayhem" and "Mr. Mayhem", "Yves" and "Yves!"
+may be two people. In 64 recorded searches 11 names differed so, Apple's the better in most (twenty one pilots).
+
+Apple Music's /search gives out: it answered 429 again after a handful of asks, an hour after the last bench; the
+lyrics ask it too. Deezer alone then gave The Cranberries' Zombie for "zombae" and an album's songs for "home". iTunes' search (`ITUNES`,
+no key, an allowance of its own of about 20 a minute, 0.3 to 1.1 s) stands in: it finds songs by a line, slips and other
+scripts too. It gives songs only, so `_itunes_answer` makes the rest: the best result is the artist called exactly what
+was typed, unless the first song is; albums are those of that artist's songs, or of the first song's artist. No ISRC,
+so songs are matched by name, artist and length. It is asked only once Apple Music has refused, and left alone for a
+minute when it refuses too.
+
+Ten searches, Deezer alone against iTunes' order: right on top for 5, then for 10 (it starts with one, home, lin,
+tayler swfit and zombae were wrong). Tests: test_apple_search, test_search_lines.
+
+## 2026-12-24: artists of one name on one Deezer page
+
+Deezer's page "Jades" is four artists: its latest release was a Spanish JADES' single, its picture the cover of a trance
+single from 2008, and 25 of 53 releases were others'. Ledger had 14 of 19, Laszlo 12 of 34, zombAe 7 of 34. Apple has a
+page for each. `namesakes.own_releases`:
+
+- Apple's artists called just that (the search the page's wordmark needs anyway, kept; iTunes' where it refuses). One:
+  done. More: the releases of all of them, in one ask.
+- Who is meant: the one with most of the titles played here, else with most of Deezer's top songs.
+- A release is another's when a namesake has one of that title within 45 days and the artist meant has not. Titles alone
+  are not enough: singles leave Apple's list once the album is out, and a namesake may have the title from another year.
+- Only when there is one: those on neither list are told by the code of their first recording (`songs?filter[isrc]`).
+  All of NF's (MOTTO, LOST) are his by it, though on no list. One Apple does not have at all goes only from a page where
+  a quarter is others', and only such a page takes Apple's picture.
+
+0.3 to 0.5 s for a name with no mix, 0.5 to 1.4 s for a mixed one, asked when a page is shown and never for the pages
+read ahead or for autoplay, which want songs and similar artists: Apple's search has a small allowance. NF, STARSET,
+Linkin Park, slayr, Ado, che and Yves lose nothing.
+Not covered: "similar artists' albums" on an album's page. Test: test_namesakes.
+
+## 2026-12-24: whose picture an artist's is
+
+In search Jades still had the trance single's cover, Deezer's picture of the page. Of twelve artists compared, Apple's was
+better for slayr, che and smle (Deezer: an album's cover) and Laszlo (none), the same for NF and Ghost. But Apple's first
+artist of a name is the wrong RoGue and the wrong Echo, so the name does not say who.
+
+- `apple_search.sung_by`: up to three of the answer's songs by each artist alone, by Apple's ids. iTunes' track ids are
+  the same ones, so it works for either search.
+- `Portraits` asks `/songs?ids=...&include=artists` for all of them at once (0.2 s; not the search, which has the small
+  allowance) and keeps the picture 30 days on disk by Deezer's uri. An artist with no such song keeps Deezer's.
+- While it is asked the tile has no picture. The artist's page shows the same one, and hands on what `own_releases` found.
+
+Test: test_apple_search.

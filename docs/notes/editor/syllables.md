@@ -2,6 +2,59 @@
 
 Comments lifted out of `editor/syllables.py`. Docstrings stayed in the code, and so did tool directives (`noqa`, `pragma`, the shebang).
 
+
+## 2026-12-25 — a split made once is that song's
+
+"Remember corrections" kept every split made in a song for all later ones, so a word cut
+to follow one singer (lips|tick, border|line) beat the rule everywhere. Now
+`made_twice` notes the split with its song in `splits_once` (3,000 at most) and holds it
+there, also when the song is opened again (`hold_once`). The same split in a second song
+is kept as before. A split typed into the Split window or the Splits page is meant, and
+is kept at once. Splits kept before this stay.
+
+## 2026-12-23 — Dutch rules, and the Learned rule
+
+The sung rule read Dutch by English habits: a silent last e (oude, liefde whole)
+and tremas inside one vowel group (zeeën, knieën whole). `_dutch` answers for
+`nl` under both `sung` and `learned`; `hyphen` keeps its patterns.
+
+- One syllable per vowel sound (`_NL_SOUNDS`), a trema always opening a new one:
+  zee|ën, Bel|gi|ë, ge|ïn|te|res|seerd. "ieu" is one sound only before w
+  (nieu|we, but mi|li|eu, se|ri|eus).
+- One consonant opens the next syllable. Two split, unless they are a stop or f
+  with l or r after a short vowel (e|mi|gre|ren, pro|bleem). Three or more split
+  before the longest cluster Dutch can start a word with (ven|ster, laat|ste).
+- -je is a piece (beet|je, munt|jes); its t comes along after a long vowel plus
+  l, n or r, and after a schwa (taal|tje, ef|fe|tjes, en|gel|tjes).
+- An opening y before a vowel is a vowel: hy|e|na.
+- op, af, uit and weg before h, l or r stand apart (op|hou|den, weg|lo|pen), as
+  does -rijk (be|lang|rijk).
+- be-, ge-, ver-, ont- keep whole what follows (be|treft, ont|wa|ken), as do an
+  adverb before ge-/be- (om|ge|draaid), waar/daar/hier before a vowel, and -land
+  and -avond (Duits|land, vas|ten|a|vond).
+
+Measured on the six Dutch hand-split songs, kept corrections off: 161 of 164
+split words, against 122 for the old sung rule and 145 for hyphenation. The rule
+was adjusted on those words, so the fairer number is 546 Dutch words from other
+files: it agrees with hyphenation on 525, a stranded single letter aside.
+
+English words in a Dutch song get the English rule (yeah, guys, life), told by
+`_nl_english`: a word of the English songs or the shared list, or spelled as Dutch
+never is. `_NL_TOO` holds the words both languages have, which stay Dutch there:
+la|te, ro|de, rou|te, week|end.
+
+The learned rule is in split_model.md. The song's own language now comes before
+the saved `split_lang` (`Editor.split_settings`): Auto split saves the language it
+last ran with, and one Dutch song left English ones on the Dutch list.
+
+## 2026-12-24 — Capitals inside a word
+
+A capital inside a word starts a word of its own, under every rule: Red|One,
+Sponge|Bob, i|Phone (`camel_cut`; each part is then split by itself). The rules
+read a word in lower case, which made Re|dOne of it. Only words that open with a
+capital, or with one or two small letters, count: talkIng and throUgh are typing.
+Mc is a piece of its own (Mc|Gra|dy).
+
 ## 2026-10-16 — Split after hyphens
 
 On by default: "brand-new car" -> brand-|new car without the whole
@@ -400,3 +453,8 @@ Splitting the whole song counts for lines added later too. The marks are
 the line uids, kept per window and dropped when another song is loaded, and
 never written to the file. With this setting on, it decides whether typed
 words are cut, whatever `split_auto` says.
+
+## 2026-12-24 — corrections looked up, not copied
+
+`accepted()` copied every correction kept here to look up one word. It asks the
+kept and the "also" dicts directly (`_kept_now`, `_also_now`).

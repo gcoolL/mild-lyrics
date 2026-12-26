@@ -1,5 +1,6 @@
 """Start a child program without a console window flashing up (Windows:
 CREATE_NO_WINDOW and SW_HIDE). Elsewhere the identity function."""
+
 from __future__ import annotations
 
 import os
@@ -32,6 +33,7 @@ def _detach(args) -> bool:
             prog = line[1:].split('"', 1)[0] if line.startswith('"') else line.split(" ", 1)[0]
         else:
             prog = os.fsdecode(args[0])
+
         return os.path.basename(prog).lower().removesuffix(".exe") in DETACH
     except Exception:                                    # noqa: BLE001
         return False
@@ -42,8 +44,10 @@ def _flags(args, flags: int) -> int:
     asked for a console of its own, or none, keeps its choice."""
     if flags & (getattr(subprocess, "CREATE_NEW_CONSOLE", 0x10) | DETACHED):
         return flags
+
     if _detach(args):
         return (flags & ~NO_WINDOW) | DETACHED
+
     return flags | NO_WINDOW
 
 
@@ -56,14 +60,20 @@ def hidden(args=None, **kw) -> dict:
     """
     if not WIN:
         return kw
+
     kw["creationflags"] = _flags(args, int(kw.get("creationflags", 0) or 0))
+
     if "startupinfo" not in kw:
         info = subprocess.STARTUPINFO()
+
         info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+
         info.wShowWindow = subprocess.SW_HIDE
         kw["startupinfo"] = info
+
     if kw["startupinfo"] is not None:
         kw["startupinfo"].dwFlags |= NO_FEEDBACK
+
     return kw
 
 
@@ -82,18 +92,25 @@ def app_id(name: str, display: str = "", desktop: str = "") -> None:
         if desktop and sys.platform.startswith("linux"):
             try:
                 from PyQt6.QtGui import QGuiApplication
+
                 QGuiApplication.setDesktopFileName(desktop)
             except Exception:                            # noqa: BLE001 -- no Qt outside the venv
                 pass
+
         return
+
     try:
         import ctypes
+
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(ctypes.c_wchar_p(name))
     except Exception:                                    # noqa: BLE001
         pass
+
     if display:
         _register_id(name, display)
+
         import threading
+
         threading.Thread(target=_start_link, args=(name, display), daemon=True,
                          name="mild-start-link").start()
 
@@ -112,6 +129,7 @@ def _start_link(name: str, display: str) -> None:
         from win32com.shell import shell
     except Exception:                                    # noqa: BLE001
         return
+
     pythoncom.CoInitialize()
     try:
         programs = os.path.join(os.environ["APPDATA"], "Microsoft", "Windows",
@@ -120,21 +138,27 @@ def _start_link(name: str, display: str) -> None:
         link = pythoncom.CoCreateInstance(shell.CLSID_ShellLink, None,
                                           pythoncom.CLSCTX_INPROC_SERVER, shell.IID_IShellLink)
         persist = link.QueryInterface(pythoncom.IID_IPersistFile)
+
         if os.path.exists(path):
             persist.Load(path, 2)                        # STGM_READWRITE: Load is read-only otherwise
         else:
             script = os.path.abspath(sys.argv[0])
             stub = os.path.join(os.path.dirname(script), ".venv", "Scripts", "pythonw.exe")
+
             link.SetPath(stub if os.path.exists(stub) else sys.executable)
             link.SetArguments(f'"{script}"')
             link.SetWorkingDirectory(os.path.dirname(script))
+
         store = link.QueryInterface(propsys.IID_IPropertyStore)
+
         try:
             have = store.GetValue(pscon.PKEY_AppUserModel_ID).GetValue()
         except Exception:                                # noqa: BLE001
             have = None
+
         if have == name and os.path.exists(path):
             return
+
         store.SetValue(pscon.PKEY_AppUserModel_ID,
                        propsys.PROPVARIANTType(name, pythoncom.VT_LPWSTR))
         store.Commit()
@@ -149,13 +173,16 @@ def _register_id(name: str, display: str) -> None:
     """The ID's DisplayName for the current user, written only when it differs."""
     try:
         import winreg
+
         path = rf"Software\Classes\AppUserModelId\{name}"
+
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, path, 0,
                                 winreg.KEY_READ | winreg.KEY_WRITE) as key:
             try:
                 have = winreg.QueryValueEx(key, "DisplayName")[0]
             except OSError:
                 have = None
+
             if have != display:
                 winreg.SetValueEx(key, "DisplayName", 0, winreg.REG_SZ, display)
     except Exception:                                    # noqa: BLE001
@@ -168,9 +195,12 @@ def no_dialogs() -> None:
     say what broke and how to fix it. No-op elsewhere."""
     if not WIN:
         return
+
     try:
         import ctypes
+
         k32 = ctypes.windll.kernel32
+
         # SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, kept with what was set; a crash
         # still gets Windows' own box (SEM_NOGPFAULTERRORBOX would make it silent, and would
         # also skip Windows Error Reporting, whose LocalDumps the crash notes rely on)
@@ -191,19 +221,24 @@ def guard() -> None:
     """
     if not WIN or getattr(subprocess.Popen, "_mild_guarded", False):
         return
+
     try:
         import ctypes
+
         if ctypes.windll.kernel32.GetConsoleWindow():
             return
     except Exception:                                   # noqa: BLE001
         return
+
     init = subprocess.Popen.__init__
 
     def __init__(self, *args, **kw):
         prog = args[0] if args else kw.get("args")
         kw["creationflags"] = _flags(prog, int(kw.get("creationflags", 0) or 0))
+
         if kw.get("startupinfo") is None:
             kw["startupinfo"] = subprocess.STARTUPINFO()
+
         kw["startupinfo"].dwFlags |= NO_FEEDBACK
         init(self, *args, **kw)
 
@@ -215,11 +250,13 @@ def guard() -> None:
     # a new Python started (2026-12-08). subprocess always hands one, so only those get this.
     try:
         import _winapi
+
         create = _winapi.CreateProcess
 
         def create_process(app, cmd, pattr, tattr, inherit, flags, env, cwd, info):
             if info is None:
                 info = subprocess.STARTUPINFO(dwFlags=NO_FEEDBACK)
+
             return create(app, cmd, pattr, tattr, inherit, flags, env, cwd, info)
 
         _winapi.CreateProcess = create_process
@@ -242,9 +279,13 @@ def real_path(path) -> str:
     AppData into its own package folder, which only it sees at the usual path; os.path.realpath
     finds the real one (Python's docs, using/windows). A file not made yet: its folder's."""
     p = os.fspath(path)
+
     if not WIN or "://" in p:
         return p
+
     if os.path.exists(p):
         return os.path.realpath(p)
+
     head, tail = os.path.split(p)
+
     return os.path.join(os.path.realpath(head), tail) if head and os.path.exists(head) else p

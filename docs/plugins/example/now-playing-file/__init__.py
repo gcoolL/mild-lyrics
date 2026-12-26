@@ -17,7 +17,9 @@ def _folder() -> pathlib.Path:
 def _song(now: dict) -> str:
     if not now.get("tid"):
         return ""
+
     title, artist = now["shown_title"], now["shown_artist"]
+
     return {"title - artist": f"{title} - {artist}",
             "title": title}.get(_api["format"], f"{artist} - {title}")
 
@@ -27,12 +29,17 @@ def _writer():
     global _wrote
     while (job := _jobs.get()) is not None:
         name, text = job
+
         try:
             folder = _folder()
+
             folder.mkdir(parents=True, exist_ok=True)
+
             tmp = folder / f".{name}.tmp"
+
             tmp.write_text(text, encoding="utf-8")
             tmp.replace(folder / name)
+
             _wrote = name
         except OSError as e:
             _api.log(f"could not write {name}: {e}")
@@ -42,12 +49,15 @@ def _tick(now: dict):
     for name, text in (("song.txt", _song(now)), ("line.txt", now.get("line", ""))):
         if _last.get(name) != text:
             _last[name] = text
+
             _jobs.put((name, text))
 
 
 def start(api):
     global _api
+
     _api = api
+
     _last.clear()
     threading.Thread(target=_writer, daemon=True, name="now-playing-file").start()
     api.every(0.2, _tick)

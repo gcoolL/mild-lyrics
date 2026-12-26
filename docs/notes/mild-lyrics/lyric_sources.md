@@ -2,6 +2,48 @@
 
 Comments lifted out of `mild-lyrics/lyric_sources.py`. Docstrings stayed in the code, and so did tool directives (`noqa`, `pragma`, the shebang).
 
+## 2026-12-21 — A failed QQ search rests; an empty first walk is not run again
+
+QQ's old search answered HTTP 500 again, after about 6 s each time, and the desktop client's search used
+in its place answered code 2001 (with a login link) after a few calls. Nothing remembered either, so every
+song's walk ended when QQ did: 7.1 s for "Love Me", whose winning answer was in at 1.8 s. `_or_native`
+doubles that for a song with a native-script name. `_qq_ask` now rests each search after a failure
+(`QQ_REST`: 10 min for the old one, 2 min for the new one). While both rest, QQ fails at once with the
+reason it gave, so it is still listed under `missed` and asked again later. A manual reload clears the rests.
+
+The first walk of a song (`settled=False`) is meant to ask Spicy only, and the "retry" 0.3 s later the
+rest. Where Spicy could not be asked, or had no id for the song, the first walk already ran the whole
+chain, and an empty result still got a second one. `Fetcher._fallback` now sets `chained`, and `_walk`
+takes a chained walk's empty answer as final. `ONCE_TTL` counts from the start of an ask, so a slow first
+walk could have outlived it and paid for every source twice. Tests:
+~/mild-lyrics-archive/tests/test_qq_rest.py.
+
+## 2026-12-18 — A relay pass turned down shows in the debug overlay
+
+Before this, the overlay showed a refused pass only when the replacement was refused too: the spicy row's
+fault, "BLOCKED: relay turned its own pass down". A pass refused and replaced (the usual case after a
+network or address change, with a kept pass from an earlier start) left no trace anywhere.
+`_spicy_relayed` now records the last refusal (`spicy_relay_refusal`: when, status, code, and what came
+of it). The outcome is one of: replaced; new pass refused too (with the 5 min hold's end); no new pass
+(the decision's own `spicy_why`); not replaced (a `relays` complaint other than redecide, which is never
+replaced). An answer after the new pass that does not come from the relay, a 404 included, counts as
+replaced. Asks held off afterwards do not overwrite the record. debug_hud draws it at standard and full
+as "spicy relay: pass refused (HTTP 409 redecide) 12s ago · replaced", amber when replaced, red
+otherwise. It stays for `RELAY_SHOWN_FOR` (10 min), or for as long as deciding is held off. It reaches
+the overlay as the `spicy_relay` fact in `debug_facts`. Tests: ~/mild-lyrics-archive/tests/test_spicy_relay_seen.py.
+
+## 2026-12-18 — HTML entities in names
+
+Bug: "&amp;" shown in song names and credits. Spicy's `SongWriters` carry it
+raw ("Mumford &amp; Sons", 7 of 5,390 cached documents), and so do browsers'
+media sessions. `_spicy_docked` decodes the writers on read (the cache keeps
+the API's bytes); exported TTMLs had written them as `&amp;amp;`. The players'
+side is decoded in lyrics_gui: `Clock.apply` runs every reading through
+`plain_reading` (title, artist(s), album, album artist), and
+`song_from_video` decodes first so a browser song's key is made from the
+decoded words. `plain_text` only touches text with both "&" and ";", and
+`html.unescape` leaves "AT&T;" and "R&B" as they are.
+
 ## 2026-12-12 — Spicy Lyrics only through the relay
 
 Only apps approved on the developer platform get keys now, and copies of a
@@ -8606,7 +8648,7 @@ apps lose the community syncs and keep Apple Music's. No date yet; it shows on t
   `SPICY_LYRICS_VIA`). "sdk" goes through `spicy_bridge.py`: pywebview in a helper process (the
   system's WebView2 / WebKitGTK, `--disable-gpu`, gone after 10 idle minutes, its storage under
   `cache/spicy-bridge` so the SDK's 6 h pass survives a restart) loading the hosted
-  `docs/spicy-bridge/index.html`. Fetch-ahead drops to one track on it (the SDK's limits are per
+  `server/spicy-bridge/index.html`. Fetch-ahead drops to one track on it (the SDK's limits are per
   visitor, and it sends no RateLimit headers). pywebview is opt-in in setup (`--add
   spicy-sdk:pywebview`). A headless browser or a Python Turnstile would break Terms 5.
 - 404 `track_not_found` is "no lyrics", as `lyrics_not_found` was.
@@ -8709,7 +8751,7 @@ Backups: lyric_sources.py / lyrics_gui.py .before-1213reserve. Still to send to 
   `SPICY_VIA(S)`, `SPICY_SDK_KEY_ENV`/`_SHIPPED_KEY`/`_TIMEOUT`/`_REFUSED`; the GUI's SDK toast,
   label, fetch-ahead cap and "set via to relay" hint; doctor's SDK branch (the line now always
   says relay); mild-setup's `spicy-sdk` group; the README paragraph.
-- `spicy_bridge.py` and `docs/spicy-bridge/` are no longer referenced but left on disk.
+- `spicy_bridge.py` and `server/spicy-bridge/` are no longer referenced but left on disk.
 - Files: lyric_sources.py, lyrics_gui.py, doctor.py, mild-setup.py, README.md
   (backups `.before-1214relayonly`). Both OSes: send to Windows.
 
@@ -8757,3 +8799,105 @@ The .before-1216version change added a second top-level `_credits` (a search row
 reading a TTML header, so `parse_ttml` raised for every document: live pushes from the editor, opening a file, and
 every source that hands over TTML. The new one is now `_row_credits`. tests/test_parse_ttml.py reads a pushed document
 and fails on any top-level name defined twice. Backups: *.before-1216credits. Both OSes: send to Windows.
+
+## 2026-12-17: LRCLIB word syncs (Lyricsfile 1.0)
+
+LRCLIB's /api/get and /api/search now carry `hasWordSync` and `lyricsfile`, a
+YAML document in the Lyricsfile 1.0 draft format. `parse_lyricsfile` reads it
+into a Syllable document through `_stamped_items` (so bracketed backing vocals
+split off as for NetEase). It is strict: version must be "1.0", duplicate keys
+and aliases are refused, 1 MB at most, an `instrumental: true` file is None.
+Words nearly always come without `end_ms`: each ends where the next one starts,
+the last at the line's `end_ms`, else at the next line, at most 2 s on.
+
+`from_lrclib` returns it when `_lrclib_words_wanted()` (Syncs entry
+"lrclib@w" not in SYNC_OFF, and PyYAML present), the LRC otherwise, so turning
+the word entry off keeps LRCLIB's lines. SRC_SYNCS lrclib is now "wlu".
+`SYNC_START_OFF = {"lrclib@w"}` is read by the GUI (see lyrics_gui notes).
+
+Measured against NetEase/QQ/Apple on In The End, Blinding Lights and Bad Guy:
+a typical word is 170-230 ms off, about 40% are over 250 ms off (the other
+sources agree within 56-108 ms). Machine-aligned. Some records (Espresso
+8236681) are exact copies of Apple's sync.
+
+Several records per song: /api/get answers with LRCLIB's own match (it
+returned the worded record for all four songs tried); the search fallback now
+sorts synced, then worded (when wanted), then nearest length. Nothing ranks one
+worded record over another.
+
+PICK_REVISION 5; `PICK_KEEPS = {4: "syllable"}` lets a stored rev-4 answer that
+already has word timing stand, so only line/unsynced answers are walked again.
+Test: tests/test_lrclib_words.py.
+
+2026-12-23: the words "no", "yes", "on" and "off" were missing from these files'
+lines. LRCLIB writes YAML 1.2, where they are plain text; PyYAML reads 1.1 and
+made them true and false, which are no words. `_yaml_loader` now resolves only
+1.2's null, true/false and numbers.
+
+## 2026-12-17: a failed lrc.red lookup is not remembered as "nothing there"
+
+On 2026-12-16 from 18:17 to 00:02 lrc.red failed on every walk (both doors, 67
+songs; NetEase/Kugou fine at the same moments). `_lrcred_fetch` returned [] on
+failure, and `_once` kept it ONCE_TTL (25 s): a song walked twice inside that
+(looked ahead, then played) saved lrc.red as "none", an answer that then stands.
+Now `_lrcred_fetch` returns None when it found nothing and a request on its own
+thread was blamed (`_blamed` counts per thread in `_WALK.blamed`); 
+`_lrcred_songs` drops that from the memo, files "lrc.red did not answer" for
+every walk handed it, and returns []. A 404 is still a remembered miss.
+Test: tests/test_lrcred_failure.py.
+
+## 2026-12-17: the home album a "(From ...)" title names (`.before-1217fromalbum`)
+
+All The Stars (From "Black Panther: The Album") got the cover and album of "pov: you're having a
+summer romance", a 2025 compilation. Apple calls the Black Panther cut "All The Stars"; only the
+2025 compilations carry the "(From ...)" title, so `_untagged` (rows titled exactly as asked)
+kept only compilations, and `_cover_cut` then took the earliest of those. Now `from_album(title)`
+reads the album out of "(From "X")", and a row on that album counts as untagged (`_home`) and
+comes first in `_cover_cut`, ahead of the compilation rule (Black Panther: The Album is itself
+marked a compilation by Apple). Test: tests/test_stutter_and_home_album.py.
+
+## 2026-12-24: one file per provider, and what that turned up
+
+`lyric_sources.py` had 9,676 lines. It is the front door now: it passes on what the rest of the program uses
+and says how to introduce the program to the hosts that ask for it (`web.HOST_UA`). The code is in `sources/`,
+one file per provider (`qq.py`, `kugou.py`, `apple.py`...) and per shared thing: `web.py` every request,
+`asking.py` who asks and what went wrong, `walk.py` the order providers are asked in, `ranking.py` which answer
+wins, `blends.py`, `clocks.py`, `matching.py`, `recutting.py`, `relaying.py` how two sources become one,
+`store.py` and `folders.py` what is kept. A name that is rebound (`TRACE`, `BASE_ON`) is read and written as
+`module.NAME`. It is no faster for being split; it is findable.
+
+Changed in behaviour, after the move was proved word for word:
+
+- **A shared failure is everybody's.** `_once` handed waiters, and whoever asked again within 25 s, an empty
+  answer and no fault, so a walk kept "has nothing" for up to six hours. It keeps the fault and files it for
+  each. The lrc.red workaround of 2026-12-17 went, and with it a second full round to lrc.red after a failed
+  one.
+- **Apple's token** is read again only when Apple refuses the one held (401, 403), not on any empty answer,
+  and a failure to read one rests a minute: up to four pages at 16 s each, under a lock, for every storefront.
+  SoundCloud's key likewise: a search that finds nothing no longer reads the key off its pages again.
+- NetEase's and Apple's requests go through `web._get`, so a dropped walk stops them and the host's limits hold.
+- **amll-ttml-db's index**: one download however many walks find it old, ten minutes' rest after a failure,
+  an odd row passed over (it used to end the whole index).
+- **Kept files are put in place whole** (`folders._put`): picks, pins, dropped files, ids, twins, tokens. They
+  were written in place, so a stop midway lost every pick made by hand. The Spotify token is 0600 from its
+  first byte.
+- Spicy documents are not touched on every read: the thirty-day rule that needed it could not apply, since
+  28 days from the fetch comes first.
+- Two LRC rows under one stamp (a bilingual file) both last until the next stamp; the first had no length.
+- `_pair` is kept per pair of texts: the blends of one song asked for the same pairs several times over.
+- QQ and Kugou: a length that is no number no longer ends the source for that song.
+
+Tests: test_fault_cache.py, test_song_change_cost.py.
+
+The browser-SDK route's leftovers went the same day: `spicy_bridge.py`, its page, and the refusals only it could
+raise (`SPICY_SDK_FINAL`, `SpicyError.retired`). The relay's 429 rule was looked at and kept, as PR #14 has it: only the
+solved resend is waited out, since that answer is still unspent.
+
+## 2026-12-25: a source switched off is not asked for a blend
+
+LRCLIB, Genius and lrc.red's model lent a blend their lines while switched off in Sources, so with QQ alone LRCLIB still got
+every song. Every base whose source is off is `shut` now (`apply_bases`), as Apple's already was; a copy already in hand
+still counts. NetEase off also ends its romanisation, and a download no longer asks Apple while Apple is off.
+
+`Fetcher.use_sources`: a song waiting for its retry was asked with the sources it came with, so switches flipped meanwhile
+did nothing for it.

@@ -3,6 +3,12 @@
 Comments lifted out of `editor/model.py`. Docstrings stayed in the code, and so did tool directives (`noqa`, `pragma`, the shebang).
 
 
+## `language`, `_told` — 2026-12-23
+
+`to_body` and `timed_only` fill the language in, so the saved file, the backups,
+the exports and the player's live copy all carry it. `timed_only` takes it from
+the whole song: with one line timed there was too little to tell it from.
+
 ## `from_body`
 
 **line 162** — before `ln.lead = Group([Syl(w) for w in words_in(_clean_line(item.get("Text")))])`
@@ -388,3 +394,11 @@ Comments lifted out of `editor/model.py` on 2026-08-23, before the work that fol
 > Only when something follows it. A line that is nothing but a
 > bracketed run is a backing LINE, and promoting it here would leave
 > an empty lead behind.
+
+## 2026-12-22: zero-width spaces on import
+
+The words were already cleaned by `_clean` and `_clean_line`, but a line's
+romanisation and the song info (title, writers, ...) kept theirs, and a timed
+piece holding nothing but a zero-width space came in as an empty syllable.
+`from_body` takes them out of all three; the empty piece is dropped and ends
+the word before it (`_without_marks`), the same boundary `SL.word_ends` reads.

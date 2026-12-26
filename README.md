@@ -85,13 +85,17 @@ install packages: run setup again after one to get what new features need.
 - Mini player, system tray, and desktop lyrics: the sung line over your
   other windows
 - In its own player: crossfade (fixed, or smart: fitted to how each song
-  ends and the next begins), gapless, playback speed, volume evened out
-  between songs, a sleep timer, and the seek bar as the song's waveform
+  ends and the next begins) with both songs' lyrics in one column where their
+  words overlap, gapless, playback speed, the song a few semitones higher or
+  lower at the same speed (speed and key by [Bibby](https://github.com/runner-66/bibby)),
+  volume evened out between songs, a sleep timer, and the seek bar as the song's waveform
 - Sing: the vocal turned down or off in songs it plays itself, split on
   this computer by a 30 MB model (needs onnxruntime and ffmpeg); a mic
   button over the lyrics, or K, switches it and sets the level
 - Pitch scoring while you sing (Shift+K): your microphone against the
   song's own vocal, line by line
+- Record your take over Sing's band (Ctrl+Shift+R): saved as the mix, and
+  as your voice alone
 - Loop a lyric line, or any span you mark, to practise it
 - Lyric games: type the missing words as they are sung, or type along
 - Lyric videos: any song's lyrics exported as an mp4 in the style you use
@@ -100,6 +104,13 @@ install packages: run setup again after one to get what new features need.
   window's font and colours
 - The sung line for your status bar (waybar, polybar, tmux): `--pipe`
 - A recap of your month or year, as an image to share
+- Smart playlists that fill themselves from rules: plays, skips, last heard,
+  liked, artist, kind of lyrics, on this computer; and, if you like, songs
+  by those artists you have not played yet
+- For your own music files: edit a file's title, artist, album and cover,
+  find songs that are there twice, and put playlist songs back onto files
+  that have moved
+- Reduce motion: one switch, or as your system asks
 - Playlists in from M3U or CSV files, and a backup of your library, history
   and settings
 - A phone remote: scan a code to see the lyric line and control the player
@@ -118,6 +129,8 @@ nothing from it is kept more than 30 days after it was fetched.
 
 - Time lyrics syllable by syllable against the song's waveform
 - Splits words into syllables automatically, with romanisation kept alongside
+- Names the parts of the song (Verse, Chorus and so on) and saves them the way
+  Apple Music does
 - Separates the vocal from the song to time against (demucs, optional)
 - Opens and saves TTML, and also opens and exports LRC, Enhanced LRC, ASS,
   KRC, QRC, YRC, LYS and SRT
@@ -128,6 +141,13 @@ nothing from it is kept more than 30 days after it was fetched.
 
 B opens the home page, Q the queue, and Ctrl+Q quits. Every key can be
 rebound in the settings drawer's Keys tab.
+
+## Privacy
+
+No accounts, no ads, no analytics. Nothing is looked up before you agree to which
+lyric sources get what you play. What the server behind multiplayer,
+listen along and plugins sees and keeps, and which services the app talks to, is
+in [PRIVACY.md](PRIVACY.md).
 
 ## License
 
@@ -141,8 +161,13 @@ release as well, including those published before the license was added.
 
 The exception is the code ported from applemusic-like-lyrics (AMLL) -- the
 `amll` renderer's per-letter emphasis and float, and the `Spring` it moves
-on, in `mild-lyrics/renderers.py`. AMLL is AGPL-3.0-only, so those parts
+on, in `mild-lyrics/renderers/`. AMLL is AGPL-3.0-only, so those parts
 stay version 3 only, and so does the program as a whole for as long as it
 carries them. The `Spicy` renderer is a port of Spicy Lyrics, also AGPL-3.0;
 Mild Lyrics is still unofficial, not made or endorsed by Spicy Lyrics.
+
+Other speeds and keys, in the player and in the TTML editor, are the work of
+[Bibby](https://github.com/runner-66/bibby), the time-stretch and pitch engine by
+runner-66 (MIT License). Its libraries are in `mild-lyrics/bibby/`, unchanged.
+
 What else it borrows, and from whom, is in `THIRD_PARTY_NOTICES.md`.
